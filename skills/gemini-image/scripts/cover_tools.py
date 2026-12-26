@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode Gemini canvas dataURL/base64 (or PNG file) and optionally crop WeChat covers.
+"""Decode Gemini canvas dataURL/base64 (or image file) and optionally crop WeChat covers.
 
 Usage:
   python3 cover_tools.py --b64 /tmp/cover.txt --out-dir /path/to/images --mode wechat
@@ -12,6 +12,7 @@ import argparse
 import base64
 import io
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -33,6 +34,15 @@ def load_bytes(b64_path: str | None, png_path: str | None) -> bytes:
     raise ValueError("one of --b64 or --png is required")
 
 
+def to_rgb(im: Image.Image) -> Image.Image:
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return im.convert("RGB")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     src = ap.add_mutually_exclusive_group(required=True)
@@ -45,11 +55,30 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
+        if not math.isfinite(args.aspect) or not (0.2 <= args.aspect <= 10):
+            raise ValueError("--aspect must be a finite number between 0.2 and 10")
+        prefix = args.prefix
+        if not prefix or prefix in (".", "..") or "/" in prefix or "\\" in prefix or "\x00" in prefix:
+            raise ValueError(f"--prefix must be a plain file name without path separators: {prefix!r}")
         raw = load_bytes(args.b64, args.png)
         im = Image.open(io.BytesIO(raw))
         im.load()
         w, h = im.size
         out_dir = Path(args.out_dir).expanduser().resolve()
+
+        crop = None
+        if args.mode == "wechat":
+            rgb = to_rgb(im)
+            crop_h = min(h, max(64, round(w / args.aspect)))
+            y0 = max(0, (h - crop_h) // 2)
+            crop = rgb.crop((0, y0, w, y0 + crop_h))
+            w900 = 900
+            h900 = round(w900 / args.aspect)
+            wbig = 2400
+            hbig = round(wbig * crop.height / crop.width)
+            if min(crop.width, crop.height, h900, hbig) <= 0:
+                raise ValueError(f"crop dimensions invalid for --aspect {args.aspect}: {crop.size}, h900={h900}, hbig={hbig}")
+
         out_dir.mkdir(parents=True, exist_ok=True)
         written = []
 
@@ -58,20 +87,12 @@ def main() -> int:
         written.append({"file": str(orig_path), "w": w, "h": h})
 
         result = {"ok": True, "mode": args.mode, "original": {"w": w, "h": h}, "files": written}
-        if args.mode == "wechat":
-            rgb = im.convert("RGB")
-            crop_h = min(h, max(64, round(w / args.aspect)))
-            y0 = max(0, (h - crop_h) // 2)
-            crop = rgb.crop((0, y0, w, y0 + crop_h))
-            w900 = 900
-            h900 = round(w900 / args.aspect)
-            p900 = out_dir / f"{args.prefix}_900x{h900}.jpg"
+        if crop is not None:
+            p900 = out_dir / f"{prefix}_900x{h900}.jpg"
             crop.resize((w900, h900), Image.LANCZOS).save(p900, quality=92)
             written.append({"file": str(p900), "w": w900, "h": h900})
 
-            wbig = 2400
-            hbig = round(wbig * crop.height / crop.width)
-            pbig = out_dir / f"{args.prefix}.jpg"
+            pbig = out_dir / f"{prefix}.jpg"
             crop.resize((wbig, hbig), Image.LANCZOS).save(pbig, quality=92)
             written.append({"file": str(pbig), "w": wbig, "h": hbig})
             result["crop"] = {"y0": y0, "crop_w": crop.width, "crop_h": crop.height}
