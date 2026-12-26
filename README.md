@@ -2,79 +2,127 @@
 
 # Gemini 网页版生图（MiniMax Code 插件）
 
-通过本机 Google Chrome 已登录的 Gemini 网页图片工作台（`gemini.google.com/image`，Nano Banana 3）生成公众号封面、海报与信息图。**消耗 Google 账号的 Gemini 生图额度，不调用付费 Gemini API，不需要 API Key。**
+通过本机 Google Chrome 已登录的 Gemini 网页图片工作台（`gemini.google.com/image`，Nano Banana 3）生成海报、插画、文章配图、横幅、信息图等各类图片，也可以基于参考图局部改图。**消耗 Google 账号的 Gemini 生图额度，不调用付费 Gemini API，不需要 API Key。**
 
 > 非 Google 官方出品的社区插件。Gemini 为 Google 商标，使用时请遵守 Google 的服务条款与账号额度规则。
 
-## 解决什么问题
+## 能帮你做什么
 
-写技术文章时封面常有中文标题、多组套餐名和具体数字，普通文生图容易写错字。本插件把「在 Gemini 网页版生图 → 取回高清原图 → 居中裁成公众号 2.35:1 → 视觉核对文字 → 局部改错/写进文章」固化为**三段 `run_code` 脚本模板**（另附一段可直接复制的局部改图脚本）。主生图链路只需 3 次脚本调用（另含文字核对与收尾），不用二十多次手动工具往返。
+适用场景很日常：做活动海报、给文章或 PPT 画配图、生成横幅主视觉、画知识/概念信息图，或者对一张已有的图改字、改数字、换细节。
+
+它解决的是「想用 Gemini 网页版额度直接出图，又不想在浏览器里一步步手动点」的问题：插件把「打开工作台 → 选比例提交 → 排队续等 → 取回高清无损原图」固化为**三段 `run_code` 脚本模板**，另附一段可直接复制的局部改图脚本。主生图链路只需 3 次脚本调用（另含文字核对与收尾），不用二十多次手动工具往返。包内同时内置了一个可选的公众号封面裁剪输出模式（`mode: "wechat"`）。
 
 ## 直接复制示例
 
-- 「用 Gemini 给这篇公众号文章生成封面：主标题『周额度实测』，副标题『3 家 AI 编程订阅对比』，四张卡片分别是 MPlan Build 18.5 亿、M4 4.5–5 亿、OpenCode Go 53 亿（高亮）、Kimi 1.55 亿，插入到 article.md 开头」
-- 「用 Gemini 画一张深色科技风的信息图，说明缓存命中、多账号归因、闲时半价三个坑」
-- 紧接刚生成封面的同一对话发：「保持上一张封面其它不变，只把第 3 张卡片的数字 53 亿改成 37 亿」
-- 改本地已有图片文件时给出绝对路径（Agent 会复用当前 Gemini 标签页或用 `tab_open` 打开 `/image` 工作台；改图脚本沿用页面当前比例，需要特定比例就在指令里写明）：「用 Gemini 把 `/path/to/cover.jpg` 里右下角的数字改成 37，其它版式不变，输出 16:9 图片」
+- 「用 Gemini 画一张秋日露营主题的横版海报，暖色调插画风，主标题『去山野』、副标题『周末露营计划』，原图输出，文件名前缀用 poster」
+- 「用 Gemini 画一张『手冲咖啡三步法』知识信息图，浅色简洁背景，三个步骤各有一句简短中文标题和一个简单小图标，排版清爽、中文无错字，用 raw 模式只要原图、不要裁切」
+- 「用 Gemini 给一篇讲城市骑行的文章配一张 16:9 的电影感光影横幅插图，画面里不要文字，用 raw 模式原图输出并存到 images/ 目录」
+- 紧接刚出图的同一对话发：「保持上一张海报的版式和配色不变，只把副标题改成『春季特惠』，其它都不要动」
+- 改本地已有图片文件时给出绝对路径（Agent 会复用当前 Gemini 标签页或用 `tab_open` 打开 `/image` 工作台；改图脚本沿用页面当前比例，需要特定比例就在指令里写明）：「用 Gemini 修改本地图片 `/path/to/poster.png`：把右上角的日期从 6 月改成 7 月，其它元素保持不变，用 raw 模式原图保存」
 
-**预期产物**（`prefix` 默认为 `"cover"`，传自定义 `prefix` 可改变文件名前缀）：
+## 输出模式与产物文件
 
-| 模式 | 在 `outDir` 下生成的文件 | 说明 |
+所有模式都会先落一张 Gemini 的**无损原图 PNG**（实测通常为 1344×756）。文件名前缀 `prefix` 默认是 `"cover"`（沿用了早期封面场景的命名），普通海报/插画可以让 Agent 传 `prefix`（例如 `"poster"`），原图文件名就是 `poster.png`（只有 `wechat` 模式才会额外产出 `poster.jpg` 等 JPG）：
+
+| `mode` 取值 | 在 `outDir` 下生成的文件（以前缀 `cover` 为例） | 适用场景 |
 |---|---|---|
-| `wechat`（默认，公众号封面） | `cover.png`、`cover.jpg`、`cover_900x383.jpg` | `cover.png` 是 Gemini 无损原图（实测通常 1344×756）；`cover.jpg` 居中裁成 2.35:1、宽 2400（通常 2400×1021），供公众号封面注入；`cover_900x383.jpg` 为 900×383。 |
-| `raw`（普通配图/海报） | 仅 `cover.png` | 原图落盘，不裁 2.35:1。 |
+| `raw` | 仅 `cover.png` | 海报、插画、横幅、普通配图/信息图——原图落盘，不裁切。 |
+| `wechat`（**脚本参数缺省值**，公众号封面专用） | `cover.png`、`cover.jpg`、`cover_900x383.jpg` | 额外居中裁成公众号 2.35:1 比例：`cover.jpg` 宽 2400（通常 2400×1021）供公众号封面用，`cover_900x383.jpg` 为 900×383。 |
 
-生成后 Agent 会先按技能要求核对封面文字与裁切，再决定写入文章或继续改图。
+**注意缺省值**：因为脚本里 `mode` 参数的缺省值是 `"wechat"`，**做普通图片只要原图时，记得在指令里说「原图输出」或「用 raw 模式」**，Agent 就会传 `mode: "raw"`。生成落盘后，Agent 会按技能要求先核对图片文字与构图/裁切安全区，有错字可接着局部改图。
 
-## 前置条件
+## 依赖一览（安装前必读）
 
-- **平台与系统**：macOS 上的 MiniMax Code **桌面端本地会话**。脚本依赖本机浏览器扩展、`bash` 与 `/tmp` 临时路径，不支持云端沙箱、纯 CLI 无桌面会话或 Windows 原生环境。
-- **浏览器与账号**：你自己的 Google Chrome 已登录 `https://gemini.google.com`（免费 Google 账号或 Google AI Plus/Pro 订阅均可，具体生图额度以 Google 官方规则为准），并已安装连接 MiniMax Code 的浏览器扩展 `mcode-browser`。首次使用建议先在 Chrome 里手动确认 `https://gemini.google.com/image` 能正常打开并生图。
-- **Gemini 界面语言**：**建议中文界面**。脚本主选择器按中文按钮文案适配；非中文界面可能退化到提示你手动补点发送（返回 `submitted: false` 或 `pending`）。
-- **Python 3 与 Pillow**：仅用于本地图片解码与裁剪，无需安装任何 npm 包。请确认 Agent 可调用的 `python3` 带 Pillow：
+本插件是**纯 Skill 脚本型插件**：包本身不内置浏览器控制服务，也不会自动安装它。三段脚本直接调用的 `mcp__mcode-browser__*` 工具来自 MCode 官方插件**「浏览器扩展」（`mcode-browser`）**。如果没装这个官方插件、或它对应的 Chrome 扩展没连上，本插件的脚本**无法运行**。
 
-  ```bash
-  python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
-  # 若报 ModuleNotFoundError，用同一个 python3 安装：
-  python3 -m pip install Pillow
-  ```
+| 依赖 | 是否必需 | 作用 | 准备方式 |
+|---|---|---|---|
+| MCode 官方插件**「浏览器扩展」（`mcode-browser`）** | **必需（硬依赖）** | 提供 `mcp__mcode-browser__*` 工具（标签组管理、打开网页、输入、点击、`evaluate`、传文件 `attach_files` 等） | 见下方第 1 步 |
+| **Google Chrome（≥ 116）** + **MiniMax Code 浏览器扩展** + 已登录的 **Gemini** | **必需** | 真正在你自己已登录的 Chrome 里打开 Gemini 页面生图 | 见下方第 2 步 |
+| **macOS + MiniMax Code 桌面端本地会话**（含 `bash` 与 `/tmp`） | **必需（运行环境）** | 脚本运行与临时文件存放 | 在 macOS 桌面端本地对话使用（不支持云端沙箱、纯 CLI 无桌面会话或 Windows 原生环境） |
+| **`python3` 与 Pillow** | **必需** | 本地解码图片与可选的裁剪（无需装任何 npm 包） | 见下方第 3 步 |
+| 模型看图能力，或 `mcode-tools` 的 `describe_images` 连接器 | 可选（仅文字核对用） | 核对图内文字有没有画错 | 模型能看图就直接核对，或由连接器核对、或人工查看；不影响图片生成本身 |
 
-  若 pip 报 `externally-managed-environment`（如 Homebrew Python 受 PEP 668 保护），建议用 `python3 -m venv /tmp/cover-venv && /tmp/cover-venv/bin/python3 -m pip install Pillow` 建虚拟环境安装，并把 `/tmp/cover-venv/bin/python3` 这个解释器路径告诉 Agent（或改用 python.org 官方安装版）。
+## 详细安装与准备步骤（先装依赖）
 
-  注意：macOS 常有多个 `python3`（如 `/usr/bin/python3` 与 Homebrew/官网安装版）。如果你在终端里能 import Pillow、插件里却报缺模块，多半是 Agent 进程解析到了另一个 `python3`，告诉 Agent 用哪个解释器绝对路径即可。
-- **公众号文章目录结构（仅写进文章时需要）**：若要把封面插入 `article.md`，图片目录请用该 `article.md` 同级下的 `images/`。只有当本机装有另一个独立的 `wechat-publish` 技能脚本 `transform.py` 且工作区是 `articles/<slug>/article.md` 结构时，插件才会顺带调用它做转换校验；**没装 `wechat-publish` 不影响封面图片生成**。
+### 第 1 步：在 MCode 安装官方插件「浏览器扩展」（`mcode-browser`）
 
-## 安装与启用
+1. 打开 MiniMax Code 的**插件市场**，搜索**「浏览器扩展」**（插件机器名为 `mcode-browser`，MiniMax 官方提供），点安装并确认已启用。注意：这一步装的是 MCode 插件本体；**设置 → 浏览器 → 浏览器扩展** 页面管的是下一步的 Chrome 扩展。
+2. 装好后，MCode 会提供**「打开浏览器设置」**入口（对应官方插件的 `postInstall` 引导）；点它或手动进入 **设置 → 浏览器 → 浏览器扩展**，接着做第 2 步。
+3. 在插件管理列表确认**「浏览器扩展」**处于**已启用**状态。如果你本机还装过本地开发版的 `mcode-browser`，建议只留官方市场版启用、把开发版停用，避免官方工具被分配到带 `_2` 等后缀的别名前缀（本脚本默认调用的是 `mcp__mcode-browser__` 前缀，别名前缀不一致会导致找不到工具）。
+
+### 第 2 步：在 Chrome 里安装并连上 MiniMax Code 浏览器扩展
+
+官方「浏览器扩展」插件是本机连接桥，真正在浏览器里执行动作的是 Chrome 里的 **MiniMax Code 浏览器扩展**（两个是一套的，缺一不可）：
+
+1. **安装浏览器扩展**：在 MCode **设置 → 浏览器 → 浏览器扩展** 按页面指引安装对应扩展；也可以直接去 Chrome 应用商店安装 **MiniMax Code**：`https://chromewebstore.google.com/detail/minimax-code/dikdibhbmegbieeigjacifcjdockofko`（要求 Chrome **116** 及以上版本）。
+   - **如果 Chrome 商店打不开**（例如网络受限）：在同一个 MCode **设置 → 浏览器 → 浏览器扩展** 页面点**「手动安装」**，按指引下载离线包安装。
+   - **如果装了但被关掉了**：在 Chrome 地址栏打开 `chrome://extensions`，把 MiniMax Code 的开关打开（MCode 设置页里也有「去开启」按钮）。
+2. **确认已连接**：看 Chrome 工具栏上的 MiniMax Code 扩展图标，必须显示绿色 **`ON`** 徽标才算连上本机程序。刚装完或刚开启时等约 30 秒再试。
+3. **本地会话直接连**：本插件在 macOS 桌面端本地会话中通过本地桥接（local bridge）驱动 Chrome 扩展，不走云端审批链路，因此首次访问 `gemini.google.com` 不会弹「域名授权确认」框；装好并确认工具栏图标显示绿色 **`ON`** 后，直接进入下一步即可。
+4. **登录 Gemini**：在这个 Chrome 里打开 `https://gemini.google.com` 登录你自己的 Google 账号（免费账号或 Google AI Plus/Pro 订阅均可，生图额度以 Google 官方规则为准）。界面语言**建议设为中文**（脚本主选择器按中文按钮文案适配；非中文界面可能退化到提示你手动补点发送，返回 `submitted: false` 或 `pending`）。首次建议手动确认 `https://gemini.google.com/image` 能正常打开并生图。
+
+### 第 3 步：准备 Python 3 与 Pillow
+
+仅用于本地图片解码和可选裁剪，无需安装任何 npm 包。请确认 Agent 可调用的 `python3` 带 Pillow：
+
+```bash
+python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
+# 若报 ModuleNotFoundError，用同一个 python3 安装：
+python3 -m pip install Pillow
+```
+
+- **若 pip 报 `externally-managed-environment`**（如 Homebrew Python 受 PEP 668 保护）：运行 `python3 -m venv /tmp/img-venv && /tmp/img-venv/bin/python3 -m pip install Pillow` 建虚拟环境安装，然后告诉 Agent 运行脚本时在命令前加上 `PATH=/tmp/img-venv/bin:$PATH`（因为第 3 段模板里默认调的是 `python3`），或者改用 python.org 官方安装版。
+- **多 `python3` 路径问题**：macOS 常有 `/usr/bin/python3` 与 Homebrew/官网安装版等多个 `python3`。如果你在终端里能 import Pillow、插件里却报缺模块，多半是 Agent 进程解析到了另一个 `python3`，告诉 Agent 用哪个解释器路径即可。
+
+### 第 4 步：一句话自检依赖是否就绪（可选，不生图）
+
+在 Mac 的桌面端对话里把下面这句发给 Agent，一次性检查官方插件、Chrome 连接和 Pillow（不会触发任何生图）：
+
+> 「帮我检查 MCode 官方「浏览器扩展」(`mcode-browser`) 插件是否启用、我的 Chrome 浏览器扩展能否连上，并用 `python3 -c 'import PIL'` 检查 Pillow 是否可用，只检查不生图。」
+
+## 安装本插件（Gemini 生图）
+
+确认上面第 1、2 步的官方「浏览器扩展」插件与 Chrome 扩展已就绪后，再安装本插件：
 
 - **方式一 · 从 Git 仓库导入**：MiniMax Code 插件市场 →「创建」→「从 Git 仓库导入」→ 粘贴 `https://github.com/yujuntea/mcode-gemini-image-plugin`（插件包就在仓库根目录）。
 - **方式二 · 本地目录安装**：克隆或下载本仓库后，把包含 `.minimax-plugin/plugin.json` 的整个目录复制为 `~/.minimax/plugins/gemini/`，确保入口文件位于 `~/.minimax/plugins/gemini/.minimax-plugin/plugin.json`（不要多套一层同名目录）。MiniMax Code 会自动扫描识别并默认启用（来源显示本地/个人）。若当前会话里还没出现 `gemini:gemini-image` 技能，新开一个会话或在插件管理面板确认 `gemini` 已启用即可。
-- 在桌面客户端导入或本地安装后默认启用，无需额外设置；本插件依赖你本机的 Chrome 浏览器，只适用于桌面端本地会话，不支持云端会话，也不需要连接任何 App 或填写 API Key。
+- 在桌面客户端导入或本地安装后默认启用，无需额外设置；本插件只适用于 macOS 桌面端本地会话，不需要连接任何 App 或填写 API Key。
 
 ## 工作原理
 
-`skills/gemini-image/SKILL.md` 内含可直接运行的脚本模板，由 Agent 通过 `run_code` 执行：
+`skills/gemini-image/SKILL.md` 内含可直接运行的脚本模板，由 Agent 通过 `run_code` 执行（内部通过 `tools["mcp__mcode-browser__evaluate"]` 等方括号形式调用官方「浏览器扩展」插件的工具）：
 
-1. **提交**：在本插件专属标签组打开 `/image` 工作台 → 输入提示词 → 在页面脚本里先保存已有图片基线、再选 `16:9` 并点「发送」→ 立即返回（约 10–20 秒）。
+1. **提交**：在本插件专属标签组打开 `/image` 工作台 → 输入提示词 → 在页面脚本里先保存已有图片基线、再选指定宽高比（默认 `16:9`）并点「发送」→ 立即返回（约 10–20 秒）。`aspectRatio` 支持传 `1:1` 等比例字符串，但除 `16:9`（已实测端到端通过）外，其它比例能否选中取决于当前 Gemini 菜单文案，建议核对出图尺寸。
 2. **等图（幂等可续等）**：每次在页面内短轮询（单次 `evaluate` 不超过 18 秒，远低于约 90 秒的工具超时），拿到新图后用 `<canvas>` 转为 PNG dataURL。排队慢时原样重跑本段续等，**不会重复发送提示词、不会重复消耗生图额度**。
-3. **取图、解码与裁剪**：按约 5.8 万字符分片把 base64 读回本机，写入临时文件后调用包内 `skills/gemini-image/scripts/cover_tools.py` 解码并按 2.35:1 居中裁剪落盘，临时文件自动清理。
+3. **取图与落盘**：按约 5.8 万字符分片把 base64 读回本机，写入临时文件后调用包内 `skills/gemini-image/scripts/cover_tools.py` 解码保存无损 PNG（只有 `wechat` 模式才额外裁 2.35:1 的 JPG），临时文件自动清理。
 4. **局部改图**（改错字、改数字/配色）：在目标标签页跑专用的「改图准备与提交」脚本挂载参考图并发出改图指令，随后接第 2、3 段取图落盘（用返回的 `genId` 校验防止拿错图）。想保留上一版可改 `prefix` 或先备份旧文件。
 
-内置护栏：提示词已发出但比例没选上会明确报 `ratioOk: false` 并禁止盲目重发；快照兜底点击会跳过处于禁用态的发送按钮；页面刷新导致基线丢失或 `genId` 不属于本轮生成时显式报错，不会拿旧图冒充。
+内置护栏：提示词已发出但比例没选上会明确报 `ratioOk: false` 并禁止盲目重发；快照兜底点击会跳过处于禁用态的发送按钮；页面刷新导致基线丢失或 `genId` 不属于本轮生成时显式报错，不会拿旧图冒充。`SKILL.md` 里另附了一段公众号封面的提示词写法参考，画其它类型的图直接用你自己的画面描述即可。
+
+### 可选：公众号封面模式（`mode: "wechat"`）
+
+这一小节只针对写公众号的用户，普通生图可以忽略：
+
+- `wechat` 模式会额外产出 2.35:1 居中裁切图，提示词写法上通常讲究「中间横向安全带」（`SKILL.md` 里预置的封面提示词模板只是其中一种卡片排版参考，可自由替换）。
+- 若要把封面插入 `article.md`，图片目录用该 `article.md` 同级下的 `images/`，Agent 会在 `# 一级标题` 下一行插入 `![封面：...](images/cover.jpg)`。
 
 ## 常见问题与排查
 
+- **找不到 `mcp__mcode-browser__*` 工具，或报 `NEEDS_HUMAN` /「扩展已安装，但还没连上本机程序」**：先检查 MCode 官方「浏览器扩展」插件是否已启用（若同时存在带 `_2` 后缀的另一组同名工具，把本地开发版停用）；再检查 Chrome 是否已打开、MiniMax Code 扩展是否在 `chrome://extensions` 里开启且工具栏图标显示绿色 **`ON`**。刚装好或刚开启时等约 30 秒再让 Agent 重试；报 `NEEDS_HUMAN (install_extension)` 表示还没装 Chrome 扩展，报 `NEEDS_HUMAN (enable_extension)` 表示扩展开关被关掉了。
 - **排队久 / 返回 `pending: true`**：Gemini 高峰排队可能超过 4 分钟。第 2 段单次最多等约 280 秒，没等到会返回 `pending: true`，Agent 原样重跑第 2 段即可续等；不要因为慢就手动重跑第 1 段。
-- **封面数字或中文写错**：优先在**同一个对话**里发局部改图指令（如「只把第 3 张卡片的 X 改成 Y，其它完全不变」），比整张重抽稳定。
+- **图里的文字或数字写错了**：优先在**同一个对话**里发局部改图指令（如「只把右上角的 6 月改成 7 月，其它完全不变」），比整张重抽稳定。
 - **报 `baseline __geminiBaseSrcs missing` 或 `genId mismatch`**：多半是生成途中页面被刷新/跳转，或标签页被别的任务复用。让 Agent 按页面实际状态重新走流程即可，不会拿页面旧图充数。
 - **审核拒图或额度用尽**：插件遵守 Google 自身的额度与内容审核规则。若 Gemini 页面提示额度耗尽或拒绝生成，调整提示词措辞或查看 Google 账号额度状态。
 - **标签页收尾**：完成后默认只关闭本插件自己的标签组（`group_done`），不动你其它 Chrome 标签。想在浏览器里继续手动操作，可让 Agent 保留标签组。
 
 ## 网络访问与数据处理说明（隐私）
 
-- **浏览器访问的网络目标**：仅访问 `https://gemini.google.com` 及该网页自身加载的 Google 静态资源/CDN 域名（Chrome 原有会话自动携带用户自己的 Cookie）。Cookie、账号密码、登录态**不会被脚本读取或写出**。
+- **浏览器控制通道**：网页动作通过官方「浏览器扩展」（`mcode-browser`）插件的本机服务和 Chrome 扩展执行。Cookie、账号密码、登录态**不会被本插件脚本读取或写出**（Chrome 原有会话自行携带登录态）。
+- **浏览器访问的网络目标**：仅访问 `https://gemini.google.com` 及该网页自身加载的 Google 静态资源/CDN 域名。
 - **本地脚本**：`cover_tools.py` 只用 Python 标准库和 Pillow 处理本地文件，**完全不发起网络请求**。
 - **图片传输路径**：图片通过页面内 `<canvas>` 转为 base64 读回到本机内存，再落盘到你指定的本地目录；**不调用页面下载按钮，不经过第三方图床或中转服务器**。
-- **视觉核对的数据去向（重要）**：核对封面文字时图片一定会离开本地图片文件进入模型环节——如果当前对话模型本身支持看图，Agent 用 `read` 直接读取本地图片核对，**图片会作为多模态输入随模型请求发送给你当前使用的模型服务提供方**，但不会再额外上传到临时图床。如果模型不支持直接看图，技能指引会先加载 `mcode-tools-master` 技能，再调用 `mcode-tools upload_temp_url`（把封面图上传到 MiniMax Matrix 临时空间换取临时 URL）和 `describe_images` 连接器核对——**这条路径会把封面图片上传到 MiniMax 临时存储并传给视觉理解服务**。如不希望图片外发，最稳妥的方式是由你本人直接在本地查看核对（并让 Agent 跳过图片读取与上传步骤）。
+- **视觉核对的数据去向（重要）**：用模型核对图片文字时，图片一定会从本地文件进入模型环节——如果当前对话模型本身支持看图，Agent 用 `read` 直接读取本地图片核对，**图片会作为多模态输入随模型请求发送给你当前使用的模型服务提供方**，但不会再额外上传到临时图床。如果模型不支持直接看图，技能指引会先加载 `mcode-tools-master` 技能，再调用 `mcode-tools upload_temp_url`（把图片上传到 MiniMax Matrix 临时空间换取临时 URL）和 `describe_images` 连接器核对——**这条路径会把图片上传到 MiniMax 临时存储并传给视觉理解服务**。如不希望图片外发，最稳妥的方式是由你本人直接在本地查看核对（并让 Agent 跳过图片读取与上传步骤）。
 - 本插件只操作自己创建/复用的浏览器标签组，不改你的 Gemini 设置、不清理 Cookie，完成后按你的需要关闭自己的标签组。
 
 ## License

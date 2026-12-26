@@ -2,79 +2,127 @@
 
 # Gemini Web Image Generation (MiniMax Code Plugin)
 
-Generate WeChat article covers, posters, and infographics through the Gemini web image workspace (`gemini.google.com/image`, Nano Banana 3) in your own logged-in Google Chrome. **Uses your Google account's Gemini quota — no paid Gemini API calls, no API key required.**
+Generate posters, illustrations, article illustrations, banners, infographics, and more through the Gemini web image workspace (`gemini.google.com/image`, Nano Banana 3) in your own logged-in Google Chrome — or edit an existing image with a reference. **Uses your Google account's Gemini image quota — no paid Gemini API calls, no API key required.**
 
 > Unofficial community plugin, not affiliated with Google. Gemini is a trademark of Google LLC; please follow Google's terms of service and account quota rules.
 
-## Why this plugin
+## What it can do
 
-Technical article covers often need exact Chinese titles, plan names, and specific numbers, which text-to-image prompts frequently get wrong. This plugin turns "generate in Gemini on the web → retrieve the high-res image → center-crop to WeChat's 2.35:1 ratio → verify text with vision → fix typos locally or insert into the article" into **three `run_code` script templates** (plus a ready-to-run local-edit template). The main generation flow takes just 3 script calls (plus text verification and cleanup), instead of twenty-plus manual tool round trips.
+Use cases: event and campaign posters, article and slide illustrations, cover banners, concept/knowledge infographics, or refining text, numbers, and details on an existing image.
+
+Instead of driving Gemini step by step with dozens of manual browser tool calls, the plugin packages the core flow — **open the workspace → submit with a target aspect ratio → poll and resume across queues → retrieve the lossless original image** — into **three `run_code` script templates**, plus a ready-to-run local-edit script template. It also includes an optional crop/output mode for WeChat Official Account covers (`mode: "wechat"`).
 
 ## Copy-and-paste prompts
 
-- "Generate a WeChat cover for this article with Gemini: main title 'Weekly Quota Test', subtitle '3 AI Coding Plans Compared', four cards for MPlan Build 1.85B, M4 0.45–0.5B, OpenCode Go 5.3B (highlighted), and Kimi 155M; insert it at the top of article.md"
-- "Use Gemini to draw a dark tech-style infographic about three pitfalls: cache hits, multi-account attribution, and off-peak discounts"
-- Right after generating a cover in the same conversation: "Keep everything else in the previous cover unchanged and only change the number 5.3B on card 3 to 3.7B."
-- To edit an existing local image file, give its absolute path (the agent reuses a current Gemini tab or opens `/image` via `tab_open`; the edit script keeps the page's current aspect ratio, so state it explicitly if needed): "Edit `/path/to/cover.jpg` with Gemini: keep the layout unchanged, change the bottom-right number to 37, and output a 16:9 image."
+- "Use Gemini to draw a warm-toned autumn camping poster, illustration style, main title 'Into the Wild', subtitle 'Weekend Camping Plan', landscape layout, save the raw original image with filename prefix `poster`"
+- "Use Gemini to create a clean, light-background infographic titled '3 Steps to Pour-over Coffee', with three steps each having one short Chinese heading and a simple icon, clear layout and accurate Chinese text, output raw original image (no cropping)"
+- "Use Gemini to generate a 16:9 cinematic banner illustration for an article about urban cycling, dramatic lighting, no text in the image, output the raw original image and save it to the `images/` folder"
+- Right after generating an image in the same conversation: "Keep the layout and colors of the previous poster unchanged and only change the subtitle to 'Spring Sale'."
+- To edit an existing local image file, give its absolute path (the agent reuses a current Gemini tab or opens `/image` via `tab_open`; the edit script keeps the page's current aspect ratio, so state it explicitly if needed): "Edit `/path/to/poster.png` with Gemini: change the date in the top-right corner from June to July, keep everything else the same, and save the raw original image."
 
-**Expected output** (with default `prefix` of `"cover"`, changeable via custom `prefix`):
+## Output modes and files
 
-| Mode | Files written to `outDir` | Description |
+All modes write a **lossless PNG original** from Gemini (typically 1344×756 in our tests). By default the filename prefix is `cover` (a historical name from the WeChat cover use case); for general images, just tell the agent to pass a `prefix` like `poster`: the original PNG will be saved as `<prefix>.png` (plus `<prefix>.jpg` JPEGs only in `wechat` mode).
+
+| `mode` value | Files written to `outDir` (with `prefix = "cover"`) | When to use |
 |---|---|---|
-| `wechat` (default, for WeChat covers) | `cover.png`, `cover.jpg`, `cover_900x383.jpg` | `cover.png` is the lossless original from Gemini (typically 1344×756); `cover.jpg` is center-cropped to 2.35:1 at width 2400 (typically 2400×1021) for WeChat cover injection; `cover_900x383.jpg` is 900×383. |
-| `raw` (general illustrations/posters) | `cover.png` only | Original image, no 2.35:1 cropping. |
+| `raw` | Only `cover.png` | General posters, illustrations, banners, and infographics — original image as-is, no cropping. |
+| `wechat` (**script default**, for WeChat Official Account covers) | `cover.png`, `cover.jpg`, `cover_900x383.jpg` | Additionally center-crops to WeChat's 2.35:1 ratio: `cover.jpg` at width 2400 (typically 2400×1021) for cover upload and `cover_900x383.jpg` (900×383). |
 
-Passing a custom `prefix` changes the base filename accordingly. After the files are written, the agent verifies the text and crop safety via vision before using or editing the image.
+**Important about the default**: because the script's `mode` parameter defaults to `"wechat"`, **say "raw original image" or "output as raw" in your prompt** when you only want the uncropped original for general images; the agent will pass `mode: "raw"`. After saving, the agent verifies text and layout/crop safety via vision before using or editing the image, and can fix typos locally.
 
-## Prerequisites
+## Dependencies at a glance (read before installing)
 
-- **Platform & OS**: MiniMax Code **desktop local session on macOS**. The scripts rely on a local Chrome extension, `bash`, and `/tmp` for temporary files; cloud sandboxes, non-desktop CLI sessions, and native Windows environments are not supported.
-- **Browser & account**: Your own Google Chrome logged into `https://gemini.google.com` (a free Google account or Google AI Plus/Pro subscription works, subject to Google's own image-generation quota rules), with MiniMax Code's browser extension `mcode-browser` installed and connected. For a first run, confirm manually in Chrome that `https://gemini.google.com/image` opens and can generate an image.
-- **Gemini UI language**: **Chinese is recommended.** The script selectors primarily match Chinese button labels; under a non-Chinese UI they may degrade to prompting you to click Send manually (`submitted: false` or `pending`).
-- **Python 3 with Pillow**: Only used locally to decode and crop images; no npm packages needed. Verify that the `python3` visible to the agent has Pillow:
+This plugin is a **Skill-script plugin**: it does not bundle or auto-install its own browser tools. Its scripts call `mcp__mcode-browser__*`, which are provided by MiniMax Code's official plugin **「浏览器扩展」（`mcode-browser`）**. If that official plugin or its companion Chrome extension is missing or disconnected, this plugin's scripts **cannot run**.
 
-  ```bash
-  python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
-  # If ModuleNotFoundError is raised, install into that same interpreter:
-  python3 -m pip install Pillow
-  ```
+| Dependency | Required? | What it is used for | How to prepare |
+|---|---|---|---|
+| MCode official plugin **「浏览器扩展」（`mcode-browser`）** | **Required** | Provides `mcp__mcode-browser__*` tools (tab groups, navigation, typing, clicking, evaluate, `attach_files`, etc.) | See Step 1 below |
+| **Google Chrome (≥ 116)** + **MiniMax Code Chrome extension** + logged-in **Gemini** | **Required** | Actually opens `gemini.google.com/image` in your own logged-in browser | See Step 2 below |
+| **macOS + MiniMax Code desktop local session** (with `bash` and `/tmp`) | **Required** | Runtime environment for the scripts and temp files | Use a local desktop chat on macOS (cloud sandbox / non-desktop CLI / native Windows are unsupported) |
+| **`python3` with Pillow** | **Required** | Local image decoding and optional cropping (no npm packages needed) | See Step 3 below |
+| Model vision or `mcode-tools` `describe_images` connector | Optional (verification only) | Checks whether text inside the generated image is drawn correctly | Covered by your model reading the image, or by the connector (or manual check); does not affect image generation itself |
 
-  If pip reports `externally-managed-environment` (e.g., Homebrew Python protected by PEP 668), create a virtual environment with `python3 -m venv /tmp/cover-venv && /tmp/cover-venv/bin/python3 -m pip install Pillow` and give the agent `/tmp/cover-venv/bin/python3` as the interpreter path (or use a python.org installer build).
+## Setup guide: install dependencies first
 
-  Note: macOS often has multiple `python3` binaries (`/usr/bin/python3` vs Homebrew / python.org builds). If Pillow imports in your terminal but fails inside MiniMax Code, the agent is resolving a different `python3` — tell the agent which interpreter path to use.
-- **Article layout for WeChat insertion**: To have the cover inserted into `article.md`, keep images in an `images/` folder next to that `article.md`. The plugin only calls `transform.py` from the separate `wechat-publish` skill if that script exists on your machine and the workspace matches the `articles/<slug>/article.md` layout; not having `wechat-publish` never blocks cover generation.
+### Step 1: Install the official MCode plugin 「浏览器扩展」（`mcode-browser`）
 
-## Install and enable
+1. In MiniMax Code, open **插件市场 (Plugin Marketplace)**, search for **「浏览器扩展」** (plugin name `mcode-browser`, official source), and click Install / Enable. Note: this step installs the MCode plugin itself; the **设置 → 浏览器 → 浏览器扩展** page manages the Chrome extension in Step 2.
+2. After installation, MCode offers an **「打开浏览器设置」** (Open browser settings) entry (the official plugin's `postInstall` prompt). Click it (or open **设置 → 浏览器 → 浏览器扩展** manually) to continue with Step 2.
+3. Confirm in the plugin management list that **「浏览器扩展」** is **enabled**. If you also have a local development copy of `mcode-browser` installed, disable it and keep only the official marketplace one enabled — otherwise the official tools may be registered under a `_2`-suffixed alias prefix while this plugin's scripts call `mcp__mcode-browser__` by default.
+
+### Step 2: Install and connect the MiniMax Code extension in Chrome
+
+The official「浏览器扩展」plugin is the local bridge; the actual browser actions are performed by the **MiniMax Code** extension inside your Chrome:
+
+1. **Install the Chrome extension**: In MCode **设置 → 浏览器 → 浏览器扩展**, follow the page instructions to install the matching Chrome extension. You can also install **MiniMax Code** directly from the Chrome Web Store: `https://chromewebstore.google.com/detail/minimax-code/dikdibhbmegbieeigjacifcjdockofko` (requires Chrome **116** or newer).
+   - **If the Chrome Web Store won't load** (e.g., network restrictions): click **「手动安装」** (Manual install) on the same MCode **设置 → 浏览器 → 浏览器扩展** page and follow the offline-package instructions.
+   - **If it is installed but turned off**: open `chrome://extensions` in Chrome and turn the MiniMax Code toggle ON (or use the「去开启」entry in MCode's browser settings page).
+2. **Confirm it is connected**: Look at the MiniMax Code extension icon in Chrome's toolbar — it must show a green **`ON`** badge. Right after installing, wait about 30 seconds for it to connect to the local program.
+3. **Direct local connection**: In a macOS desktop local session, this plugin drives Chrome via the local bridge rather than the cloud approval path — the first visit to `gemini.google.com` does not show a domain-approval popup. Once the extension icon shows a green **`ON`** badge, proceed straight to the next step.
+4. **Log in to Gemini**: In this Chrome, open `https://gemini.google.com` and log into your own Google account (free account or Google AI Plus/Pro subscription, subject to Google's quota rules). We recommend setting Gemini's UI language to **Chinese** (the script's main selectors match Chinese labels; on non-Chinese UIs it may fall back to asking you to click Send manually). Confirm manually that `https://gemini.google.com/image` opens and can generate an image.
+
+### Step 3: Prepare Python 3 with Pillow
+
+Only used locally to decode images and optionally crop them; no npm packages needed. Check that the `python3` visible to the agent has Pillow:
+
+```bash
+python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
+# If ModuleNotFoundError is raised, install into that same interpreter:
+python3 -m pip install Pillow
+```
+
+- **If pip reports `externally-managed-environment`** (e.g., Homebrew Python protected by PEP 668): run `python3 -m venv /tmp/img-venv && /tmp/img-venv/bin/python3 -m pip install Pillow`, then tell the agent to prepend `PATH=/tmp/img-venv/bin:$PATH` when running the script (because Stage 3 invokes `python3` by default), or switch to a python.org installer build.
+- **Multiple `python3` binaries**: macOS often has both `/usr/bin/python3` and Homebrew/python.org builds. If Pillow imports in your terminal but fails inside MiniMax Code, the agent is resolving a different `python3` — tell the agent which interpreter path to use.
+
+### Step 4: One-line readiness self-check (optional)
+
+Send this to the agent in a desktop conversation on your Mac — it checks the MCode plugin, the Chrome connection, and Pillow without generating any image:
+
+> "Check that the official MiniMax Code plugin 「浏览器扩展」 (`mcode-browser`) is installed and enabled, that my Chrome MiniMax Code extension is connected, and that `python3 -c 'import PIL'` works. Only check readiness — do not generate any image."
+
+## Install this plugin (Gemini image)
+
+Make sure Steps 1–2 above (the「浏览器扩展」plugin and connected Chrome extension) are already working:
 
 - **Option 1 · Import from Git repository**: In MiniMax Code, go to Plugin Marketplace →「创建」(Create) →「从 Git 仓库导入」(Import from Git repository), and paste `https://github.com/yujuntea/mcode-gemini-image-plugin` (the plugin package is at the repository root).
 - **Option 2 · Install from local folder**: Clone or download this repository, then copy the folder containing `.minimax-plugin/plugin.json` to `~/.minimax/plugins/gemini/` so that the manifest lands at `~/.minimax/plugins/gemini/.minimax-plugin/plugin.json` (do not nest an extra directory level). MiniMax Code scans and enables it by default (source shows as local/personal). If the `gemini:gemini-image` skill does not appear in your current conversation right away, open a new conversation or check that `gemini` is enabled in the plugin management panel.
-- Once imported or copied locally in the desktop client, the plugin is enabled by default with no extra toggle. It relies on your local Chrome browser and works only in desktop local sessions (not cloud sessions); no App connection or API key setup is needed.
+- Once imported or copied locally in the desktop client, this plugin is enabled by default with no extra toggle. It works only in macOS desktop local sessions, with no App connection or API key setup needed.
 
 ## How it works
 
-`skills/gemini-image/SKILL.md` contains ready-to-run script templates that the agent executes via `run_code`:
+`skills/gemini-image/SKILL.md` contains ready-to-run script templates that the agent executes via `run_code` (calling `mcp__mcode-browser__*` tools through bracket access like `tools["mcp__mcode-browser__evaluate"]`):
 
-1. **Submit**: Open `/image` in a dedicated browser tab group → type the prompt → in the page script, save the existing-image baseline first, then select `16:9` and click Send → return immediately (typically ~10–20s).
+1. **Submit**: Open `/image` in a dedicated browser tab group → type the prompt → in the page script, save the existing-image baseline first, then select the target aspect ratio (default `16:9`) and click Send → return immediately (typically ~10–20s). `aspectRatio` accepts strings like `1:1`; apart from `16:9` (end-to-end tested), other menu ratios depend on the labels exposed by the current Gemini UI and are best confirmed in the output size.
 2. **Wait (idempotent, resumable)**: Poll inside the page in short bursts (≤18s per `evaluate`, well below the ~90s tool timeout) and convert the new image to a PNG dataURL via `<canvas>`. If Gemini queues for several minutes, the agent simply re-runs Stage 2 to resume waiting — **it never re-sends the prompt or double-spends your quota**.
-3. **Fetch, decode, and crop**: Read the base64 string back in ~58,000-character chunks, save it to a local temp file, and run the bundled `skills/gemini-image/scripts/cover_tools.py` to decode, crop to 2.35:1 (in WeChat mode), and write the outputs. Temp files are cleaned up automatically.
-4. **Local image editing** (for fixing a typo or changing a number/color): Run the dedicated local-edit template to attach your reference image and submit the edit prompt on the target tab, then run Stages 2 and 3 with the returned `genId`. You can change `prefix` (or back up the old files) to keep the previous version for comparison.
+3. **Fetch and save**: Read the base64 string back in ~58,000-character chunks into a local temp file and run the bundled `skills/gemini-image/scripts/cover_tools.py` to decode and save the lossless PNG (and only in `wechat` mode, additionally crop 2.35:1 JPEGs). Temp files are cleaned up automatically.
+4. **Local image editing**: On a target tab, run the dedicated local-edit template to attach a reference image and send the edit instruction, then run Stages 2 and 3 with the returned `genId`. Pass a new `prefix` or back up old files to keep previous versions.
 
-Built-in guardrails: if ratio selection fails after a successful submit, it reports `ratioOk: false` with instructions not to resubmit blindly; fallback clicks skip disabled Send buttons; if the page reloads and loses the baseline or `genId` does not match the current run, it fails explicitly instead of grabbing a stale image.
+Built-in guardrails: if ratio selection fails after a successful submit, it reports `ratioOk: false` with instructions not to resubmit blindly; fallback clicks skip disabled Send buttons; if the page reloads and loses the baseline or `genId` does not match the current run, it fails explicitly instead of grabbing a stale image. `SKILL.md` also includes a sample prompt template for WeChat covers as a reference — for other image types, just describe your own scene directly.
+
+### Optional: WeChat Official Account cover mode (`mode: "wechat"`)
+
+Only relevant if you publish on WeChat:
+
+- `wechat` mode produces a 2.35:1 center-cropped JPEG alongside the original PNG, so prompts are written with a horizontal safe band in mind (the `SKILL.md` sample prompt template includes a card-style layout suggestion that you can freely adapt or ignore).
+- To insert into an `article.md`, keep images in an `images/` folder next to that `article.md`; the agent inserts `![...](images/cover.jpg)` on the line right below the `#` H1.
 
 ## Troubleshooting
 
+- **`mcp__mcode-browser__*` tools missing, `NEEDS_HUMAN`, or "extension installed but not connected yet"**: Check that the official MCode「浏览器扩展」plugin is enabled (if a second copy with a `_2` suffix also appears, disable the local dev copy), Chrome is open, and the MiniMax Code extension is toggled on at `chrome://extensions` with a green **`ON`** toolbar badge. Wait ~30 seconds after installing or enabling before retrying. `NEEDS_HUMAN (install_extension)` means the Chrome extension is not installed yet; `NEEDS_HUMAN (enable_extension)` means its toggle is switched off.
 - **Slow queue / `pending: true`**: Gemini generation can queue for several minutes at peak times. Stage 2 waits up to ~280s per run and returns `pending: true` when still running; the agent re-runs Stage 2 to continue. Do **not** manually re-run Stage 1 just because it is slow.
-- **Wrong number or Chinese typo in the cover**: Send a local-edit prompt in the same conversation (e.g., "only change card 3's number from X to Y, keep the rest identical") — more reliable than regenerating from scratch.
+- **Text or numbers drawn incorrectly in the image**: Send a local-edit prompt in the same conversation (e.g., "only change the date from June to July, keep everything else identical") — more reliable than regenerating from scratch.
 - **`baseline __geminiBaseSrcs missing` or `genId mismatch`**: The page was refreshed/navigated mid-run or reused by another task. Restart the flow cleanly with the agent based on the actual page state; the script will not pass off an old image from the page as the new one.
 - **Rejected prompts or quota exhaustion**: The plugin follows Google's own quota and content moderation rules. If Gemini shows a refusal or quota notice in the page, adjust the prompt wording or check your Google account quota.
 - **Closing tabs**: By default the plugin closes only its own tab group after finishing (`group_done`), leaving your other Chrome tabs untouched. Tell the agent to keep the tab group open if you want to continue manually in Chrome.
 
 ## Privacy and network behavior
 
-- **Browser network destinations**: Only `https://gemini.google.com` and the Google static asset/CDN domains loaded by that page itself (Chrome's existing session automatically carries your own cookies). Scripts **never read or export** cookies, passwords, or login tokens.
+- **Browser control channel**: Browser actions are driven through the official MCode「浏览器扩展」(`mcode-browser`) plugin's local service and its Chrome extension. Scripts **never read or export** cookies, passwords, or login tokens (Chrome's existing session carries cookies itself).
+- **Browser network destinations**: Only `https://gemini.google.com` and the Google static asset/CDN domains loaded by that page itself.
 - **Local Python script**: `cover_tools.py` uses only the Python standard library and Pillow on local files; it makes **no network requests**.
 - **Image transfer path**: Images are converted to base64 via `<canvas>` in the page, read back into local memory, and written to the local directory you specify. The plugin does **not** click the page's Download button and does **not** route your images through third-party image hosts or relay servers.
-- **Where images go during vision verification (important)**: Verifying cover text with a model means the image leaves local storage and enters a model step. If your active model supports image input, the agent reads the local file via `read` — **the image is sent as multimodal input in the model request to your active model provider**, without an extra upload to a temporary image host. If your model cannot view images inline, the skill instructs the agent to load `mcode-tools-master`, call `mcode-tools upload_temp_url` (uploading the cover to MiniMax Matrix temporary storage for a temporary URL), and use the `describe_images` connector — **this path uploads the cover to MiniMax temporary storage and passes it to the vision model service**. If you do not want images sent out, the safest option is to inspect the local image file yourself and tell the agent to skip both image reading and uploading.
+- **Where images go during vision verification (important)**: Verifying image text with a model means the image leaves local storage and enters a model step. If your active model supports image input, the agent reads the local file via `read` — **the image is sent as multimodal input in the model request to your active model provider**, without an extra upload to a temporary image host. If your model cannot view images inline, the skill instructs the agent to load `mcode-tools-master`, call `mcode-tools upload_temp_url` (uploading the image to MiniMax Matrix temporary storage for a temporary URL), and use the `describe_images` connector — **this path uploads the image to MiniMax temporary storage and passes it to the vision model service**. If you do not want images sent out, the safest option is to inspect the local image file yourself and tell the agent to skip both image reading and uploading.
 - The plugin operates only inside its own created/reused browser tab group, does not change your Gemini settings or clear cookies, and closes its tab group when you want it closed.
 
 ## License
