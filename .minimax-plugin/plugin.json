@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "name": "gemini",
+  "displayName": "Gemini 生图",
+  "version": "1.2.0",
+  "description": "通过 Gemini 网页版图片工作台（Nano Banana 3）和已登录的 Chrome 会话生成封面、海报与信息图，消耗 Google 订阅额度而非 API Key；内置三段式脚本流程、公众号封面裁剪与文字核对指引。",
+  "author": "yujuntea",
+  "icon": "icon.png",
+  "category": "Studio",
+  "exampleQueries": [
+    "用 Gemini 给这篇文章生成公众号封面图",
+    "用 Gemini 画一张四卡片对比的信息图海报",
+    "用 Gemini 修改上一张封面的数字，保留其它排版"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [
+    "skills/gemini-image/SKILL.md"
+  ]
+}
