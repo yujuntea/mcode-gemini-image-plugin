@@ -13,9 +13,10 @@ description: "通过 Gemini 网页版（Nano Banana 3）在用户已登录的 Ch
 - **`run_code` 沙箱没有 `setTimeout`**：等待必须放在页面 `evaluate` 的 `new Promise(r => setTimeout(...))` 里执行（模板中的 `sleepInPage` 已封装）。
 - **出图可能排队数分钟**：实测快时约 40 秒，慢时排队超过 4 分钟。第 2 段设计成**幂等可重入**：没等到就返回 `pending: true`，原样再跑一次第 2 段即可续等，**不会重复发送提示词、不会多扣生图额度**。
 - **脚本路径（第 3 段必传）**：`cover_tools.py` 在本 `SKILL.md` 同目录的 `scripts/cover_tools.py`。调用第 3 段时通过 `inputs.scriptPath` 传入它的绝对路径——从本技能加载信息的 `Location:` 字段拿到本 `SKILL.md` 的绝对路径，取所在目录拼接 `scripts/cover_tools.py` 即可（自动适配本地、插件市场或 Git 导入等不同安装目录，不要写死路径）。依赖 `python3` 与 Pillow。
+- **维护回归自检（仅修改本 Skill 或脚本后手动跑，正常生图流程不执行）**：运行同目录脚本 `python3 <本 SKILL.md 所在目录>/scripts/regression_test.py`（相对本 SKILL.md 路径为 `scripts/regression_test.py`）——离线抽取本 SKILL 第 3 段 JS 模板实测含字面量 `$HOME`、反引号、`$()`、单引号的目录/前缀参数在真 bash 下原样传入且不执行命令，并测宽图/16:9/方图裁剪比例；输出 `PASS` 且退出码为 0 才算通过。
 - **页面细节**：直达 `https://gemini.google.com/image`（不要从 `/app` 菜单绕）。输入框 aria-label 为 `为 Gemini 输入提示`（2026-12-26 复核未变）。「宽高比」按钮在输入提示词后才出现；选完比例后「发送」ref 会变，所以用页面内 DOM 点击（带快照 ref 兜底），不跨工具传 ref。界面文案按中文 Gemini 适配（英文界面 `locate`/停止状态判断可能退化，按 `submitted:false`/`pending` 指引人工补点处理）。
 - **取图方式**：生成图是 `blob:` URL。用 canvas `toDataURL` 存 `window.__geminiCoverPng` 后按 **58000 字符切片、`maxChars: 60000`** 在 `run_code` 内循环取回。**不要点页面「下载」按钮**（实测 `~/Downloads` 不落文件）；**不要在页面内 fetch 本地 HTTP 接收服务**（HTTPS 页调 `http://127.0.0.1` 被拦报 `Failed to fetch`）。
-- **标签页纪律**：只操作本 Skill 的 `GROUP_TASK` 标签组里的标签。`group_done` **不能传 `task`**（传 `{ groupId }` 或 `{}`）。
+- **标签页纪律**：本 Skill 面向 Google Chrome（第 1 段默认显式传 `browser: "chrome"` 绑定）。`GROUP_TASK` 仅用于标签组归属命名，**不视为本插件独占隔离组**（同名 `task` 可能与其它对话共享标签组，组内也可能有用户或别的任务开的页面）；只操作本轮返回/传入的 `tabId` 标签，收尾只用 `tab_close` 关本轮标签，**不用 `group_done` 整组关闭**。
 
 ## 提示词模板（公众号封面实测好用）
 
@@ -29,12 +30,13 @@ description: "通过 Gemini 网页版（Nano Banana 3）在用户已登录的 Ch
 
 ## 第 1 段 `run_code`：打开工作台 → 输入提示词 → 选比例并发送（约 10–20 秒返回，不等图）
 
-在 `run_code` 参数里传 `inputs: { prompt: "完整提示词", aspectRatio: "16:9", groupTask: "Gemini 封面生成" }`（后两个可省略，有默认值）。代码原样运行：
+在 `run_code` 参数里传 `inputs: { prompt: "完整提示词", aspectRatio: "16:9", groupTask: "Gemini 封面生成", browser: "chrome" }`（后三个可省略，有默认值；默认 `chrome` 显式绑定已登录 Chrome，确需 Edge 时可传 `"edge"`）。代码原样运行：
 
 ```js
 const PROMPT = inputs.prompt;
 const ASPECT = inputs.aspectRatio || "16:9";
 const GROUP_TASK = inputs.groupTask || "Gemini 生图";
+const BROWSER = inputs.browser || "chrome";
 if (!PROMPT || typeof PROMPT !== "string") return { ok: false, stage: "validate", error: "inputs.prompt is required" };
 if (!/^\d+:\d+$/.test(ASPECT)) return { ok: false, stage: "validate", error: "inputs.aspectRatio must look like 16:9" };
 const GEN_ID = Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
@@ -51,7 +53,7 @@ function unwrap(r) {
   return v;
 }
 const t0 = Date.now();
-const gs = await mb("group_status")({ task: GROUP_TASK, autoCreate: true });
+const gs = await mb("group_status")({ task: GROUP_TASK, autoCreate: true, browser: BROWSER });
 const gsOut = gs.output || "";
 const gm = gsOut.match(/groupId (\d+)/);
 const groupId = gm ? Number(gm[1]) : undefined;
@@ -60,7 +62,7 @@ let tabId = existM ? Number(existM[1]) : null;
 if (tabId) {
   await mb("goto")({ tabId, url: "https://gemini.google.com/image" });
 } else {
-  const opened = await mb("tab_open")({ url: "https://gemini.google.com/image", task: GROUP_TASK });
+  const opened = await mb("tab_open")({ url: "https://gemini.google.com/image", task: GROUP_TASK, browser: BROWSER });
   const m = (opened.output || "").match(/tabId (\d+)/);
   tabId = m ? Number(m[1]) : null;
 }
@@ -246,14 +248,16 @@ const full = parts.join("");
 if (full.length !== total || !full.startsWith("data:image")) return { ok: false, error: "assembled dataURL invalid", length: full.length, expected: total };
 const tmpB64 = `/tmp/gemini_cover_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`;
 let run;
+// Bash 参数统一用单引号转义（不要用 JSON.stringify：双引号内 $HOME、反引号、$() 仍会被 shell 展开或执行）
+const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 try {
   const wr = await tools.write({ path: tmpB64, content: full });
   if (wr && wr.isError) return { ok: false, error: "write temp b64 failed", detail: String(wr.output || "") };
   run = await tools.bash({
-    command: `python3 ${JSON.stringify(scriptPath)} --b64 ${JSON.stringify(tmpB64)} --out-dir ${JSON.stringify(outDir)} --mode ${JSON.stringify(mode)} --prefix ${JSON.stringify(prefix)}`,
+    command: `python3 ${shq(scriptPath)} --b64 ${shq(tmpB64)} --out-dir ${shq(outDir)} --mode ${shq(mode)} --prefix ${shq(prefix)}`,
   });
 } finally {
-  await tools.bash({ command: `rm -f ${JSON.stringify(tmpB64)}` });
+  await tools.bash({ command: `rm -f ${shq(tmpB64)}` });
 }
 const out = (run && run.output) || "";
 const line = out.split("\n").filter((l) => l.trim().startsWith("{")).pop() || "{}";
@@ -269,10 +273,10 @@ return { ok: !!(parsed.ok === true && run && !run.isError && run.data?.exitCode 
    - 主模型不能内联读图（`read` 提示不支持该模态）：**先加载 `mcode-tools-master` skill**（凡跑 `mcode-tools` 命令前必须先加载），再执行 `mcode-tools upload_temp_url <图片路径>` 拿 `temp_url`，然后 `mcode-tools connector call connector__matrix__describe_images --args-file <json>`（参数结构 `{"image_info":[{"url":"<temp_url>","prompt":"逐字核对标题/副标题/每张卡片名称与数字/价格是否有错别字，2.35:1 裁切后是否有文字被切"}]}`）核对。
    - 核对不通过：优先用下面「局部改图」只改错的那处数字/文字，或改提示词重跑三段。
 2. **公众号封面写入 `article.md`（仅在写公众号文章且工作区有 `article.md` 时做）**：
-   - 先确认第 3 段的 `outDir` 是该 `article.md` 同级目录下的 `images/`（不是的话按 `outDir` 相对 `article.md` 的实际相对路径写链接，或在第 3 段直接传正确的 `outDir`）。
-   - 在 `# 一级标题` **下一行**插入独立成行的 `![封面：<内容概括>](images/cover.jpg)`（不要用 HTML 注释）。
-   - 转换脚本属于另一个独立的 `wechat-publish` 技能，**不在本插件包内**：仅当 `test -f ~/.agents/skills/wechat-publish/scripts/transform.py` 且目标存在 `articles/<slug>/article.md` 时，才运行 `python3 ~/.agents/skills/wechat-publish/scripts/transform.py articles/<slug> --author <作者>`（若用户自定义过摘要/作者参数沿用原参数），并核对 `report.json` 的 `cover` 为 `images/cover.jpg`、`warnings` 为空；脚本不存在时直接跳过此步（封面图片本身已生成完毕，不算失败，可提示用户安装 wechat-publish 或手动发布）。
-3. **收尾关闭本插件标签组**：确认用户不需要在浏览器里继续看时，调用 MCP 工具 `mcp__mcode-browser__group_done`（参数 `{ groupId: 第1段返回的groupId }`，无 `groupId` 则 `{}`；若在 `run_code` 内调用则写 `await tools["mcp__mcode-browser__group_done"]({ groupId })`），只关本组不动用户其它标签。
+   - 以第 3 段返回的 `result.files` 中**实际生成的封面大图 JPG**（即 `files` 里扩展名为 `.jpg` 且 `w` 为 `2400`（封面大图固定宽 2400，小图宽为 900）的那条记录，其 `file` 字段就是绝对路径）为准，计算它相对该 `article.md` 所在目录的相对路径 `relCover`（路径分隔符统一为正斜杠 `/`；可用 `python3 -c "import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))" <封面大图绝对路径> <article.md所在目录>` 得到相对路径）。建议第 3 段 `outDir` 直接传 `article.md` 同级目录下的 `images/`。
+   - 在 `# 一级标题` **下一行**插入独立成行的 `![封面：<内容概括>](<relCover>)`：默认前缀 `cover` 且 `outDir` 为同级 `images/` 时即 `![封面：<内容概括>](images/cover.jpg)`；自定义前缀（如 `poster`）时写 `![封面：<内容概括>](images/poster.jpg)`，**不要写死 `images/cover.jpg`**，也不要用 HTML 注释。
+   - 转换脚本属于另一个独立的 `wechat-publish` 技能，**不在本插件包内**：仅当 `test -f ~/.agents/skills/wechat-publish/scripts/transform.py` 且目标存在 `articles/<slug>/article.md` 时，才运行 `python3 ~/.agents/skills/wechat-publish/scripts/transform.py articles/<slug> --author <作者>`（若用户自定义过摘要/作者参数沿用原参数），并核对 `report.json` 的 `cover` 为 `images/cover.jpg`（注意：`transform.py` 会把封面统一重命名为 `cover` 存进它自己的输出目录 `<article>/wechat/images/` 下，`report.json` 里的 `cover` 是相对其 `wechat` 输出目录的路径，与源封面文件名无关，因此这里核对固定值即可，不要和相对 `article.md` 的 `relCover` 比较相等）、`warnings` 为空；脚本不存在时直接跳过此步（封面图片本身已生成完毕，不算失败，可提示用户手动发布）。
+3. **收尾只关本轮使用的标签（不整组关闭）**：先确认用户不需要在浏览器里继续看结果图；需要清理时，只关闭本轮使用的那一个标签（第 1 段返回的 `tabId`，或局部改图传入的 `tabId`）——调用 MCP 工具 `mcp__mcode-browser__tab_close`（参数 `{ tabId }`；在 `run_code` 内调用写 `await tools["mcp__mcode-browser__tab_close"]({ tabId })`）。**不要调用 `group_done` 整组关闭**：标签组可能与其它对话共享或含有用户的其它页面；只关本轮使用的标签，组内其它页面和用户想保留的标签一律保留。用户说想保留结果页时不调用 `tab_close`。
 
 ## 局部改图（基于已有封面改字/换色，避免整张重抽）
 
@@ -280,7 +284,7 @@ return { ok: !!(parsed.ok === true && run && !run.isError && run.data?.exitCode 
 - 页面上「上传照片」按钮（`<button class="start-card-upload-button">`）**不能**直接传给 `attach_files`（会报 `not an <input type="file"> and has no associated file input`）。真正收图片的是隐藏的 `input[type=file][accept*="image"]`，外层 `.hidden-uploader` 带 `aria-hidden="true"` 导致它拿不到快照 ref。正确做法是先临时去掉该父容器的 `aria-hidden` 并展开尺寸，`snapshot` 拿到 `file` ref 挂载后**立即恢复**，再轮询确认参考图缩略图出现。
 - 发送后参考图在消息气泡里复用同一 `blob:` URL（已在 `__geminiBaseSrcs` 基线内，不会被第 2 段误当新图）；第 2 段也额外排除了 `alt` 含「预览图」的图。局部改图脚本沿用当前会话比例（要改比例请在改图提示词里写明）。
 
-流程：在同一个已打开的 Gemini 会话标签页（或第 1 段返回的 `tabId`）里，依次跑：
+流程：在同一个已打开的 Chrome Gemini 会话标签页（或第 1 段返回的 `tabId`）里，依次跑（本步骤不新建标签组或标签页）：
 
 1. **改图准备与提交** `run_code`：传入 `inputs: { tabId: 目标标签页id, refImagePath: 参考图绝对路径, prompt: "改图指令（如：保持这张封面版式、配色和其它文字完全不变，只把第 3 张卡片的数字 X 改为 Y，输出 16:9 图片）" }`。代码原样运行：
 
@@ -410,4 +414,4 @@ return { ok: submitted, submitted, genId: (setup && setup.genId) || GEN_ID, tabI
 若返回 `ok: false`：先看 `stage`（`unhide`/`attach`/`thumb` 尚未发送提示词，可在 `snapshot` 排查后处理；`type` 阶段参考图已挂但提示词可能未输入，先 `snapshot` 看输入框与页面状态再手动补输补发，不要盲目重跑本脚本以免重复挂图或重复扣费）。
 
 2. **等图与落盘**：本脚本返回 `ok: true` 后，直接跑**第 2 段**（传同一个 `tabId`；若返回 `pending:true` 原样续跑）→ **第 3 段**（传 `tabId`、`outDir`、`scriptPath`、`genId: 本脚本返回的genId`）。
-3. **防覆盖与核对**：想保留上一版对比时，第 3 段先换 `prefix`（如 `cover_v2`）或先备份旧文件；落盘后按上面「视觉核对」逐字核对目标数字确实已改、其它文字未被误改，最后按需调用 `mcp__mcode-browser__group_done` 收尾。
+3. **防覆盖与核对**：想保留上一版对比时，第 3 段先换 `prefix`（如 `cover_v2`）或先备份旧文件；落盘后按上面「视觉核对」逐字核对目标数字确实已改、其它文字未被误改，最后按上面「收尾只关本轮使用的标签（不整组关闭）」规则处理（默认不动标签；用户确认看完需清理时只用 `mcp__mcode-browser__tab_close({ tabId })` 关该标签，不用 `group_done`）。

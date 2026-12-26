@@ -93,7 +93,7 @@ Make sure Steps 1–2 above (the「浏览器扩展」plugin and connected Chrome
 
 `skills/gemini-image/SKILL.md` contains ready-to-run script templates that the agent executes via `run_code` (calling `mcp__mcode-browser__*` tools through bracket access like `tools["mcp__mcode-browser__evaluate"]`):
 
-1. **Submit**: Open `/image` in a dedicated browser tab group → type the prompt → in the page script, save the existing-image baseline first, then select the target aspect ratio (default `16:9`) and click Send → return immediately (typically ~10–20s). `aspectRatio` accepts strings like `1:1`; apart from `16:9` (end-to-end tested), other menu ratios depend on the labels exposed by the current Gemini UI and are best confirmed in the output size.
+1. **Submit**: Open `/image` in a browser tab group named by task (Chrome by default; group names may be shared) → type the prompt → in the page script, save the existing-image baseline first, then select the target aspect ratio (default `16:9`) and click Send → return immediately (typically ~10–20s). `aspectRatio` accepts strings like `1:1`; apart from `16:9` (end-to-end tested), other menu ratios depend on the labels exposed by the current Gemini UI and are best confirmed in the output size.
 2. **Wait (idempotent, resumable)**: Poll inside the page in short bursts (≤18s per `evaluate`, well below the ~90s tool timeout) and convert the new image to a PNG dataURL via `<canvas>`. If Gemini queues for several minutes, the agent simply re-runs Stage 2 to resume waiting — **it never re-sends the prompt or double-spends your quota**.
 3. **Fetch and save**: Read the base64 string back in ~58,000-character chunks into a local temp file and run the bundled `skills/gemini-image/scripts/cover_tools.py` to decode and save the lossless PNG (and only in `wechat` mode, additionally crop 2.35:1 JPEGs). Temp files are cleaned up automatically.
 4. **Local image editing**: On a target tab, run the dedicated local-edit template to attach a reference image and send the edit instruction, then run Stages 2 and 3 with the returned `genId`. Pass a new `prefix` or back up old files to keep previous versions.
@@ -105,7 +105,7 @@ Built-in guardrails: if ratio selection fails after a successful submit, it repo
 Only relevant if you publish on WeChat:
 
 - `wechat` mode produces a 2.35:1 center-cropped JPEG alongside the original PNG, so prompts are written with a horizontal safe band in mind (the `SKILL.md` sample prompt template includes a card-style layout suggestion that you can freely adapt or ignore).
-- To insert into an `article.md`, keep images in an `images/` folder next to that `article.md`; the agent inserts `![...](images/cover.jpg)` on the line right below the `#` H1.
+- To insert into an `article.md`, keep images in an `images/` folder next to that `article.md`; the agent computes the link relative to that `article.md` from the actual cover JPG path produced by Stage 3 and inserts it right below the `#` H1 (`images/cover.jpg` for the default prefix `cover`, or `images/poster.jpg` for a custom prefix like `poster` — never a hard-coded filename).
 
 ## Troubleshooting
 
@@ -114,7 +114,7 @@ Only relevant if you publish on WeChat:
 - **Text or numbers drawn incorrectly in the image**: Send a local-edit prompt in the same conversation (e.g., "only change the date from June to July, keep everything else identical") — more reliable than regenerating from scratch.
 - **`baseline __geminiBaseSrcs missing` or `genId mismatch`**: The page was refreshed/navigated mid-run or reused by another task. Restart the flow cleanly with the agent based on the actual page state; the script will not pass off an old image from the page as the new one.
 - **Rejected prompts or quota exhaustion**: The plugin follows Google's own quota and content moderation rules. If Gemini shows a refusal or quota notice in the page, adjust the prompt wording or check your Google account quota.
-- **Closing tabs**: By default the plugin closes only its own tab group after finishing (`group_done`), leaving your other Chrome tabs untouched. Tell the agent to keep the tab group open if you want to continue manually in Chrome.
+- **Closing tabs**: By default your tabs are left alone. If you confirm you are done and want cleanup, the agent closes only the single Gemini tab used in this run (`tab_close`) — it never closes the whole tab group (`group_done`), never touches other tabs in the group, and never touches your other Chrome tabs.
 
 ## Privacy and network behavior
 

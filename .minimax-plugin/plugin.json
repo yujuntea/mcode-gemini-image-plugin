@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "gemini-image",
   "displayName": "Gemini 生图",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "通过 Gemini 网页版图片工作台（Nano Banana 3）和已登录的 Chrome 会话生成封面、海报与信息图，消耗 Google 订阅额度而非 API Key；支持公众号 2.35:1 封面裁剪与文字核对。",
   "author": "yujuntea",
   "icon": "icon.png",

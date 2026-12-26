@@ -67,15 +67,23 @@ def main() -> int:
         out_dir = Path(args.out_dir).expanduser().resolve()
 
         crop = None
+        x0 = y0 = 0
         if args.mode == "wechat":
             rgb = to_rgb(im)
-            crop_h = min(h, max(64, round(w / args.aspect)))
-            y0 = max(0, (h - crop_h) // 2)
-            crop = rgb.crop((0, y0, w, y0 + crop_h))
+            # Center-crop to target aspect first: wide sources crop left/right, tall sources crop top/bottom
+            if w / h > args.aspect:
+                crop_h = h
+                crop_w = min(w, max(1, round(h * args.aspect)))
+            else:
+                crop_w = w
+                crop_h = min(h, max(1, round(w / args.aspect)))
+            x0 = (w - crop_w) // 2
+            y0 = (h - crop_h) // 2
+            crop = rgb.crop((x0, y0, x0 + crop_w, y0 + crop_h))
             w900 = 900
-            h900 = round(w900 / args.aspect)
+            h900 = max(1, round(w900 / args.aspect))
             wbig = 2400
-            hbig = round(wbig * crop.height / crop.width)
+            hbig = max(1, round(wbig / args.aspect))
             if min(crop.width, crop.height, h900, hbig) <= 0:
                 raise ValueError(f"crop dimensions invalid for --aspect {args.aspect}: {crop.size}, h900={h900}, hbig={hbig}")
 
@@ -95,7 +103,7 @@ def main() -> int:
             pbig = out_dir / f"{prefix}.jpg"
             crop.resize((wbig, hbig), Image.LANCZOS).save(pbig, quality=92)
             written.append({"file": str(pbig), "w": wbig, "h": hbig})
-            result["crop"] = {"y0": y0, "crop_w": crop.width, "crop_h": crop.height}
+            result["crop"] = {"x0": x0, "y0": y0, "crop_w": crop.width, "crop_h": crop.height}
 
         print(json.dumps(result, ensure_ascii=False))
         return 0
