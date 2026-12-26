@@ -86,7 +86,7 @@ python3 -m pip install Pillow
 确认上面第 1、2 步的官方「浏览器扩展」插件与 Chrome 扩展已就绪后，再安装本插件：
 
 - **方式一 · 从 Git 仓库导入**：MiniMax Code 插件市场 →「创建」→「从 Git 仓库导入」→ 粘贴 `https://github.com/yujuntea/mcode-gemini-image-plugin`（插件包就在仓库根目录）。
-- **方式二 · 本地目录安装**：克隆或下载本仓库后，把包含 `.minimax-plugin/plugin.json` 的整个目录复制为 `~/.minimax/plugins/gemini/`，确保入口文件位于 `~/.minimax/plugins/gemini/.minimax-plugin/plugin.json`（不要多套一层同名目录）。MiniMax Code 会自动扫描识别并默认启用（来源显示本地/个人）。若当前会话里还没出现 `gemini:gemini-image` 技能，新开一个会话或在插件管理面板确认 `gemini` 已启用即可。
+- **方式二 · 本地目录安装**：克隆或下载本仓库后，把包含 `.minimax-plugin/plugin.json` 的整个目录复制为 `~/.minimax/plugins/gemini-image/`，确保入口文件位于 `~/.minimax/plugins/gemini-image/.minimax-plugin/plugin.json`（不要多套一层同名目录）。MiniMax Code 会自动扫描识别并默认启用（来源显示本地/个人）。若当前会话里还没出现 `gemini-image:gemini-image` 技能，新开一个会话或在插件管理面板确认 `gemini-image` 已启用即可。
 - 在桌面客户端导入或本地安装后默认启用，无需额外设置；本插件只适用于 macOS 桌面端本地会话，不需要连接任何 App 或填写 API Key。
 
 ## 工作原理
