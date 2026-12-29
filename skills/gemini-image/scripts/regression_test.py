@@ -75,7 +75,14 @@ const fs = require('fs');
 const sleepNode = (ms) => new Promise((r) => setTimeout(r, ms));
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 class FakeKeyboardEvent { constructor(k, o) { this.key = k; Object.assign(this, o || {}); } }
+let __vnow = 0;
+const __fakeSetTimeout = (fn, ms) => { __vnow += (ms || 0); return setTimeout(fn, 0); };
+const __fakeDate = { now: () => __vnow };
 async function runPageExpr(ex, windowObj, documentObj, locationObj) {
+  if (process.env.REG_FAST_TIMERS === '1') {
+    const fn = new Function('window', 'document', 'location', 'KeyboardEvent', 'setTimeout', 'Date', 'return (' + ex + ');');
+    return await fn(windowObj, documentObj, locationObj, FakeKeyboardEvent, __fakeSetTimeout, __fakeDate);
+  }
   const fn = new Function('window', 'document', 'location', 'KeyboardEvent', 'return (' + ex + ');');
   return await fn(windowObj, documentObj, locationObj, FakeKeyboardEvent);
 }
@@ -97,12 +104,24 @@ const stage3Code = process.env.REG_STAGE3;
 const fakePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const writtenPaths = [];
 const bashCommands = [];
+const initInfo = [];
+let sliceCalls = 0;
 const pageGenId = process.env.REG_PAGE_GEN_ID || 'reg_gen_1';
 const hostOk = process.env.REG_HOST_OK !== '0';
+const failChunk = (process.env.REG_FAIL_CHUNK || '') === '' ? -1 : Number(process.env.REG_FAIL_CHUNK);
+const genIdChangeAfter = (process.env.REG_GENID_CHANGE_AFTER || '') === '' ? -1 : Number(process.env.REG_GENID_CHANGE_AFTER);
+const writeFailKind = process.env.REG_WRITE_FAIL || '';
 const fakeWindow = { __geminiCoverPng: fakePng, __geminiCoverGenId: pageGenId };
-const fakeLocation = { href: hostOk ? 'https://gemini.google.com/image' : 'https://example.com/other', protocol: 'https:', hostname: hostOk ? 'gemini.google.com' : 'example.com' };
+if (process.env.REG_FAKE_PNG_LEN) fakeWindow.__geminiCoverPng = 'data:image/png;base64,' + 'A'.repeat(Number(process.env.REG_FAKE_PNG_LEN));
+const fakeLocation = {
+  href: hostOk ? 'https://gemini.google.com/image?token=SECRET#frag' : 'https://example.com/other?token=SECRET#frag',
+  protocol: 'https:', hostname: hostOk ? 'gemini.google.com' : 'example.com',
+  origin: hostOk ? 'https://gemini.google.com' : 'https://example.com',
+};
 const tools = {
   write: async ({ path: p, content }) => {
+    if (writeFailKind === 'b64' && p.endsWith('cover_b64.txt')) return { isError: true, output: 'simulated temp b64 write failure' };
+    if (writeFailKind === 'cfg' && p.endsWith('.json') && !p.endsWith('.state.json')) return { isError: true, output: 'simulated config write failure' };
     if (fs.existsSync(p)) return { isError: true, output: 'Refusing to overwrite ' + p + ': this session has not read the file. Nothing was written.' };
     fs.writeFileSync(p, content);
     writtenPaths.push(p);
@@ -110,9 +129,21 @@ const tools = {
   },
   bash: async ({ command }) => {
     bashCommands.push(command);
+    if (command.endsWith('--run') && process.env.REG_RUN_FAIL === '1') {
+      return { isError: false, output: '{"ok": false, "error": "simulated decode failure"}', data: { exitCode: 1 } };
+    }
     try {
       const cp = require('child_process');
       const stdout = cp.execFileSync('/bin/bash', ['-c', command], { encoding: 'utf8' });
+      if (command.endsWith('--init')) {
+        const line = String(stdout).split('\n').filter((l) => l.trim().startsWith('{')).pop();
+        if (line) {
+          const o = JSON.parse(line);
+          let mode = null;
+          try { mode = fs.statSync(o.tmpDir).mode & 0o777; } catch (e) {}
+          initInfo.push({ tmpDir: o.tmpDir, tmpB64: o.tmpB64, mode });
+        }
+      }
       return { isError: false, output: stdout, data: { exitCode: 0 } };
     } catch (e) {
       return { isError: true, output: String(e.stdout || '') + String(e.stderr || e.message), data: { exitCode: e.status || 1 } };
@@ -120,27 +151,37 @@ const tools = {
   },
   'mcp__mcode-browser__evaluate': async (args) => {
     const ex = args.expression || '';
-    if (ex.startsWith('JSON.stringify(') || ex.includes('window.__geminiCoverPng.slice(')) {
-      const r = await runPageExpr(ex, fakeWindow, {}, fakeLocation);
-      return { isError: false, output: r };
+    const isMeta = ex.startsWith('JSON.stringify({ hostOk:');
+    const isSlice = ex.includes('window.__geminiCoverPng.slice(');
+    if (!isMeta && !isSlice) return { isError: true, output: 'STAGE3_UNEXPECTED_EXPR: ' + ex.slice(0, 120) };
+    if (isSlice) {
+      if (failChunk >= 0 && sliceCalls === failChunk) { sliceCalls += 1; return { isError: true, output: 'simulated slice evaluate failure' }; }
+      if (genIdChangeAfter >= 0 && sliceCalls === genIdChangeAfter) fakeWindow.__geminiCoverGenId = 'other_run_gen';
+      sliceCalls += 1;
     }
-    return { isError: true, output: 'STAGE3_UNEXPECTED_EXPR: ' + ex.slice(0, 120) };
+    const r = await runPageExpr(ex, fakeWindow, {}, fakeLocation);
+    return { isError: false, output: r };
   },
 };
 const runner = new AsyncFunction('inputs', 'tools', stage3Code);
 runner(inputs, tools).then((r) => {
   const leftoverTemp = writtenPaths.filter((p) => fs.existsSync(p));
-  console.log(JSON.stringify({ result: r, leftoverTemp, writtenPaths, bashCommands }));
+  const tmpDirLeft = initInfo.length && fs.existsSync(initInfo[0].tmpDir) ? initInfo[0].tmpDir : null;
+  console.log(JSON.stringify({ result: r, leftoverTemp, tmpDirLeft, writtenPaths, bashCommands, initInfo, sliceCalls }));
 }).catch((e) => { console.error(e); process.exit(1); });
 """
 
 STAGE1_HARNESS = COMMON_JS + r"""
 const code = process.env.REG_STAGE1;
 function makeTools(opts = {}) {
-  const state = { nextId: 1000, calls: [], genIdsByTab: {}, sentTextsByTab: {}, sendClicksTotal: 0, decoySendClicks: 0, decoySentTextsByTab: {} };
+  const state = {
+    nextId: 1000, calls: [], genIdsByTab: {}, sentTextsByTab: {}, sendClicksTotal: 0,
+    decoySendClicks: 0, decoySentTextsByTab: {}, baselineWrites: 0, snapshotCalls: 0,
+    clickCalls: 0, locateCalls: 0, typeCalls: 0, evaluatedKinds: [],
+  };
   const locByTab = {
-    901: { protocol: 'https:', hostname: 'gemini.google.com', href: 'https://gemini.google.com/app/abc' },
-    902: { protocol: 'https:', hostname: 'gemini.google.com', href: 'https://gemini.google.com/image' },
+    901: { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app/abc?token=SECRET#frag' },
+    902: { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' },
   };
   const en = opts.uiLang === 'en';
   const L = en
@@ -153,11 +194,19 @@ function makeTools(opts = {}) {
   const imgsByTab = {};
   const rec = (op, tabId, extra) => { state.calls.push({ op, tabId: tabId != null ? tabId : null, ...(extra || {}) }); };
 
-  function getDomForTab(tabId) {
+  function getDomForTab(tabId, locObj) {
     if (!editorsByTab[tabId]) editorsByTab[tabId] = makePromptEditor('OLD_PROMPT', L.editor);
     if (!decoysByTab[tabId]) decoysByTab[tabId] = makePromptEditor('DECOY_TEXT', L.decoy);
     if (!imgsByTab[tabId]) imgsByTab[tabId] = [];
     const editor = editorsByTab[tabId];
+    if (opts.textContentFallbackWorks) {
+      let _tc = editor.textContent;
+      Object.defineProperty(editor, 'textContent', {
+        configurable: true,
+        get() { return _tc; },
+        set(v) { _tc = v; editor.innerText = v; editor.value = v; },
+      });
+    }
     const imgs = imgsByTab[tabId];
     const menu = { open: false };
     let pollCalls = 0;
@@ -187,7 +236,7 @@ function makeTools(opts = {}) {
       },
     } : null;
     const sendBtn = {
-      disabled: !!opts.revertDuringSendPoll,
+      disabled: !!opts.revertDuringSendPoll || !!opts.sendPollDrift || !!opts.originDriftDuringSendPoll,
       getAttribute: (k) => (k === 'aria-label' ? sendLabel : null),
       innerText: sendLabel,
       getBoundingClientRect: () => ({ width: 100, height: 40 }),
@@ -196,6 +245,10 @@ function makeTools(opts = {}) {
         (state.sentTextsByTab[tabId] = state.sentTextsByTab[tabId] || []).push(editor.innerText);
       },
     };
+    const buttons = [];
+    if (decoySendBtn) buttons.push(decoySendBtn);
+    buttons.push(aspectBtn);
+    if (!opts.sendBtnMissing) buttons.push(sendBtn);
     return {
       editor, imgs,
       fakeDoc: {
@@ -204,17 +257,26 @@ function makeTools(opts = {}) {
           if (sel === 'button') return opts.stopButtonPresent ? [stopBtn] : [];
           if (sel === 'button, [role=button]') {
             if (opts.revertDuringSendPoll) { pollCalls += 1; if (pollCalls >= 2) { sendBtn.disabled = false; setEditorText(editor, 'CHANGED_DURING_POLL'); } }
-            return decoySendBtn ? [decoySendBtn, aspectBtn, sendBtn] : [aspectBtn, sendBtn];
+            if (opts.sendPollDrift) { pollCalls += 1; if (pollCalls >= 3) { sendBtn.disabled = false; setEditorText(editor, 'DRIFTED_DURING_POLL'); } }
+            if (opts.originDriftDuringSendPoll) { pollCalls += 1; if (pollCalls >= 3 && locObj) { sendBtn.disabled = false; locObj.hostname = 'evil.example.com'; locObj.origin = 'https://evil.example.com'; } }
+            return buttons;
           }
           if (sel === '[role="menuitemradio"], [role="menuitem"], li, button') return menu.open ? [item16] : [];
           if (sel === '[role="menu"]') return [];
-          if (sel === '[contenteditable="true"],[role="textbox"]') return opts.decoyVisibleFirst ? [decoysByTab[tabId], editor] : [editor];
+          if (sel === '[contenteditable="true"],[role="textbox"]') {
+            if (opts.editorMissing) return [decoysByTab[tabId]];
+            return opts.decoyVisibleFirst ? [decoysByTab[tabId], editor] : [editor];
+          }
           return [];
         },
         execCommand: (cmd, _sel, val) => {
           if (cmd === 'insertText') {
             if (opts.insertFails) return false;
-            setEditorText(editor, val);
+            // Measured on gemini.google.com: insertText turns each newline into its own block, so innerText joins the
+            // lines with a doubled newline while textContent drops the newlines entirely.
+            editor.innerText = String(val).replace(/\n/g, '\n\n');
+            editor.textContent = String(val).replace(/\n/g, '');
+            editor.value = editor.innerText;
             return true;
           }
           return cmd === 'selectAll' ? true : false;
@@ -226,69 +288,98 @@ function makeTools(opts = {}) {
 
   const mb = {
     group_status: async (a) => {
-      rec('group_status', null, { browser: a.browser, task: a.task });
+      rec('group_status', null, { browser: a.browser, task: a.task, autoCreate: a.autoCreate });
       await sleepNode(4);
+      if (opts.groupStatusFails) {
+        return { isError: true, output: 'NEEDS_HUMAN: the MiniMax Code browser extension is not connected to this Chrome profile; ask the user to install or enable it.' };
+      }
+      if (opts.groupStatusUnparsable) {
+        return { isError: false, output: 'Group 555 is not available any more: it was closed, or the user renamed it and took it over.' };
+      }
+      // The real extension creates a group WITH one about:blank tab, and only emits one header block: other conversations'
+      // groups are listed as bare titles, without groupId or tab lines.
+      if (opts.freshGroup && a.autoCreate === false) {
+        return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).' };
+      }
+      if (opts.freshGroup) {
+        return { isError: false, output: 'Your MiniMax Code tab group "Shared" (groupId 556, 1 tab(s), last used just now) — in the user\'s Chrome window:\n  • tabId 903: "about:blank" (about:blank)\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page).' };
+      }
       const memberTitle = opts.memberTitleLooksLikeHeader ? 'Gemini (tab group groupId 999)' : 'Gemini (讨论 tabId 999)';
-      let out = 'Your MiniMax Code tab group "Shared" (groupId 555, 2 tab(s), last used just now) — in the user\'s Chrome window:\n  • tabId 901: "' + memberTitle + '" (https://gemini.google.com/app/abc)\n  • tabId 902: "Gemini" (https://gemini.google.com/image)\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page). When the browser part of the task is done, call group_done (keep=true only if the user should look at the result).';
-      if (opts.secondGroup) out += '\n\nYour MiniMax Code tab group "Other" (groupId 777, 1 tab(s), last used just now) — in the user\'s Chrome window:\n' + opts.secondGroup.map((t) => '  • tabId ' + t + ': "Other" (https://example.com)').join('\n') + '\n\nWork only in these tabs.';
+      const tabLines = [
+        '  • tabId 901: "' + memberTitle + '" (https://gemini.google.com/app/abc)',
+        '  • tabId 902: "Gemini" (https://gemini.google.com/image)',
+      ];
+      if (opts.blankTabInGroup) tabLines.push('  • tabId ' + opts.blankTabInGroup + ': "about:blank" (about:blank)');
+      if (opts.unreadableUrlTab) tabLines.push('  • tabId ' + opts.unreadableUrlTab + ': [unapproved website — call snapshot or goto on this tabId to request access]');
+      if (opts.urlWithParensTab) tabLines.push('  • tabId ' + opts.urlWithParensTab + ': "Foo (bar) - Wikipedia" (https://en.wikipedia.org/wiki/Foo_(bar))');
+      if (opts.blankTabTitleWithParens) tabLines.push('  • tabId ' + opts.blankTabTitleWithParens + ': "(untitled)" (about:blank)');
+      let out = 'Your MiniMax Code tab group "Shared" (groupId 555, ' + tabLines.length + ' tab(s), last used just now) — in the user\'s Chrome window:\n' + tabLines.join('\n') + '\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page). When the browser part of the task is done, call group_done (keep=true only if the user should look at the result).';
+      if (opts.otherGroups) out += '\n\nOther MiniMax Code groups (belong to other conversations — do not touch): ' + opts.otherGroups.map((t) => '"' + t + '"').join(', ');
       if (opts.ownTabs) out += '\n\nUser\'s own browser tabs (act on them by tabId, or tab_adopt to move one into your group):\n' + opts.ownTabs.map((t) => '  • tabId ' + t + ': "新标签页" (chrome://newtab/)').join('\n');
       if (opts.ownTabsLookLikeHeader) out += '\n\nUser\'s own browser tabs (act on them by tabId, or tab_adopt to move one into your group):\n' + opts.ownTabsLookLikeHeader.map((t) => '  • tabId ' + t + ': "tab group groupId 999" (https://example.com/lookalike)').join('\n');
       return { isError: false, output: out };
     },
     tab_open: async (a) => {
       await sleepNode(5);
-      const id = state.nextId++;
+      if (opts.tabOpenFails) { rec('tab_open', null, { browser: a.browser, task: a.task, url: a.url }); return { isError: true, output: 'simulated tab_open failure' }; }
+      const id = opts.freshGroup ? 903 : (opts.tabOpenReusesExisting ? 902 : state.nextId++);
       rec('tab_open', id, { browser: a.browser, task: a.task, url: a.url });
-      if (opts.tabOpenFails) return { isError: true, output: 'simulated tab_open failure' };
-      locByTab[id] = opts.originFailForNewTabs
-        ? { protocol: 'https:', hostname: 'accounts.google.com', href: 'https://accounts.google.com/signin' }
-        : { protocol: 'https:', hostname: 'gemini.google.com', href: 'https://gemini.google.com/image' };
-      return { isError: false, output: `Created tabId ${id} in group "Shared".` };
+      if (!opts.tabOpenReusesExisting || opts.freshGroup) {
+        locByTab[id] = opts.originFailForNewTabs
+          ? { protocol: 'https:', hostname: 'accounts.google.com', origin: 'https://accounts.google.com', href: 'https://accounts.google.com/signin?continue=SECRET#frag' }
+          : { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' };
+      }
+      return { isError: false, output: 'Created tabId ' + id + ' in group "Shared".' };
     },
     goto: async (a) => { rec('goto', a.tabId, { browser: a.browser, url: a.url }); await sleepNode(3); return { isError: false, output: 'navigated' }; },
-    locate: async (a) => {
-      rec('locate', a.tabId, { query: a.query });
-      await sleepNode(2);
-      if (opts.locateEmpty) return { isError: false, output: '' };
-      // Only the label of the simulated UI language matches; the other language must miss (as on the real English page)
-      return a.query === L.editor ? { isError: false, output: '[e1] textbox "' + L.editor + '"' } : { isError: false, output: 'No element matches "' + a.query + '".' };
-    },
-    type: async (a) => {
-      rec('type', a.tabId, { text: a.text });
-      await sleepNode(3);
-      if (opts.typeFails) return { isError: true, output: 'simulated type failure' };
-      const { editor } = getDomForTab(a.tabId);
-      if (opts.typeStale) return { isError: false, output: 'Typed 10 chars into e1. Current value: "OLD_PROMPT"' };
-      setEditorText(editor, a.text);
-      return { isError: false, output: 'Typed into e1. Current value: ' + JSON.stringify(a.text) };
-    },
+    locate: async (a) => { state.locateCalls += 1; rec('locate', a.tabId, { query: a.query, browser: a.browser }); await sleepNode(2); return { isError: false, output: '[e1] textbox "' + L.editor + '"' }; },
+    type: async (a) => { state.typeCalls += 1; rec('type', a.tabId, { text: a.text, browser: a.browser }); await sleepNode(2); return { isError: false, output: 'typed' }; },
     snapshot: async (a) => {
-      rec('snapshot', a.tabId, { filter: a.filter });
+      state.snapshotCalls += 1;
+      rec('snapshot', a.tabId, { filter: a.filter, browser: a.browser });
       await sleepNode(2);
       if (!opts.hasSnapshotSendBtn) return { isError: false, output: '' };
       return { isError: false, output: (opts.snapDecoyLine || ('[e10] button "' + L.snapDecoy + '"')) + '\n[e77] button "' + (opts.snapshotSendLabel || sendLabel) + '"' };
     },
-    click: async (a) => { rec('click', a.tabId, { ref: a.ref }); await sleepNode(2); return { isError: false, output: 'clicked' }; },
+    click: async (a) => {
+      state.clickCalls += 1;
+      rec('click', a.tabId, { ref: a.ref, browser: a.browser });
+      await sleepNode(2);
+      if (opts.clickFails) return { isError: true, output: 'simulated click transport error after the click was dispatched' };
+      return { isError: false, output: 'clicked' };
+    },
     evaluate: async (a) => {
       const ex = a.expression || '';
-      const isSetup = ex.includes('__geminiBaseSrcs = new Set') && ex.includes('ratioOk');
+      const isSleep = ex.startsWith('new Promise(r => setTimeout');
+      const isWrite = ex.includes("execCommand('insertText'");
+      const isPrepare = ex.includes('__geminiBaseSrcs = new Set') && ex.includes('ratioOk');
+      const isSend = ex.includes('sendBtn.click()');
       const isRecheck = ex.includes('newSincePre');
-      rec('evaluate', a.tabId, { kind: isSetup ? 'setup' : (isRecheck ? 'recheck' : (ex.includes('location.hostname') ? 'origin' : 'eval')) });
-      if (ex.startsWith('new Promise(r => setTimeout')) return { isError: false, output: 'true' };
-      if (opts.preSaveFails && ex.includes('window.__geminiBaseSrcs instanceof Set')) return { isError: true, output: 'simulated baseline pre-save failure' };
-      const { fakeDoc, editor, imgs } = getDomForTab(a.tabId);
-      const loc = locByTab[a.tabId] || { protocol: 'https:', hostname: 'gemini.google.com', href: 'https://gemini.google.com/image' };
-      const win = winsByTab[a.tabId] || (winsByTab[a.tabId] = {});
-      if (opts.setupFails && isSetup) {
-        if (!opts.setupFailsEarly) await runPageExpr("(() => { window.__preSetupSrcs = new Set([...document.querySelectorAll('img')].map(i => i.src)); return true; })()", win, fakeDoc, loc);
-        return { isError: true, output: 'simulated setup evaluate failure' };
+      const isPost = ex.includes('JSON.stringify({ ok: location.protocol');
+      const isBaselineSave = ex.includes('window.__geminiBaseSrcs instanceof Set');
+      const kind = isSleep ? 'sleep' : (isWrite ? 'write' : (isPrepare ? 'prepare' : (isSend ? 'send' : (isRecheck ? 'recheck' : (isPost ? 'post' : (isBaselineSave ? 'baseline' : 'other'))))));
+      state.evaluatedKinds.push(kind);
+      rec('evaluate', a.tabId, { kind, browser: a.browser });
+      if (isSleep) return { isError: false, output: 'true' };
+      if (isBaselineSave) {
+        if (opts.preSaveFails) return { isError: true, output: 'simulated baseline pre-save failure' };
+        state.baselineWrites += 1;
       }
-      if (opts.revertBeforeSetup && isSetup) setEditorText(editor, 'STALE_AFTER_TYPE');
+      if (isPrepare) state.baselineWrites += 1;
+      const loc = locByTab[a.tabId] || { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' };
+      const { fakeDoc, editor, imgs } = getDomForTab(a.tabId, loc);
+      const win = winsByTab[a.tabId] || (winsByTab[a.tabId] = {});
+      if (opts.writeToolFails && isWrite) return { isError: true, output: 'simulated write expression transport error' };
+      if (opts.prepareFails && isPrepare) return { isError: true, output: 'simulated prepare evaluate failure' };
+      if (opts.revertBeforePrepare && isPrepare) setEditorText(editor, 'STALE_AFTER_TYPE');
+      if (opts.revertBeforeSend && isSend) setEditorText(editor, 'STALE_RIGHT_BEFORE_SEND');
       if (isRecheck) {
         if (opts.driftBeforeFallback) setEditorText(editor, 'DRIFTED_BEFORE_FALLBACK');
         if (opts.newImageBeforeFallback) imgs.push({ src: 'blob:new-before-fallback-' + a.tabId, alt: '', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }) });
+        if (opts.wipePreBaseline) delete win.__preSetupSrcs;
       }
       const out = await runPageExpr(ex, win, fakeDoc, loc);
+      if (isSend && opts.sendReceiptLost) return { isError: true, output: 'simulated transport error after the in-page click already ran' };
       if (win.__geminiGenId) state.genIdsByTab[String(a.tabId)] = win.__geminiGenId;
       return { isError: false, output: typeof out === 'string' ? out : JSON.stringify(out) };
     },
@@ -303,60 +394,80 @@ async function s(fnOpts, runInputs) {
   const tid = r && r.tabId;
   return { r, state, editorText: editorsByTab[tid] ? editorsByTab[tid].innerText : null, decoyText: decoysByTab[tid] ? decoysByTab[tid].innerText : null };
 }
+const CONF = { sendConfirmed: true };
 (async () => {
   const out = {};
   {
     const { tools, state } = makeTools();
     const [ra, rb] = await Promise.all([
-      runner({ prompt: 'PROMPT_A', aspectRatio: '16:9', groupTask: 'SharedTask' }, tools),
-      runner({ prompt: 'PROMPT_B', aspectRatio: '16:9', groupTask: 'SharedTask' }, tools),
+      runner({ prompt: 'PROMPT_A', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF }, tools),
+      runner({ prompt: 'PROMPT_B', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF }, tools),
     ]);
     out.interleaved = { ra, rb, state };
   }
   {
     const { tools, state } = makeTools();
     const [ra, rb] = await Promise.all([
-      runner({ prompt: 'PROMPT_MIX_A', aspectRatio: '16:9', groupTask: 'SharedTask', tabId: 901 }, tools),
-      runner({ prompt: 'PROMPT_MIX_B', aspectRatio: '16:9', groupTask: 'SharedTask' }, tools),
+      runner({ prompt: 'PROMPT_MIX_A', aspectRatio: '16:9', groupTask: 'SharedTask', tabId: 901, ...CONF }, tools),
+      runner({ prompt: 'PROMPT_MIX_B', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF }, tools),
     ]);
     out.mixed = { ra, rb, state };
   }
-  out.explicitReuse = await s({}, { prompt: 'PROMPT_C', groupTask: 'SharedTask', tabId: 901 }).then((x) => ({ rc: x.r, state: x.state }));
-  out.foreignTab = await s({}, { prompt: 'PROMPT_FOREIGN', groupTask: 'SharedTask', tabId: 999 }).then((x) => ({ rf: x.r, state: x.state }));
-  out.originFail = await s({ originFailForNewTabs: true }, { prompt: 'PROMPT_ORIGIN', groupTask: 'SharedTask' }).then((x) => ({ ro: x.r, state: x.state }));
-  out.openFail = await s({ tabOpenFails: true }, { prompt: 'PROMPT_D', groupTask: 'SharedTask' }).then((x) => ({ rf: x.r, state: x.state }));
-  out.n1InsertFalse = await s({ locateEmpty: true, insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.n4StaleTypeInsertFalse = await s({ typeStale: true, insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.typeErrorInsertFalse = await s({ typeFails: true, insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.staleTypeFallbackRecovers = await s({ typeStale: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.revertBeforeSetup = await s({ revertBeforeSetup: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.decoyFirst = await s({ decoyVisibleFirst: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
-  out.decoyFirstTypeStale = await s({ decoyVisibleFirst: true, typeStale: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
-  out.revertDuringSendPoll = await s({ revertDuringSendPoll: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.preSaveFails = await s({ typeStale: true, insertFails: true, preSaveFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.setupFailPreSaveFails = await s({ setupFails: true, preSaveFails: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.setupFailFallbackWorks = await s({ setupFails: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.enHappy = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.enStaleFallback = await s({ uiLang: 'en', typeStale: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.enRefusal = await s({ uiLang: 'en', typeStale: true, insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.enSnapshotFallback = await s({ uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.enDecoyFirst = await s({ uiLang: 'en', decoyVisibleFirst: true, typeStale: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
-  out.workbenchUrlEn = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://gemini.google.com/image?hl=en' }).then((x) => ({ res: x.r, state: x.state }));
-  out.workbenchUrlEvil = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://evil.example.com/image' }).then((x) => ({ res: x.r, state: x.state }));
-  out.workbenchUrlLookalike = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, workbenchUrl: 'https://gemini.google.com.evil.com/image' }).then((x) => ({ res: x.r, state: x.state }));
-  out.enBareSend = await s({ uiLang: 'en', sendLabel: 'Send' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.enSnapshotDoubleSpace = await s({ uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true, snapshotSendLabel: 'Send  message' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.workbenchUrlNewline = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://gemini.google.com/\n@evil.example.com' }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitOwnTab = await s({ ownTabs: [777] }, { prompt: 'PROMPT_OWN', groupTask: 'SharedTask', tabId: 777 }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitSecondGroupTab = await s({ secondGroup: [888] }, { prompt: 'PROMPT_SECOND', groupTask: 'SharedTask', tabId: 888 }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitMemberTitleLooksLikeHeader = await s({ memberTitleLooksLikeHeader: true }, { prompt: 'PROMPT_MEMBER_LIKE', groupTask: 'SharedTask', tabId: 901 }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitOwnTabTitleLooksLikeHeader = await s({ ownTabsLookLikeHeader: [778] }, { prompt: 'PROMPT_OWN_LIKE', groupTask: 'SharedTask', tabId: 778 }).then((x) => ({ res: x.r, state: x.state }));
-  out.enDomDecoyLooksLikeSend = await s({ uiLang: 'en', domDecoyLabel: 'Send message feedback' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.enSnapDecoyLooksLikeSend = await s({ uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "Send message" (Send feedback)' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackGenerating = await s({ setupFails: true, hasSnapshotSendBtn: true, stopButtonPresent: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackDrifted = await s({ setupFails: true, hasSnapshotSendBtn: true, driftBeforeFallback: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackNewImage = await s({ setupFails: true, hasSnapshotSendBtn: true, newImageBeforeFallback: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackNoPreBaseline = await s({ setupFails: true, setupFailsEarly: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitReuse = await s({}, { prompt: 'PROMPT_C', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ rc: x.r, state: x.state }));
+  out.foreignTab = await s({}, { prompt: 'PROMPT_FOREIGN', groupTask: 'SharedTask', tabId: 999, ...CONF }).then((x) => ({ rf: x.r, state: x.state }));
+  out.originFail = await s({ originFailForNewTabs: true }, { prompt: 'PROMPT_ORIGIN', groupTask: 'SharedTask', ...CONF }).then((x) => ({ ro: x.r, state: x.state }));
+  out.openFail = await s({ tabOpenFails: true }, { prompt: 'PROMPT_D', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rf: x.r, state: x.state }));
+  out.reusedBlankTab = await s({ tabOpenReusesExisting: true }, { prompt: 'PROMPT_REUSE', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rr: x.r, state: x.state }));
+  out.groupError = await s({ groupStatusFails: true }, { prompt: 'PROMPT_GROUP', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rg: x.r, state: x.state }));
+  out.invalidTabZero = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 0, ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
+  out.invalidTabText = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 'abc', ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
+  out.invalidTabFloat = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 12.5, ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
+  out.invalidBrowser = await s({}, { prompt: 'P', groupTask: 'SharedTask', browser: 'firefox', ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
+  out.noConfirm = await s({}, { prompt: 'PROMPT_NOCONFIRM', groupTask: 'SharedTask' }).then((x) => ({ rn: x.r, state: x.state, editorText: x.editorText }));
+  out.edgeBinding = await s({}, { prompt: 'PROMPT_EDGE', groupTask: 'SharedTask', browser: 'edge', ...CONF }).then((x) => ({ re: x.r, state: x.state }));
+  out.writeFails = await s({ insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.writeFailsPreSaveFails = await s({ insertFails: true, preSaveFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.writeToolError = await s({ writeToolFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.editorMissing = await s({ editorMissing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.prepareFails = await s({ prepareFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.revertBeforePrepare = await s({ revertBeforePrepare: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.revertBeforeSend = await s({ revertBeforeSend: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendReceiptLost = await s({ sendReceiptLost: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendBtnMissingFallbackWorks = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendBtnMissingSnapshotLineZh = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: '发送消息' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackClickFails = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, clickFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackGenerating = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, stopButtonPresent: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackDrifted = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, driftBeforeFallback: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackNewImage = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, newImageBeforeFallback: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackNoPreBaseline = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, wipePreBaseline: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.noConfirmWriteFails = await s({ insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendPollDrift = await s({ sendPollDrift: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendPollOriginDrift = await s({ originDriftDuringSendPoll: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.multiLineHappy = await s({}, { prompt: 'LINE1\nLINE2\nLINE3', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.multiLineFallback = await s({ insertFails: true, textContentFallbackWorks: true }, { prompt: 'LINE1\nLINE2\nLINE3', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.decoyFirst = await s({ decoyVisibleFirst: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
+  out.enHappy = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSnapshotFallback = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enBareSend = await s({ uiLang: 'en', sendLabel: 'Send' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSnapshotDoubleSpace = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: 'Send  message' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enDecoyFirst = await s({ uiLang: 'en', decoyVisibleFirst: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
+  out.enDomDecoyLooksLikeSend = await s({ uiLang: 'en', domDecoyLabel: 'Send message feedback' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSnapDecoyLooksLikeSend = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "Send message" (Send feedback)' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlEn = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://gemini.google.com/image?hl=en', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlEvil = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://evil.example.com/image', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlLookalike = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, workbenchUrl: 'https://gemini.google.com.evil.com/image', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlNewline = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://gemini.google.com/\n@evil.example.com', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitOwnTab = await s({ ownTabs: [777] }, { prompt: 'PROMPT_OWN', groupTask: 'SharedTask', tabId: 777, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitSecondGroupTab = await s({ otherGroups: ['Other', 'Third'] }, { prompt: 'PROMPT_SECOND', groupTask: 'SharedTask', tabId: 888, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitOtherGroupTitleLooksLikeHeader = await s({ otherGroups: ['tab group groupId 999'] }, { prompt: 'PROMPT_OTHER_LIKE', groupTask: 'SharedTask', tabId: 888, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.freshGroup = await s({ freshGroup: true }, { prompt: 'PROMPT_FRESH', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.blankTabInGroup = await s({ blankTabInGroup: 903 }, { prompt: 'PROMPT_BLANK', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.unreadableUrlTab = await s({ unreadableUrlTab: 904 }, { prompt: 'PROMPT_UNREADABLE', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.urlWithParensTab = await s({ urlWithParensTab: 905 }, { prompt: 'PROMPT_PARENS', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.blankTabTitleWithParens = await s({ blankTabTitleWithParens: 906 }, { prompt: 'PROMPT_BLANK_PARENS', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.groupStatusUnparsable = await s({ groupStatusUnparsable: true }, { prompt: 'PROMPT_UNPARSED', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitMemberTitleLooksLikeHeader = await s({ memberTitleLooksLikeHeader: true }, { prompt: 'PROMPT_MEMBER_LIKE', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitOwnTabTitleLooksLikeHeader = await s({ ownTabsLookLikeHeader: [778] }, { prompt: 'PROMPT_OWN_LIKE', groupTask: 'SharedTask', tabId: 778, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -364,23 +475,32 @@ async function s(fnOpts, runInputs) {
 CROSS_STAGE_HARNESS = COMMON_JS + r"""
 const s1 = process.env.REG_STAGE1;
 const s2 = process.env.REG_STAGE2;
-const loc = { protocol: 'https:', hostname: 'gemini.google.com', href: 'https://gemini.google.com/image' };
+const loc = { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' };
+const mkImg = (o) => ({
+  src: o.src, alt: o.alt || '', naturalWidth: o.w, naturalHeight: o.h,
+  getBoundingClientRect: () => ({ width: 300, height: 200 }),
+  decode: async () => {},
+  closest: () => null,
+});
 const mkTab = (label) => {
   const editor = makePromptEditor('OLD_PROMPT');
-  const imgs = [{ src: 'blob:old-' + label, alt: '', naturalWidth: 1200, getBoundingClientRect: () => ({ width: 200, height: 150 }), decode: async () => {} }];
+  const oldImg = mkImg({ src: 'blob:old-' + label, w: 1200, h: 800 });
+  const imgs = [oldImg];
   const win = {};
+  const aspectBtn = { disabled: false, getAttribute: (k) => (k === 'aria-label' ? '宽高比' : null), innerText: '宽高比', getBoundingClientRect: () => ({ width: 100, height: 40 }), click: () => {} };
   const fakeDoc = {
     querySelectorAll: (sel) => {
       if (sel === 'img') return imgs;
       if (sel === '[contenteditable="true"],[role="textbox"]') return [editor];
-      if (sel === 'button, [role=button]') return [];
+      if (sel === 'button, [role=button]') return [aspectBtn];
+      if (sel === 'button') return [];
       return [];
     },
     execCommand: () => false,
     createElement: () => ({ width: 0, height: 0, getContext: () => ({ drawImage: () => {} }), toDataURL: () => 'data:image/png;base64,Q1JPU1M=' }),
     body: { innerText: 'ok', dispatchEvent: () => {} },
   };
-  return { win, editor, imgs, fakeDoc };
+  return { win, editor, imgs, fakeDoc, oldImg };
 };
 const tabs = { 901: mkTab('tab901') };
 let nextTab = 1000;
@@ -393,50 +513,72 @@ const evalTool = async (a) => {
   return { isError: false, output: typeof r === 'string' ? r : JSON.stringify(r) };
 };
 const tools1 = {
-  'mcp__mcode-browser__group_status': async () => ({ isError: false, output: 'groupId 555:\n  • tabId 901: "Gemini" (https://gemini.google.com/image)' }),
+  'mcp__mcode-browser__group_status': async () => ({ isError: false, output: 'Your MiniMax Code tab group "g" (groupId 555, 1 tab(s), last used just now) — in the user\'s Chrome window:\n  • tabId 901: "Gemini" (https://gemini.google.com/image)\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page).' }),
   'mcp__mcode-browser__tab_open': async () => { const id = nextTab++; tabs[id] = mkTab('tab' + id); return { isError: false, output: 'Created tabId ' + id + ' in group "g".' }; },
   'mcp__mcode-browser__goto': async () => ({ isError: false, output: 'ok' }),
-  'mcp__mcode-browser__locate': async () => ({ isError: false, output: '[e1] textbox' }),
-  'mcp__mcode-browser__type': async () => ({ isError: false, output: 'Typed. Current value: "OLD_PROMPT"' }),
   'mcp__mcode-browser__evaluate': evalTool,
 };
 const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
 (async () => {
-  const r1 = await new AsyncFn('inputs', 'tools', s1)({ prompt: 'NEW_PROMPT', aspectRatio: '16:9' }, tools1);
+  const r1 = await new AsyncFn('inputs', 'tools', s1)({ prompt: 'NEW_PROMPT', aspectRatio: '16:9', sendConfirmed: true }, tools1);
   const t1 = tabs[r1.tabId];
   const baseOk = !!(t1 && t1.win.__geminiBaseSrcs && typeof t1.win.__geminiBaseSrcs.has === 'function' && t1.win.__geminiBaseSrcs.has('blob:old-tab' + r1.tabId));
-  // Simulate user manually typing & sending on THAT tab, then Gemini producing a new image there.
   if (t1) {
     setEditorText(t1.editor, 'NEW_PROMPT');
-    t1.imgs.push({ src: 'blob:manual-new-' + r1.tabId, alt: '', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }), decode: async () => {} });
+    t1.imgs.push(mkImg({ src: 'blob:manual-new-' + r1.tabId, alt: ', AI generated', w: 1344, h: 756 }));
   }
-  const r2 = await new AsyncFn('inputs', 'tools', s2)({ tabId: r1.tabId, maxWaitMs: 3000 }, { 'mcp__mcode-browser__evaluate': evalTool });
-  // Negative control on existing group tab 901 (never ran stage 1 on it -> no baseline).
-  const rNeg = await new AsyncFn('inputs', 'tools', s2)({ tabId: 901, maxWaitMs: 3000 }, { 'mcp__mcode-browser__evaluate': evalTool });
+  const r2 = await new AsyncFn('inputs', 'tools', s2)({ tabId: r1.tabId, genId: r1.genId, maxWaitMs: 3000, browser: 'chrome' }, { 'mcp__mcode-browser__evaluate': evalTool });
+  const rNeg = await new AsyncFn('inputs', 'tools', s2)({ tabId: 901, genId: 'g_neg', maxWaitMs: 3000, browser: 'chrome' }, { 'mcp__mcode-browser__evaluate': evalTool });
   console.log(JSON.stringify({ r1, baseOk, winGenId: t1 ? t1.win.__geminiGenId : null, coverGenId: t1 ? t1.win.__geminiCoverGenId : null, r2, rNeg, tab901Editor: tabs[901].editor.innerText }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
 
 STAGE2_HARNESS = COMMON_JS + r"""
 const code = process.env.REG_STAGE2;
+function mkImg(o) {
+  return {
+    src: o.src, alt: o.alt || '',
+    naturalWidth: o.w, naturalHeight: o.h,
+    getBoundingClientRect: () => ({ width: o.rw || 300, height: o.rh || 200 }),
+    decode: async () => {},
+    closest: (sel) => {
+      if (o.inComposer && /hidden-uploader|composer|input-area|form/.test(sel)) return { tagName: 'DIV' };
+      if (o.inResponse && /message-content|model-response|response-container|generated/.test(sel)) return { tagName: 'DIV' };
+      return null;
+    },
+  };
+}
 async function scenario(kind) {
   const loc = kind === 'originLeft'
-    ? { protocol: 'https:', hostname: 'evil.example.com', href: 'https://evil.example.com/x' }
-    : { protocol: 'https:', hostname: 'gemini.google.com', href: 'https://gemini.google.com/app/s1' };
+    ? { protocol: 'https:', hostname: 'evil.example.com', origin: 'https://evil.example.com', href: 'https://evil.example.com/x?token=SECRET#frag' }
+    : { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app/s1' };
   const oldSrc = 'blob:old-img';
-  const win = kind === 'baselineMissing' ? {} : { __geminiBaseSrcs: new Set([oldSrc]), __geminiCoverPng: null, __geminiGenId: 'g_stage2_1' };
-  const imgs = [
-    { src: oldSrc, alt: '', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }), decode: async () => {} },
-  ];
-  if (kind === 'happy') {
-    imgs.push({ src: 'blob:new-img-1', alt: '生成图', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }), decode: async () => {} });
-  }
+  const oldImg = mkImg({ src: oldSrc, w: 1344, h: 756 });
+  const win = kind === 'baselineMissing' ? {} : {
+    __geminiBaseSrcs: new Set([oldSrc]),
+    __geminiBaseImgs: new Set([oldImg]),
+    __geminiCoverPng: null,
+    __geminiGenId: kind === 'genIdMismatch' ? 'other_run_gen' : 'g_stage2_1',
+  };
+  const imgs = [oldImg];
+  if (kind === 'happy') imgs.push(mkImg({ src: 'blob:new-1', alt: ', AI generated', w: 1344, h: 756 }));
+  if (kind === 'happyZhAlt') imgs.push(mkImg({ src: 'blob:new-zh', alt: '，AI 生成', w: 1344, h: 756 }));
+  if (kind === 'portrait') imgs.push(mkImg({ src: 'blob:new-portrait', alt: ', AI generated', w: 756, h: 1344 }));
+  if (kind === 'containerAttribution') imgs.push(mkImg({ src: 'blob:new-container', alt: '', w: 1344, h: 756, inResponse: true }));
   if (kind === 'previewAlt') {
-    // Uploaded-reference previews that are NOT in the baseline and are big enough to pass the size filter; only the alt rule excludes them
-    imgs.push({ src: 'blob:preview-zh', alt: '预览图', naturalWidth: 900, getBoundingClientRect: () => ({ width: 300, height: 200 }), decode: async () => {} });
-    imgs.push({ src: 'blob:preview-en', alt: 'Preview image', naturalWidth: 900, getBoundingClientRect: () => ({ width: 300, height: 200 }), decode: async () => {} });
+    imgs.push(mkImg({ src: 'blob:preview-zh', alt: '预览图', w: 900, h: 900 }));
+    imgs.push(mkImg({ src: 'blob:preview-en', alt: 'Uploaded image preview', w: 1024, h: 1024 }));
   }
+  if (kind === 'lateHistorical') {
+    // an element that already existed at baseline time but only gets its src later
+    const late = mkImg({ src: 'blob:late-historical', alt: ', AI generated', w: 1344, h: 756 });
+    win.__geminiBaseImgs.add(late);
+    imgs.push(late);
+  }
+  if (kind === 'unattributed') imgs.push(mkImg({ src: 'blob:unattributed', alt: '', w: 1344, h: 756 }));
+  if (kind === 'composerImage') imgs.push(mkImg({ src: 'blob:composer', alt: ', AI generated', w: 1344, h: 756, inComposer: true }));
   let evalCalls = 0;
+  const browsers = [];
   const stopBtn = { getAttribute: (k) => (k === 'aria-label' ? ' Stop response ' : null), offsetParent: {} };
   const fakeDoc = {
     querySelectorAll: (sel) => (sel === 'img' ? imgs : (sel === 'button' ? (kind === 'previewAlt' ? [stopBtn] : []) : [])),
@@ -446,21 +588,24 @@ async function scenario(kind) {
   const tools = {
     'mcp__mcode-browser__evaluate': async (args) => {
       evalCalls += 1;
+      browsers.push(args.browser);
       const out = await runPageExpr(args.expression, win, fakeDoc, loc);
       return { isError: false, output: JSON.stringify(out) };
     },
   };
   const runner = new AsyncFunction('inputs', 'tools', code);
-  const result = await runner({ tabId: 42, maxWaitMs: 5000 }, tools);
-  return { result, evalCalls };
+  const inputs = kind === 'genIdMissing'
+    ? { tabId: 42, maxWaitMs: 2000, browser: 'chrome' }
+    : { tabId: 42, genId: 'g_stage2_1', maxWaitMs: 2000, browser: 'chrome' };
+  const result = await runner(inputs, tools);
+  return { result, evalCalls, browsers, coverGenId: win.__geminiCoverGenId || null, hasCoverPng: !!win.__geminiCoverPng };
 }
 (async () => {
-  console.log(JSON.stringify({
-    originLeft: await scenario('originLeft'),
-    baselineMissing: await scenario('baselineMissing'),
-    happy: await scenario('happy'),
-    previewAlt: await scenario('previewAlt'),
-  }));
+  const out = {};
+  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'composerImage']) {
+    out[k] = await scenario(k);
+  }
+  console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
 
@@ -489,7 +634,7 @@ function makeEl(attrs, css, parentGetter) {
 }
 
 async function runScenario(cfg) {
-  const state = { attachCalls: [], promptTyped: 0, sendClicks: 0, sentTexts: [], clicks: 0, decoySendClicks: 0, clickRefs: [] };
+  const state = { attachCalls: [], sendClicks: 0, sentTexts: [], clicks: 0, clickRefs: [], decoySendClicks: 0, baselineWrites: 0, evaluateKinds: [], browsers: [], locateCalls: 0, typeCalls: 0 };
   const wrap = makeEl({ 'aria-hidden': 'true' }, 'display:none');
   const inp = makeEl({ type: 'file', accept: 'image/png', 'aria-label': '上传图片' }, 'opacity:0', () => wrap);
   const en = cfg.uiLang === 'en';
@@ -501,7 +646,11 @@ async function runScenario(cfg) {
   const imgs = [];
   let snapCalls = 0;
   const stopBtn = { offsetParent: {}, innerText: '', getAttribute: (k) => (k === 'aria-label' ? (en ? 'Stop response' : '停止回答') : null) };
-  let loc = { protocol: 'https:', hostname: cfg.originOkAtUnhide ? 'gemini.google.com' : 'example.com', origin: cfg.originOkAtUnhide ? 'https://gemini.google.com' : 'https://example.com', href: cfg.originOkAtUnhide ? 'https://gemini.google.com/image' : 'https://example.com/other' };
+  let loc = {
+    protocol: 'https:', hostname: cfg.originOkAtUnhide ? 'gemini.google.com' : 'example.com',
+    origin: cfg.originOkAtUnhide ? 'https://gemini.google.com' : 'https://example.com',
+    href: cfg.originOkAtUnhide ? 'https://gemini.google.com/image?token=SECRET#frag' : 'https://example.com/other?token=SECRET#frag',
+  };
   const domDecoyLabel = cfg.domDecoyLabel || L.domDecoy;
   const decoySendBtn = domDecoyLabel ? {
     disabled: false, offsetParent: {},
@@ -513,17 +662,24 @@ async function runScenario(cfg) {
   const sendBtn = {
     disabled: false, offsetParent: {},
     getAttribute: (k) => (k === 'aria-label' ? L.send : null),
+    innerText: L.send,
     getBoundingClientRect: () => ({ width: 100, height: 40 }),
     click: () => { state.sendClicks += 1; state.sentTexts.push(editor.innerText); },
   };
+  const buttons = [];
+  if (decoySendBtn) buttons.push(decoySendBtn);
+  if (!cfg.sendBtnMissing) buttons.push(sendBtn);
   const win = {};
   const fakeDoc = {
     querySelectorAll: (sel) => {
       if (sel === 'input[type=file]') return [inp];
       if (sel === 'img') return imgs;
       if (sel === 'button') return cfg.stopButtonPresent ? [stopBtn] : [];
-      if (sel === 'button, [role=button]') return decoySendBtn ? [decoySendBtn, sendBtn] : [sendBtn];
-      if (sel === '[contenteditable="true"],[role="textbox"]') return cfg.decoyVisibleFirst ? [decoy, editor] : [editor];
+      if (sel === 'button, [role=button]') return buttons;
+      if (sel === '[contenteditable="true"],[role="textbox"]') {
+        if (cfg.editorMissing) return [decoy];
+        return cfg.decoyVisibleFirst ? [decoy, editor] : [editor];
+      }
       return [];
     },
     querySelector: (sel) => {
@@ -534,7 +690,11 @@ async function runScenario(cfg) {
     execCommand: (cmd, _sel, val) => {
       if (cmd === 'insertText') {
         if (cfg.insertFails) return false;
-        setEditorText(editor, val);
+        // Measured on gemini.google.com: insertText turns each newline into its own block, so innerText joins the
+        // lines with a doubled newline while textContent drops the newlines entirely.
+        editor.innerText = String(val).replace(/\n/g, '\n\n');
+        editor.textContent = String(val).replace(/\n/g, '');
+        editor.value = editor.innerText;
         return true;
       }
       return cmd === 'selectAll' ? true : false;
@@ -544,52 +704,74 @@ async function runScenario(cfg) {
   const tools = {
     'mcp__mcode-browser__evaluate': async (args) => {
       const ex = args.expression || '';
-      if (ex.startsWith('new Promise(r => setTimeout')) return { isError: false, output: 'true' };
-      const isSetup = ex.includes('__geminiBaseSrcs = new Set') && ex.includes('promptReady');
+      state.browsers.push(args.browser);
+      const isSleep = ex.startsWith('new Promise(r => setTimeout');
+      const isRestore = ex.includes('window.__tmpUploadEls || []');
+      const isUnhide = ex.includes('window.__preUploadSrcs = new Set');
+      const isPreAttach = ex.includes('hasTaggedInput');
+      const isThumb = ex.includes('setInterval');
+      const isWrite = ex.includes("execCommand('insertText'");
+      const isPrepare = ex.includes('__geminiBaseSrcs = new Set');
+      const isSend = ex.includes('sendBtn.click()');
       const isRecheck = ex.includes('newSincePre');
-      if (cfg.setupFails && isSetup) {
-        if (!cfg.setupFailsEarly) await runPageExpr("(() => { window.__preSetupSrcs = new Set([...document.querySelectorAll('img')].map(i => i.src)); return true; })()", win, fakeDoc, loc);
-        return { isError: true, output: 'simulated setup evaluate failure' };
+      const isPost = ex.includes('JSON.stringify({ ok: location.protocol');
+      const isBaseline = ex.includes('window.__geminiBaseSrcs instanceof Set');
+      const kind = isSleep ? 'sleep' : (isRestore ? 'restore' : (isUnhide ? 'unhide' : (isPreAttach ? 'preattach' : (isThumb ? 'thumb' : (isWrite ? 'write' : (isPrepare ? 'prepare' : (isSend ? 'send' : (isRecheck ? 'recheck' : (isPost ? 'post' : (isBaseline ? 'baseline' : 'other'))))))))));
+      state.evaluateKinds.push(kind);
+      if (isSleep) return { isError: false, output: 'true' };
+      if (isBaseline) {
+        if (cfg.preSaveFails) return { isError: true, output: 'simulated baseline pre-save failure' };
+        state.baselineWrites += 1;
       }
-      if (cfg.revertBeforeSetup && isSetup) setEditorText(editor, 'STALE_EDIT_AFTER_TYPE');
-      if (cfg.preSaveFails && ex.includes('window.__geminiBaseSrcs instanceof Set')) return { isError: true, output: 'simulated baseline pre-save failure' };
+      if (isPrepare) state.baselineWrites += 1;
+      if (cfg.prepareFails && isPrepare) return { isError: true, output: 'simulated prepare evaluate failure' };
+      if (cfg.revertBeforeSend && isSend) setEditorText(editor, 'STALE_EDIT_RIGHT_BEFORE_SEND');
       if (isRecheck) {
         if (cfg.driftBeforeFallback) setEditorText(editor, 'DRIFTED_EDIT_BEFORE_FALLBACK');
         if (cfg.newImageBeforeFallback) imgs.push({ src: 'blob:new-edit-before-fallback', alt: '', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }) });
+        if (cfg.wipePreBaseline) delete win.__preSetupSrcs;
       }
       const r = await runPageExpr(ex, win, fakeDoc, loc);
+      if (isSend && cfg.sendReceiptLost) return { isError: true, output: 'simulated transport error after the in-page click already ran' };
       return { isError: false, output: typeof r === 'string' ? r : JSON.stringify(r) };
     },
     'mcp__mcode-browser__snapshot': async (a) => {
       snapCalls += 1;
+      state.browsers.push(a.browser);
       if (snapCalls === 1) {
-        if (cfg.navigatesBeforeAttach) {
-          loc = { protocol: 'https:', hostname: 'evil.example.com', origin: 'https://evil.example.com', href: 'https://evil.example.com/' };
-        }
+        if (cfg.navigatesBeforeAttach) loc = { protocol: 'https:', hostname: 'evil.example.com', origin: 'https://evil.example.com', href: 'https://evil.example.com/?token=SECRET#frag' };
         if (cfg.dropsTokenBeforeAttach) inp.removeAttribute('data-gemini-upload-token');
       }
-      if (a && a.filter === 'all' && cfg.hasSnapshotSendBtn) {
-        return { isError: false, output: (cfg.snapDecoyLine || ('[e10] button "' + L.snapDecoy + '"')) + '\n[e77] button "' + L.send + '"' };
+      // The real snapshot tool lists interactive elements (file inputs and buttons) under filter "interactive" and only
+      // adds visible text under filter "all"; both snapshot calls of the edit flow use "interactive", so the mock returns
+      // the file-input lines for every call and appends the send-button line whenever the scenario provides one.
+      const fileLines = '[e99] file "upload-decoy" (no file)\n[e42] file "' + inp.getAttribute('aria-label') + '" (no file)';
+      if (cfg.hasSnapshotSendBtn) {
+        return { isError: false, output: fileLines + '\n' + (cfg.snapDecoyLine || ('[e10] button "' + L.snapDecoy + '"')) + '\n[e77] button "' + (cfg.snapshotSendLabel || L.send) + '"' };
       }
-      return { isError: false, output: `[e99] file "upload-decoy" (no file)\n[e42] file "${inp.getAttribute('aria-label')}" (no file)` };
+      return { isError: false, output: fileLines };
     },
     'mcp__mcode-browser__attach_files': async (args) => {
+      state.browsers.push(args.browser);
       state.attachCalls.push(args);
-      imgs.push({ src: 'blob:uploaded-ref-thumb-' + state.attachCalls.length, naturalWidth: 512, alt: '预览图' });
+      imgs.push({ src: 'blob:uploaded-ref-thumb-' + state.attachCalls.length, naturalWidth: 512, alt: '预览图', getBoundingClientRect: () => ({ width: 256, height: 256 }) });
       return { isError: false, output: 'attached' };
     },
-    'mcp__mcode-browser__locate': async (a) => ({ isError: false, output: a.query === L.editor ? '[e5] textbox "' + L.editor + '"' : 'No element matches "' + a.query + '".' }),
-    'mcp__mcode-browser__type': async (a) => {
-      if (cfg.typeFails) return { isError: true, output: 'simulated type error' };
-      if (cfg.typeStale) return { isError: false, output: 'Current value: "OLD_EDIT_PROMPT"' };
-      setEditorText(editor, a.text);
-      state.promptTyped += 1;
-      return { isError: false, output: 'Current value: ' + JSON.stringify(a.text) };
+    'mcp__mcode-browser__locate': async () => { state.locateCalls += 1; return { isError: false, output: '[e5] textbox' }; },
+    'mcp__mcode-browser__type': async () => { state.typeCalls += 1; return { isError: false, output: 'typed' }; },
+    'mcp__mcode-browser__click': async (a) => {
+      state.clicks += 1;
+      state.clickRefs.push(a && a.ref);
+      state.browsers.push(a.browser);
+      if (cfg.clickFails) return { isError: true, output: 'simulated click transport error after the click was dispatched' };
+      return { isError: false, output: 'clicked' };
     },
-    'mcp__mcode-browser__click': async (a) => { state.clicks += 1; state.clickRefs.push(a && a.ref); return { isError: false, output: 'clicked' }; },
   };
   const runner = new AsyncFunction('inputs', 'tools', code);
-  const result = await runner({ tabId: 777, refImagePath, prompt: '只改数字 1 为 2' }, tools);
+  const inputs = { tabId: 777, refImagePath, prompt: '只改数字 1 为 2', browser: 'chrome' };
+  if (cfg.sendConfirmed !== false) inputs.sendConfirmed = true;
+  if (cfg.tabId !== undefined) inputs.tabId = cfg.tabId;
+  const result = await runner(inputs, tools);
   const domAfter = {
     inpAria: inp.getAttribute('aria-label'),
     inpHasToken: inp.hasAttribute('data-gemini-upload-token'),
@@ -601,28 +783,174 @@ async function runScenario(cfg) {
 }
 (async () => {
   console.log(JSON.stringify({
+    noConfirm: await runScenario({ originOkAtUnhide: true, sendConfirmed: false }),
+    invalidTabId: await runScenario({ originOkAtUnhide: true, tabId: 'abc' }),
     nonGemini: await runScenario({ originOkAtUnhide: false }),
     navigatedBeforeAttach: await runScenario({ originOkAtUnhide: true, navigatesBeforeAttach: true }),
     missingTaggedInput: await runScenario({ originOkAtUnhide: true, dropsTokenBeforeAttach: true }),
     happyPath: await runScenario({ originOkAtUnhide: true }),
-    n3InsertFails: await runScenario({ originOkAtUnhide: true, typeFails: true, insertFails: true }),
-    n4StaleTypeFails: await runScenario({ originOkAtUnhide: true, typeStale: true, insertFails: true }),
-    staleTypeFallbackRecovers: await runScenario({ originOkAtUnhide: true, typeStale: true }),
-    revertBeforeSetup: await runScenario({ originOkAtUnhide: true, revertBeforeSetup: true }),
-    decoyFirstTypeStale: await runScenario({ originOkAtUnhide: true, decoyVisibleFirst: true, typeStale: true }),
-    typePreSaveFails: await runScenario({ originOkAtUnhide: true, typeFails: true, insertFails: true, preSaveFails: true }),
+    writeFails: await runScenario({ originOkAtUnhide: true, insertFails: true }),
+    writeFailsPreSaveFails: await runScenario({ originOkAtUnhide: true, insertFails: true, preSaveFails: true }),
+    editorMissing: await runScenario({ originOkAtUnhide: true, editorMissing: true }),
+    prepareFails: await runScenario({ originOkAtUnhide: true, prepareFails: true }),
+    revertBeforeSend: await runScenario({ originOkAtUnhide: true, revertBeforeSend: true }),
+    sendReceiptLost: await runScenario({ originOkAtUnhide: true, sendReceiptLost: true }),
+    fallbackWorks: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true }),
+    fallbackZhSendMessage: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: '发送消息' }),
+    fallbackClickFails: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, clickFails: true }),
+    fallbackGenerating: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, stopButtonPresent: true }),
+    fallbackDrifted: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, driftBeforeFallback: true }),
+    fallbackNewImage: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, newImageBeforeFallback: true }),
+    fallbackNoPreBaseline: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, wipePreBaseline: true }),
+    decoyFirst: await runScenario({ originOkAtUnhide: true, decoyVisibleFirst: true }),
     enHappyPath: await runScenario({ originOkAtUnhide: true, uiLang: 'en' }),
-    enStaleTypeRecovers: await runScenario({ originOkAtUnhide: true, uiLang: 'en', typeStale: true }),
-    enTypeRefusal: await runScenario({ originOkAtUnhide: true, uiLang: 'en', typeFails: true, insertFails: true }),
-    enSnapshotFallback: await runScenario({ originOkAtUnhide: true, uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true }),
-    enFallbackGenerating: await runScenario({ originOkAtUnhide: true, uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true, stopButtonPresent: true }),
-    enFallbackDrifted: await runScenario({ originOkAtUnhide: true, uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true, driftBeforeFallback: true }),
-    zhSendFeedbackDecoy: await runScenario({ originOkAtUnhide: true }),
+    enSnapshotFallback: await runScenario({ originOkAtUnhide: true, uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true }),
+    enSnapshotDoubleSpace: await runScenario({ originOkAtUnhide: true, uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: 'Send  message' }),
     enDomDecoyLooksLikeSend: await runScenario({ originOkAtUnhide: true, uiLang: 'en', domDecoyLabel: 'Send message feedback' }),
-    enSnapDecoyLooksLikeSend: await runScenario({ originOkAtUnhide: true, uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "Send message" (Send feedback)' }),
+    enSnapDecoyLooksLikeSend: await runScenario({ originOkAtUnhide: true, uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "Send message" (Send feedback)' }),
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
+
+
+RUNNER_SYMLINK_HARNESS = r"""
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawnSync } = require('child_process');
+const b3 = process.env.REG_STAGE3;
+const NL = String.fromCharCode(10);
+const BS = String.fromCharCode(92);
+const Q = String.fromCharCode(34);
+const start = b3.indexOf('const RUNNER_SRC = [');
+const joinNeedle = '].join(' + Q + BS + 'n' + Q + ');';
+const end = b3.indexOf(joinNeedle);
+if (start < 0 || end < 0) { console.log(JSON.stringify({ ok: false, code: 'extract_fail' })); process.exit(0); }
+const arrSrc = b3.slice(start, end + 1);
+const prelude = 'const RUN_ID = "probe"; const RUNNER_REL = ".__gemini_cover_run_probe.py"; const CFG_REL = ".__gemini_cover_run_probe.json"; const STATE_REL = ".__gemini_cover_run_probe.state.json";' + NL;
+const RUNNER_SRC = new Function(prelude + arrSrc + '.join(' + Q + BS + 'n' + Q + ');' + NL + 'return RUNNER_SRC;')();
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_symlink_probe_'));
+const wsReal = path.join(base, 'ws_real');
+fs.mkdirSync(wsReal);
+fs.writeFileSync(path.join(wsReal, 'json.py'), "raise SystemExit('SHADOWED_JSON')" + NL);
+const wsLink = path.join(base, 'ws_link');
+fs.symlinkSync(wsReal, wsLink, 'dir');
+fs.writeFileSync(path.join(wsLink, '.__gemini_cover_run_probe.py'), RUNNER_SRC);
+// cwd and PYTHONPATH use the logical (symlink) path; CPython resolves sys.path[0], so a path comparison that does not
+// resolve symlinks would keep the real workspace directory on sys.path and import the workspace json.py.
+const r = spawnSync('python3', ['.__gemini_cover_run_probe.py', '--init'], { cwd: wsLink, encoding: 'utf8', env: Object.assign({}, process.env, { PYTHONPATH: wsLink }) });
+const shadowed = (r.stderr || '').indexOf('SHADOWED_JSON') >= 0;
+// Case-variant PYTHONPATH: realpath keeps the given spelling, so only an inode-level comparison drops it on a
+// case-insensitive filesystem (macOS/Windows default). On a case-sensitive filesystem the variant does not exist and
+// nothing can be shadowed, so "not shadowed" holds in both environments.
+const variant = path.join(base, 'WS_REAL');
+const r2 = spawnSync('python3', ['.__gemini_cover_run_probe.py', '--init'], { cwd: wsLink, encoding: 'utf8', env: Object.assign({}, process.env, { PYTHONPATH: variant }) });
+const shadowedCase = (r2.stderr || '').indexOf('SHADOWED_JSON') >= 0;
+try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) {}
+console.log(JSON.stringify({ ok: true, exit: r.status, shadowed: shadowed, exitCase: r2.status, shadowedCaseVariant: shadowedCase, stderr: (r.stderr || '').trim().slice(0, 200), stderrCase: (r2.stderr || '').trim().slice(0, 200) }));
+"""
+
+RUNNER_INIT_HARNESS = r"""
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawnSync } = require('child_process');
+const b3 = process.env.REG_STAGE3;
+const NL = String.fromCharCode(10);
+const BS = String.fromCharCode(92);
+const Q = String.fromCharCode(34);
+const start = b3.indexOf('const RUNNER_SRC = [');
+const joinNeedle = '].join(' + Q + BS + 'n' + Q + ');';
+const end = b3.indexOf(joinNeedle);
+if (start < 0 || end < 0) { console.log(JSON.stringify({ ok: false, code: 'extract_fail' })); process.exit(0); }
+const arrSrc = b3.slice(start, end + 1);
+const prelude = 'const RUN_ID = "probe"; const RUNNER_REL = ".__gemini_cover_run_probe.py"; const CFG_REL = ".__gemini_cover_run_probe.json"; const STATE_REL = ".__gemini_cover_run_probe.state.json";' + NL;
+const RUNNER_SRC = new Function(prelude + arrSrc + '.join(' + Q + BS + 'n' + Q + ');' + NL + 'return RUNNER_SRC;')();
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_init_probe_'));
+const runnerPath = path.join(dir, '.__gemini_cover_run_probe.py');
+fs.writeFileSync(runnerPath, RUNNER_SRC);
+// Force the state write to fail by putting a directory at the state file path.
+fs.mkdirSync(path.join(dir, '.__gemini_cover_run_probe.state.json'));
+const before = fs.readdirSync(os.tmpdir()).filter((n) => n.indexOf('gemini_cover_') === 0);
+const r = spawnSync('python3', [runnerPath, '--init'], { cwd: dir, encoding: 'utf8' });
+const after = fs.readdirSync(os.tmpdir()).filter((n) => n.indexOf('gemini_cover_') === 0);
+const leftovers = after.filter((n) => before.indexOf(n) < 0);
+try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+console.log(JSON.stringify({ ok: true, exit: r.status, stderr: (r.stderr || '').trim().slice(0, 200), newTempDirs: leftovers }));
+"""
+
+
+RUNNER_RUN_CFG_HARNESS = r"""
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawnSync } = require('child_process');
+const b3 = process.env.REG_STAGE3;
+const NL = String.fromCharCode(10);
+const BS = String.fromCharCode(92);
+const Q = String.fromCharCode(34);
+const start = b3.indexOf('const RUNNER_SRC = [');
+const joinNeedle = '].join(' + Q + BS + 'n' + Q + ');';
+const end = b3.indexOf(joinNeedle);
+if (start < 0 || end < 0) { console.log(JSON.stringify({ ok: false, code: 'extract_fail' })); process.exit(0); }
+const arrSrc = b3.slice(start, end + 1);
+const prelude = 'const RUN_ID = "probe"; const RUNNER_REL = ".__gemini_cover_run_probe.py"; const CFG_REL = ".__gemini_cover_run_probe.json"; const STATE_REL = ".__gemini_cover_run_probe.state.json";' + NL;
+const RUNNER_SRC = new Function(prelude + arrSrc + '.join(' + Q + BS + 'n' + Q + ');' + NL + 'return RUNNER_SRC;')();
+const listTemp = () => fs.readdirSync(os.tmpdir()).filter((n) => n.indexOf('gemini_cover_') === 0);
+function runCase(kind) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_run_cfg_probe_'));
+  const runnerPath = path.join(dir, '.__gemini_cover_run_probe.py');
+  const cfgPath = path.join(dir, '.__gemini_cover_run_probe.json');
+  const statePath = path.join(dir, '.__gemini_cover_run_probe.state.json');
+  fs.writeFileSync(runnerPath, RUNNER_SRC);
+  const init = spawnSync('python3', [runnerPath, '--init'], { cwd: dir, encoding: 'utf8' });
+  const initLine = (init.stdout || '').split(NL).filter((l) => l.trim().startsWith('{')).pop() || '{}';
+  let initObj = null;
+  try { initObj = JSON.parse(initLine); } catch (e) { initObj = null; }
+  if (!initObj || !initObj.tmpB64 || !initObj.tmpDir) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+    return { kind, initOk: false, initExit: init.status, stderr: (init.stderr || '').trim().slice(0, 200) };
+  }
+  if (kind === 'truncated') {
+    fs.writeFileSync(cfgPath, '{"scriptPath": "cover_tools.py", "tmpB64"');
+  } else {
+    fs.writeFileSync(cfgPath, JSON.stringify({ scriptPath: 'cover_tools.py', tmpB64: initObj.tmpB64, tmpDir: initObj.tmpDir }));
+  }
+  const before = listTemp();
+  const r = spawnSync('python3', [runnerPath, '--run'], { cwd: dir, encoding: 'utf8' });
+  const after = listTemp();
+  const residual = {
+    runner: fs.existsSync(runnerPath),
+    cfg: fs.existsSync(cfgPath),
+    state: fs.existsSync(statePath),
+    tmpDir: fs.existsSync(initObj.tmpDir),
+    newTempDirs: after.filter((n) => before.indexOf(n) < 0),
+  };
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+  return { kind, initOk: true, exit: r.status, stderr: (r.stderr || '').trim().slice(0, 200), residual };
+}
+console.log(JSON.stringify({ ok: true, truncated: runCase('truncated'), missingKey: runCase('missing_key') }));
+"""
+
+
+def run_runner_run_cfg_failure_check(skill_dir: Path, tmp: Path) -> dict:
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("node is required for the runner --run config failure check")
+    blocks = skill_js_blocks(skill_dir)
+    out = run_node(node, RUNNER_RUN_CFG_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_run_cfg_failure")
+    if not out.get("ok"):
+        raise AssertionError(f"could not extract RUNNER_SRC from the Stage 3 block: {out}")
+    for key in ("truncated", "missingKey"):
+        case = out[key]
+        if not case.get("initOk"):
+            raise AssertionError(f"--init must succeed before the {key} --run probe: {case}")
+        if case.get("exit") != 5:
+            raise AssertionError(f"--run must exit 5 when the config cannot be read ({key}): {case}")
+        res = case.get("residual") or {}
+        if res.get("runner") or res.get("cfg") or res.get("state") or res.get("tmpDir") or res.get("newTempDirs"):
+            raise AssertionError(f"a failed --run must remove the runner, config, state and private temp dir ({key}): {case}")
+    return {"runnerRunCfgFailureExit": 5, "runnerRunCfgFailureCleansAll": True}
 
 
 def run_node(node: str, script: str, env_extra: dict, tmp: Path, name: str, cwd: Path | None = None) -> dict:
@@ -643,7 +971,42 @@ def skill_js_blocks(skill_dir: Path) -> list[str]:
     return blocks
 
 
+def run_runner_init_failure_check(skill_dir: Path, tmp: Path) -> dict:
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("node is required for the runner --init failure check")
+    blocks = skill_js_blocks(skill_dir)
+    out = run_node(node, RUNNER_INIT_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_init_failure")
+    if not out.get("ok"):
+        raise AssertionError(f"could not extract RUNNER_SRC from the Stage 3 block: {out}")
+    if out.get("exit") != 4:
+        raise AssertionError(f"--init must exit 4 when the state file cannot be written: {out}")
+    if out.get("newTempDirs"):
+        raise AssertionError(f"a failed --init must remove the private temp directory it created: {out}")
+    return {"runnerInitFailureExit": out["exit"], "runnerInitFailureCleansTempDir": True}
+
+
+def run_runner_symlink_isolation_check(skill_dir: Path, tmp: Path) -> dict:
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("node is required for the runner symlink isolation check")
+    blocks = skill_js_blocks(skill_dir)
+    out = run_node(node, RUNNER_SYMLINK_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_symlink_isolation")
+    if not out.get("ok"):
+        raise AssertionError(f"could not extract RUNNER_SRC from the Stage 3 block: {out}")
+    if out.get("shadowed"):
+        raise AssertionError(f"a workspace json.py reached through a symlinked PYTHONPATH must not be executed: {out}")
+    if out.get("shadowedCaseVariant"):
+        raise AssertionError(f"a workspace json.py reached through a case-variant PYTHONPATH must not be executed: {out}")
+    if out.get("exitCase") != 0:
+        raise AssertionError(f"--init must still succeed under a case-variant PYTHONPATH: {out}")
+    if out.get("exit") != 0:
+        raise AssertionError(f"--init must still succeed under a symlinked workspace path: {out}")
+    return {"runnerSymlinkIsolationExit": out["exit"], "runnerSymlinkShadowBlocked": True}
+
+
 def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dict:
+    tmp = tmp.resolve()
     node = shutil.which("node")
     if not node:
         raise RuntimeError("node not found on PATH; required to test SKILL.md JS templates")
@@ -659,12 +1022,15 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
     script_path = str(weird_script_dir / "cover tools.py")
 
     markers = [tmp / "PWN_BACKTICK_MARKER", tmp / "PWN_DOLLAR_MARKER"]
+    safe_cmd = re.compile(r"^python3? \.__gemini_cover_run_[0-9a-z_]+\.py --(init|run|cleanup)$")
+    bt = chr(96)
 
-    safe_cmd = re.compile(r"^python3? \.__gemini_cover_run_[0-9a-z_]+\.py --(init|run)$")
+    def leftovers() -> list[str]:
+        return sorted(p.name for p in tmp.iterdir() if p.name.startswith(".__gemini_cover_run_"))
 
     def run_case(prefix: str, tag: str) -> int:
-        out_dir = str(tmp / (f"out_{tag} `touch {markers[0]}` $(touch {markers[1]}) $HOME literal"))
-        inputs = {"tabId": 123, "outDir": out_dir, "mode": "wechat", "prefix": prefix, "scriptPath": script_path, "genId": "reg_gen_1"}
+        out_dir = str(tmp / ("out_" + tag + " " + bt + "touch " + str(markers[0]) + bt + " $(touch " + str(markers[1]) + ") $HOME literal"))
+        inputs = {"tabId": 123, "outDir": out_dir, "mode": "wechat", "prefix": prefix, "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
         res = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2]}, tmp, f"stage3_{tag}", cwd=tmp)
         parsed = res["result"]
         if not parsed.get("ok"):
@@ -672,13 +1038,16 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         cmds = res["bashCommands"]
         if len(cmds) != 2 or not all(safe_cmd.match(c) for c in cmds):
             raise AssertionError(f"stage3 ({tag}) must invoke python with a bare relative runner path and no shell syntax: {cmds}")
-        if not parsed.get("interpreter") in ("python3", "python"):
+        if parsed.get("interpreter") not in ("python3", "python"):
             raise AssertionError(f"stage3 ({tag}) must report the interpreter it used: {parsed}")
         for m in markers:
             if m.exists():
                 raise AssertionError(f"command substitution executed, marker created: {m}")
-        if res["leftoverTemp"]:
-            raise AssertionError(f"runner/config/temp b64 files were not cleaned up: {res['leftoverTemp']}")
+        if res["leftoverTemp"] or res["tmpDirLeft"] or leftovers():
+            raise AssertionError(f"runner/config/state/temp dir were not cleaned up ({tag}): {res['leftoverTemp']} {res['tmpDirLeft']} {leftovers()}")
+        init = res["initInfo"]
+        if len(init) != 1 or init[0]["mode"] != 0o700 or not init[0]["tmpB64"].startswith(init[0]["tmpDir"]):
+            raise AssertionError(f"the base64 payload must live in a private 0700 temp dir ({tag}): {init}")
         written = [Path(f["file"]) for f in parsed["result"]["files"]]
         for p in written:
             if not p.is_file() or str(p.parent) != out_dir:
@@ -691,22 +1060,80 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
 
     n2 = run_case("-poster-2026", "hyphen")
     n3 = run_case("-post'er", "hyphen_quote")
-    n1 = run_case("post'er `echo BT` $(echo DLR) $HOME", "weird")
+    n1 = run_case("post'er " + bt + "echo BT" + bt + " $(echo DLR) $HOME", "weird")
 
     for tag, env_over, inputs_over, err_kw in [
         ("neg_origin", {"REG_HOST_OK": "0"}, {}, "non-Gemini"),
-        ("neg_genid", {"REG_PAGE_GEN_ID": "other_run_gen"}, {"genId": "reg_gen_1"}, "genId mismatch"),
+        ("neg_genid", {"REG_PAGE_GEN_ID": "other_run_gen"}, {}, "genId mismatch"),
+        ("neg_missing_genid", {}, {"genId": None}, "genId is required"),
+        ("neg_slice_tool_error", {"REG_FAIL_CHUNK": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "reading an image slice failed"),
+        ("neg_genid_changed_mid_slices", {"REG_GENID_CHANGE_AFTER": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "genId changed while reading slices"),
     ]:
         od_neg = tmp / f"neg_out_{tag}"
-        base_inputs = {"tabId": 123, "outDir": str(od_neg), "mode": "wechat", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1"}
+        base_inputs = {"tabId": 123, "outDir": str(od_neg), "mode": "wechat", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
         base_inputs.update(inputs_over)
+        if base_inputs.get("genId") is None:
+            base_inputs.pop("genId")
         env = {"REG_INPUTS": json.dumps(base_inputs), "REG_STAGE3": blocks[2], **env_over}
         res_neg = run_node(node, NODE_HARNESS, env, tmp, f"stage3_{tag}", cwd=tmp)
         r = res_neg["result"]
         if r.get("ok") is not False or err_kw not in str(r.get("error", "")):
             raise AssertionError(f"stage3 {tag} did not refuse with expected error ({err_kw}): {r}")
         if od_neg.exists() or res_neg["bashCommands"] or res_neg["writtenPaths"]:
-            raise AssertionError(f"stage3 {tag} touched disk/bash before guard rejected: {res_neg['writtenPaths']}")
+            raise AssertionError(f"stage3 {tag} touched disk/bash before the guard rejected: {res_neg['writtenPaths']} {res_neg['bashCommands']}")
+        if "SECRET" in json.dumps(r):
+            raise AssertionError(f"stage3 {tag} leaked the full URL / sensitive parameters: {r}")
+
+    for tag, kind in [("write_b64_fails", "b64"), ("write_cfg_fails", "cfg")]:
+        od = tmp / f"cleanup_out_{tag}"
+        inputs = {"tabId": 123, "outDir": str(od), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+        env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "REG_WRITE_FAIL": kind}
+        res = run_node(node, NODE_HARNESS, env, tmp, f"stage3_{tag}", cwd=tmp)
+        r = res["result"]
+        if r.get("ok") is not False:
+            raise AssertionError(f"stage3 {tag} should have failed: {r}")
+        if not any(c.endswith("--cleanup") for c in res["bashCommands"]):
+            raise AssertionError(f"stage3 {tag} must call --cleanup on the early return: {res['bashCommands']}")
+        if res["leftoverTemp"] or res["tmpDirLeft"] or leftovers():
+            raise AssertionError(f"stage3 {tag} left files behind: {res['leftoverTemp']} {res['tmpDirLeft']} {leftovers()}")
+        if od.exists():
+            raise AssertionError(f"stage3 {tag} must not create the output dir on an early return: {od}")
+
+    od = tmp / "cleanup_out_run_fails"
+    inputs = {"tabId": 123, "outDir": str(od), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "REG_RUN_FAIL": "1"}
+    res = run_node(node, NODE_HARNESS, env, tmp, "stage3_run_fails", cwd=tmp)
+    r = res["result"]
+    if r.get("ok") is not False:
+        raise AssertionError(f"stage3 run_fails should have failed: {r}")
+    if not any(c.endswith("--cleanup") for c in res["bashCommands"]):
+        raise AssertionError(f"a non-zero --run must still call --cleanup from the JS side: {res['bashCommands']}")
+    if res["leftoverTemp"] or res["tmpDirLeft"] or leftovers():
+        raise AssertionError(f"stage3 run_fails left files behind: {res['leftoverTemp']} {res['tmpDirLeft']} {leftovers()}")
+
+    shadow_marker = tmp / "SHADOW_MODULE_EXECUTED"
+    (tmp / "json.py").write_text(
+        "import pathlib\npathlib.Path(" + repr(str(shadow_marker)) + ").write_text('json shadow executed')\nraise RuntimeError('workspace json.py must never be imported')\n",
+        encoding="utf-8",
+    )
+    (tmp / "PIL.py").write_text(
+        "import pathlib\npathlib.Path(" + repr(str(shadow_marker)) + ").write_text('PIL shadow executed')\nraise RuntimeError('workspace PIL.py must never be imported')\n",
+        encoding="utf-8",
+    )
+    od_iso = tmp / "out_isolation"
+    inputs = {"tabId": 123, "outDir": str(od_iso), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    res_iso = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2]}, tmp, "stage3_isolation", cwd=tmp)
+    if not res_iso["result"].get("ok") or res_iso["result"].get("interpreter") != "python3":
+        raise AssertionError(f"stage3 must still succeed with shadowing modules in the workspace: {res_iso['result']}")
+    if shadow_marker.exists():
+        raise AssertionError("a same-named module in the workspace was executed by the runner")
+    res_iso2 = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PYTHONPATH": str(tmp)}, tmp, "stage3_isolation_pythonpath", cwd=tmp)
+    if not res_iso2["result"].get("ok") or res_iso2["result"].get("interpreter") != "python3":
+        raise AssertionError(f"stage3 must still succeed when PYTHONPATH points at the workspace: {res_iso2['result']}")
+    if shadow_marker.exists():
+        raise AssertionError("a same-named module in the workspace was executed when PYTHONPATH pointed at it")
+    for name in ("json.py", "PIL.py"):
+        (tmp / name).unlink()
 
     return {
         "nodeCheckBlocks": 4,
@@ -715,32 +1142,48 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         "stage3ArgsViaJsonConfig": True,
         "literalFilesWritten": n1,
         "leadingHyphenPrefixes": 2,
-        "runnerConfigTempCleaned": True,
+        "runnerConfigStateTempCleaned": True,
+        "privateTempDir0700": True,
+        "earlyReturnRunsCleanup": True,
+        "workspaceModuleIsolation": True,
+        "workspaceModuleIsolationWithPythonPath": True,
         "stage3NonGeminiRefused": True,
         "stage3GenIdMismatchRefused": True,
+        "stage3MissingGenIdRefused": True,
+        "stage3SliceToolErrorStructured": True,
+        "stage3GenIdChangeMidSlicesRefused": True,
+        "stage3NoUrlLeak": True,
     }
 
 
+
+
+
 def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dict:
-    """python3 unavailable, or present but without Pillow, must fall back to python and still finish shell-free."""
+    """python3 unavailable, or present but without Pillow, must fall back to python and still finish shell-free.
+
+    The fallback interpreter is a launcher that execs the ORIGINAL sys.executable path, so the
+    original interpreter's virtualenv detection is preserved (a symlink would lose it).
+    """
     node = shutil.which("node")
     if not node:
         raise RuntimeError("node not found on PATH; required to test SKILL.md JS templates")
     blocks = skill_js_blocks(skill_dir)
-    safe_cmd = re.compile(r"^python3? \.__gemini_cover_run_[0-9a-z_]+\.py --(init|run)$")
+    safe_cmd = re.compile(r"^python3? \.__gemini_cover_run_[0-9a-z_]+\.py --(init|run|cleanup)$")
     results = {}
     for mode in ("python3_absent", "python3_without_pillow"):
         bindir = tmp / ("pyonly_bin_" + mode)
         bindir.mkdir(parents=True, exist_ok=True)
-        os.symlink(sys.executable, bindir / "python")
+        launcher = bindir / "python"
+        launcher.write_text('#!/bin/sh\nexec "' + sys.executable + '" "$@"\n', encoding="utf-8")
+        launcher.chmod(0o755)
         if mode == "python3_without_pillow":
-            # A real interpreter that starts fine but cannot import PIL, so --init must fail on the Pillow self-check.
             fake = bindir / "python3"
             inner = "import sys, runpy; sys.modules['PIL'] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
             fake.write_text('#!/bin/sh\nexec "' + sys.executable + '" -c "' + inner + '" "$@"\n', encoding="utf-8")
             fake.chmod(0o755)
         out_dir = tmp / ("out_fallback_" + mode)
-        inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1"}
+        inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
         env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(bindir)}
         res = run_node(node, NODE_HARNESS, env, tmp, "stage3_fallback_" + mode, cwd=tmp)
         parsed = res["result"]
@@ -753,13 +1196,16 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
             raise AssertionError(f"stage3 fallback ({mode}) must retry --init with python and then run with python: {cmds}")
         if not all(safe_cmd.match(c) for c in cmds):
             raise AssertionError(f"stage3 fallback ({mode}) commands must stay shell-free: {cmds}")
-        if res["leftoverTemp"]:
-            raise AssertionError(f"stage3 fallback ({mode}) left temp files behind: {res['leftoverTemp']}")
+        if res["leftoverTemp"] or res["tmpDirLeft"]:
+            raise AssertionError(f"stage3 fallback ({mode}) left temp files behind: {res['leftoverTemp']} {res['tmpDirLeft']}")
         written = [Path(f["file"]) for f in parsed["result"]["files"]]
         if not written or not all(p.is_file() for p in written):
             raise AssertionError(f"stage3 fallback ({mode}) must still write the image files: {parsed}")
         results[mode] = "python"
-    return {"stage3InterpreterFallback": True, "stage3FallbackModes": results}
+    return {"stage3InterpreterFallback": True, "stage3FallbackModes": results, "fallbackKeepsOriginalInterpreter": True}
+
+
+
 
 
 def run_package_files_check(skill_dir: Path) -> dict:
@@ -785,17 +1231,25 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     node = shutil.which("node")
     blocks = skill_js_blocks(skill_dir)
     out = run_node(node, STAGE1_HARNESS, {"REG_STAGE1": blocks[0]}, tmp, "stage1_harness")
+    bt = chr(96)
+
+    def assert_binding(state, expected="chrome", where=""):
+        bad = [c for c in state["calls"] if c.get("browser") != expected]
+        if bad:
+            raise AssertionError(f"{where}: every browser call must carry browser={expected}: {bad[:4]}")
+        if state["locateCalls"] or state["typeCalls"]:
+            raise AssertionError(f"{where}: the prompt must be written inside one page expression, not via locate/type: {state['locateCalls']}/{state['typeCalls']}")
+        if state["decoySendClicks"]:
+            raise AssertionError(f"{where}: a Send feedback decoy was clicked")
 
     ia = out["interleaved"]
     ra, rb = ia["ra"], ia["rb"]
     ta, tb = ra.get("tabId"), rb.get("tabId")
     if not (ra.get("ok") and rb.get("ok")) or not ta or not tb or ta == tb or ta in (901, 902) or tb in (901, 902):
         raise AssertionError(f"interleaved runs reused shared/wrong tabs or failed: {ra}, {rb}")
-    calls = ia["state"]["calls"]
-    if any(c["op"] == "goto" for c in calls):
+    if any(c["op"] == "goto" for c in ia["state"]["calls"]):
         raise AssertionError("interleaved default runs called goto")
-    if not all(c.get("browser") == "chrome" for c in calls if c["op"] in ("group_status", "tab_open")):
-        raise AssertionError("browser='chrome' not passed to group_status/tab_open")
+    assert_binding(ia["state"], where="interleaved")
     sent_map = ia["state"]["sentTextsByTab"]
     if sent_map.get(str(ta)) != ["PROMPT_A"] or sent_map.get(str(tb)) != ["PROMPT_B"]:
         raise AssertionError(f"interleaved sent prompts not isolated on own tabs: {sent_map}")
@@ -808,8 +1262,9 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     if not (mra.get("ok") and mrb.get("ok")) or mra["tabId"] != 901 or mrb["tabId"] in (901, 902, None):
         raise AssertionError(f"mixed explicit+default tab assignment wrong: {mra}, {mrb}")
     m_gotos = [c for c in mc if c["op"] == "goto"]
-    if len(m_gotos) != 1 or m_gotos[0]["tabId"] != 901 or m_gotos[0].get("browser") != "chrome":
-        raise AssertionError(f"mixed goto must happen once on 901 with browser: {m_gotos}")
+    if len(m_gotos) != 1 or m_gotos[0]["tabId"] != 901:
+        raise AssertionError(f"mixed goto must happen once on 901: {m_gotos}")
+    assert_binding(mx["state"], where="mixed")
     msent = mx["state"]["sentTextsByTab"]
     if msent.get("901") != ["PROMPT_MIX_A"] or msent.get(str(mrb["tabId"])) != ["PROMPT_MIX_B"]:
         raise AssertionError(f"mixed sent texts crossed tabs: {msent}")
@@ -817,133 +1272,188 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     er = out["explicitReuse"]
     rc, st_c = er["rc"], er["state"]
     gotos_c = [c for c in st_c["calls"] if c["op"] == "goto"]
-    if not rc.get("ok") or rc.get("tabId") != 901 or rc.get("reusedExplicitTab") is not True or len(gotos_c) != 1 or gotos_c[0].get("browser") != "chrome":
+    if not rc.get("ok") or rc.get("tabId") != 901 or rc.get("reusedExplicitTab") is not True or len(gotos_c) != 1:
         raise AssertionError(f"explicit member tab reuse failed: {rc}, gotos={gotos_c}")
-    if any(c.get("tabId") not in (None, 901) for c in st_c["calls"]):
-        raise AssertionError(f"explicit reuse touched other tabs: {st_c['calls']}")
+    assert_binding(st_c, where="explicitReuse")
 
     ft = out["foreignTab"]
     if ft["rf"].get("ok") is not False or ft["rf"].get("stage") != "explicit_tab_not_in_group":
         raise AssertionError(f"foreign explicit tab (poison title present) not rejected: {ft}")
-    if any(c["op"] in ("goto", "type", "locate") for c in ft["state"]["calls"]):
-        raise AssertionError("foreign explicit tab still navigated/typed")
+    if any(c["op"] in ("goto", "type", "locate", "tab_open") for c in ft["state"]["calls"]):
+        raise AssertionError("foreign explicit tab still navigated/opened")
 
     of_origin = out["originFail"]
-    if of_origin["ro"].get("stage") != "origin" or of_origin["ro"].get("ok") is not False or any(c["op"] in ("locate", "type") for c in of_origin["state"]["calls"]):
+    if of_origin["ro"].get("stage") != "origin" or of_origin["ro"].get("ok") is not False:
         raise AssertionError(f"stage1 origin guard failed: {of_origin}")
+    if "SECRET" in json.dumps(of_origin["ro"]) or "href" in json.dumps(of_origin["ro"]):
+        raise AssertionError(f"origin refusal must not return the full href: {of_origin['ro']}")
+    if of_origin["ro"].get("origin") != "https://accounts.google.com":
+        raise AssertionError(f"origin refusal must return location.origin only: {of_origin['ro']}")
+    if any(c["op"] in ("locate", "type") for c in of_origin["state"]["calls"]):
+        raise AssertionError("origin guard must stop before writing the prompt")
+
     opf = out["openFail"]
-    if opf["rf"].get("ok") is not False or any(c["op"] in ("goto", "type") for c in opf["state"]["calls"]):
+    if opf["rf"].get("ok") is not False or any(c["op"] == "goto" for c in opf["state"]["calls"]):
         raise AssertionError("tab_open failure fell back to shared tabs")
 
-    for key in ("n1InsertFalse", "n4StaleTypeInsertFalse", "typeErrorInsertFalse"):
+    rbt = out["reusedBlankTab"]
+    if rbt["rr"].get("stage") != "open_reused_tab" or rbt["rr"].get("ok") is not False:
+        raise AssertionError(f"a blank tab that already existed in the group must not be used: {rbt['rr']}")
+    if rbt["state"]["evaluatedKinds"] or rbt["state"]["clickCalls"] or rbt["state"]["sendClicksTotal"]:
+        raise AssertionError(f"open_reused_tab must not evaluate/click/send: {rbt['state']}")
+    if "already navigated" not in str(rbt["rr"].get("error", "")):
+        raise AssertionError(f"open_reused_tab must admit that tab_open already navigated the tab: {rbt['rr']}")
+
+    fg = out["freshGroup"]
+    fg_opens = [c for c in fg["state"]["calls"] if c["op"] == "tab_open"]
+    fg_probes = [c for c in fg["state"]["calls"] if c["op"] == "group_status"]
+    if not fg["res"].get("ok") or fg["res"].get("stage") or fg["res"].get("tabId") != 903:
+        raise AssertionError(f"a group this run creates itself must be usable without tripping an ownership guard: {fg['res']}")
+    if len(fg_opens) != 1 or fg_opens[0].get("url") != "https://gemini.google.com/image":
+        raise AssertionError(f"a fresh group must open exactly one workbench tab: {fg_opens}")
+    if len(fg_probes) != 2 or fg_probes[0].get("autoCreate") is not False or fg_probes[1].get("autoCreate") is not True:
+        raise AssertionError(f"a fresh group must probe without creating first, then create: {fg_probes}")
+
+    up = out["urlWithParensTab"]
+    if not up["res"].get("ok") or up["res"].get("stage"):
+        raise AssertionError(f"a tab whose URL contains parentheses must not be treated as unowned: {up['res']}")
+
+    for key in ("blankTabInGroup", "unreadableUrlTab", "groupStatusUnparsable", "blankTabTitleWithParens"):
         item = out[key]
-        if item["res"].get("ok") is not False or item["res"].get("stage") != "type" or item["res"].get("submitted"):
-            raise AssertionError(f"Stage1 {key} should abort at stage='type' with ok=false: {item}")
-        if item["res"].get("baselineReady") is not True or "baseline pre-saved" not in str(item["res"].get("error")):
-            raise AssertionError(f"Stage1 {key} should report verified baselineReady=true: {item['res']}")
-        if item["state"]["sendClicksTotal"] != 0 or item["state"]["sentTextsByTab"] != {}:
-            raise AssertionError(f"Stage1 {key} clicked send despite failed prompt write: {item['state']}")
-        if any(c["op"] == "click" for c in item["state"]["calls"]):
-            raise AssertionError(f"Stage1 {key} triggered fallback snapshot click: {item['state']['calls']}")
+        if item["res"].get("ok") is not False or item["res"].get("stage") != "open_blank_tab_in_group":
+            raise AssertionError(f"{key} must stop at open_blank_tab_in_group: {item['res']}")
+        if any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot", "locate", "type") for c in item["state"]["calls"]):
+            raise AssertionError(f"{key} must not open, navigate or touch any page: {item['state']['calls']}")
 
-    rec = out["staleTypeFallbackRecovers"]
-    if not rec["res"].get("ok") or rec["state"]["sentTextsByTab"] != {str(rec["res"]["tabId"]): ["NEW_PROMPT"]} or rec["state"]["sendClicksTotal"] != 1:
-        raise AssertionError(f"Stage1 fallback recovery should send only NEW_PROMPT once: {rec}")
+    ge = out["groupError"]
+    if ge["rg"].get("stage") != "group" or ge["rg"].get("needsHuman") is not True or "NEEDS_HUMAN" not in str(ge["rg"].get("detail", "")):
+        raise AssertionError(f"group failure must preserve the tool message and the NEEDS_HUMAN reason: {ge['rg']}")
 
-    rb = out["revertBeforeSetup"]
-    if rb["res"].get("ok") is not False or rb["state"]["sendClicksTotal"] != 0 or rb["state"]["sentTextsByTab"] != {}:
-        raise AssertionError(f"Stage1 revertBeforeSetup should not click send: {rb}")
-    if rb["res"].get("stage") != "type" or rb["res"].get("promptReady") is not False or not rb["res"].get("genId"):
-        raise AssertionError(f"Stage1 promptAbort return missing stage='type'/promptReady/genId: {rb['res']}")
-    if any(c["op"] in ("click", "snapshot") for c in rb["state"]["calls"]):
-        raise AssertionError(f"Stage1 revertBeforeSetup triggered snapshot fallback click: {rb['state']['calls']}")
+    for key in ("invalidTabZero", "invalidTabText", "invalidTabFloat", "invalidBrowser"):
+        item = out[key]
+        if item["ri"].get("stage") != "validate" or item["state"]["calls"]:
+            raise AssertionError(f"{key} must be rejected at stage='validate' with zero browser calls: {item}")
 
-    rdp = out["revertDuringSendPoll"]
-    if rdp["res"].get("ok") is not False or rdp["state"]["sendClicksTotal"] != 0 or rdp["state"]["sentTextsByTab"] != {}:
-        raise AssertionError(f"Stage1 revertDuringSendPoll should not click send with stale promptReady: {rdp}")
+    nc = out["noConfirm"]
+    if nc["rn"].get("stage") != "await_send_confirm" or nc["rn"].get("ok") is not False or nc["rn"].get("submitted"):
+        raise AssertionError(f"without sendConfirmed the stage must stop at await_send_confirm: {nc['rn']}")
+    if nc["state"]["calls"] or nc["state"]["evaluatedKinds"] or nc["state"]["sendClicksTotal"] or nc["state"]["clickCalls"] or nc["state"]["snapshotCalls"]:
+        raise AssertionError(f"await_send_confirm must return BEFORE any browser call: {nc['state']}")
+    for forbidden in ("tabId", "genId", "baselineReady", "ratioOk"):
+        if nc["rn"].get(forbidden) is not None:
+            raise AssertionError(f"the entry gate must not report {forbidden}: {nc['rn']}")
+    for field in ("target", "promptSummary", "quotaNote", "browser"):
+        if not nc["rn"].get(field):
+            raise AssertionError(f"await_send_confirm must report {field}: {nc['rn']}")
 
-    psf = out["preSaveFails"]
-    if psf["res"].get("ok") is not False or psf["res"].get("stage") != "type" or psf["res"].get("baselineReady") is not False:
-        raise AssertionError(f"Stage1 preSaveFails must return baselineReady=false stage='type': {psf}")
-    if "baseline pre-saved" in str(psf["res"].get("error")) or "baseline pre-save FAILED" not in str(psf["res"].get("error")) or psf["state"]["sendClicksTotal"] != 0:
-        raise AssertionError(f"Stage1 preSaveFails must not claim baseline pre-saved: {psf}")
+    ncw = out["noConfirmWriteFails"]
+    if ncw["res"].get("stage") != "await_send_confirm" or ncw["state"]["calls"]:
+        raise AssertionError(f"an unauthorized run must return before writing, even when the write would fail: {ncw}")
 
-    both_fail = out["setupFailPreSaveFails"]
-    if both_fail["res"].get("submitted") or both_fail["res"].get("baselineReady") is not False or both_fail["state"]["sendClicksTotal"] != 0:
-        raise AssertionError(f"Stage1 setupFail+preSaveFail must not click fallback send: {both_fail}")
-    if any(c["op"] == "click" for c in both_fail["state"]["calls"]):
-        raise AssertionError(f"Stage1 setupFail+preSaveFail triggered snapshot click: {both_fail['state']['calls']}")
+    spd = out["sendPollDrift"]
+    if spd["res"].get("stage") != "fallback_blocked" or spd["state"]["sendClicksTotal"] or spd["state"]["clickCalls"]:
+        raise AssertionError(f"prompt drift during the send wait loop must block the click: {spd}")
 
-    fb_ok = out["setupFailFallbackWorks"]
-    fb_clicks = [c for c in fb_ok["state"]["calls"] if c["op"] == "click"]
-    if not fb_ok["res"].get("submitted") or fb_ok["res"].get("baselineReady") is not True or len(fb_clicks) != 1:
-        raise AssertionError(f"Stage1 setupFail with healthy baseline save should allow 1 verified fallback click: {fb_ok}")
-    for fkey in ("setupFailFallbackWorks", "enSnapshotFallback", "enSnapshotDoubleSpace"):
-        frefs = [c.get("ref") for c in out[fkey]["state"]["calls"] if c["op"] == "click"]
-        if frefs != ["e77"]:
-            raise AssertionError(f"{fkey} snapshot fallback must click the real send line e77, got {frefs}")
+    spo = out["sendPollOriginDrift"]
+    if spo["res"].get("stage") != "origin" or spo["state"]["sendClicksTotal"] or spo["state"]["clickCalls"]:
+        raise AssertionError(f"an origin change during the send wait loop must block the click: {spo}")
 
-    # English UI (aria-label Enter a prompt for Gemini / Aspect ratio / Send message, English snapshot send line)
+    mlh = out["multiLineHappy"]
+    # The fake editor models the measured real DOM, where insertText doubles every newline in innerText.
+    if not mlh["res"].get("ok") or mlh["state"]["sentTextsByTab"].get(str(mlh["res"].get("tabId"))) != ["LINE1\n\nLINE2\n\nLINE3"]:
+        raise AssertionError(f"a multi-line prompt must be written and read back through execCommand: {mlh}")
+    mlf = out["multiLineFallback"]
+    if not mlf["res"].get("ok") or mlf["state"]["sentTextsByTab"].get(str(mlf["res"].get("tabId"))) != ["LINE1\nLINE2\nLINE3"]:
+        raise AssertionError(f"a multi-line prompt must also work through the textContent fallback: {mlf}")
+
+    eb = out["edgeBinding"]
+    if not eb["re"].get("ok"):
+        raise AssertionError(f"edge-bound run failed: {eb['re']}")
+    assert_binding(eb["state"], expected="edge", where="edgeBinding")
+
+    for key in ("writeFails", "writeToolError"):
+        item = out[key]
+        if item["res"].get("stage") != "type" or item["res"].get("ok") is not False or item["res"].get("baselineReady") is not True:
+            raise AssertionError(f"Stage1 {key} should abort at stage='type' with a verified baseline: {item['res']}")
+        if item["state"]["sendClicksTotal"] or item["state"]["clickCalls"]:
+            raise AssertionError(f"Stage1 {key} clicked send despite a failed prompt write: {item['state']}")
+    psf = out["writeFailsPreSaveFails"]
+    if psf["res"].get("stage") != "type" or psf["res"].get("baselineReady") is not False or psf["state"]["sendClicksTotal"]:
+        raise AssertionError(f"Stage1 pre-save failure must report baselineReady=false: {psf['res']}")
+
+    em = out["editorMissing"]
+    if em["res"].get("stage") != "editor_missing" or em["state"]["sendClicksTotal"] or em["state"]["baselineWrites"]:
+        raise AssertionError(f"a missing Gemini prompt box must abort without writing or sending: {em}")
+
+    pf = out["prepareFails"]
+    if pf["res"].get("stage") != "prepare_unknown" or pf["state"]["sendClicksTotal"] or pf["state"]["clickCalls"]:
+        raise AssertionError(f"a failed prepare expression must stop at prepare_unknown: {pf}")
+
+    rbp = out["revertBeforePrepare"]
+    if rbp["res"].get("stage") != "type" or rbp["res"].get("promptReady") is not False or rbp["state"]["sendClicksTotal"]:
+        raise AssertionError(f"prompt drift before sending must abort at stage='type': {rbp['res']}")
+
+    rbs = out["revertBeforeSend"]
+    if rbs["res"].get("stage") != "fallback_blocked" or rbs["state"]["sendClicksTotal"] or rbs["state"]["clickCalls"]:
+        raise AssertionError(f"prompt drift right before the click must block the fallback: {rbs}")
+
+    srl = out["sendReceiptLost"]
+    if srl["res"].get("stage") != "send_unknown" or srl["res"].get("submitState") != "unknown" or srl["res"].get("ok") is not False:
+        raise AssertionError(f"a lost send receipt must be reported as send_unknown: {srl['res']}")
+    if srl["state"]["sendClicksTotal"] != 1 or srl["state"]["clickCalls"] != 0:
+        raise AssertionError(f"send_unknown must not click a second time: {srl['state']}")
+    if srl["state"]["baselineWrites"] != 1:
+        raise AssertionError(f"send_unknown must not re-save the baseline: {srl['state']['baselineWrites']}")
+    if srl["res"].get("baselineReady") is not True or not srl["res"].get("genId"):
+        raise AssertionError(f"send_unknown must preserve the pre-send baseline and genId: {srl['res']}")
+
+    fbk = out["sendBtnMissingFallbackWorks"]
+    if not fbk["res"].get("submitted") or fbk["state"]["clickCalls"] != 1:
+        raise AssertionError(f"an explicit not-clicked result with a healthy recheck must allow exactly one fallback click: {fbk}")
+    if [c.get("ref") for c in fbk["state"]["calls"] if c["op"] == "click"] != ["e77"]:
+        raise AssertionError(f"the fallback must click the real send line: {fbk['state']['calls']}")
+    if fbk["state"]["baselineWrites"] != 1:
+        raise AssertionError(f"the fallback path must not re-save the baseline: {fbk['state']['baselineWrites']}")
+
+    zh_line = out["sendBtnMissingSnapshotLineZh"]
+    if not zh_line["res"].get("submitted") or [c.get("ref") for c in zh_line["state"]["calls"] if c["op"] == "click"] != ["e77"]:
+        raise AssertionError(f"the snapshot fallback must match a 发送消息 button: {zh_line}")
+
+    fcf = out["fallbackClickFails"]
+    if fcf["res"].get("stage") != "send_unknown" or fcf["state"]["clickCalls"] != 1:
+        raise AssertionError(f"a fallback click transport error must be reported as send_unknown: {fcf}")
+
+    for fbk2 in ("fallbackGenerating", "fallbackDrifted", "fallbackNewImage", "fallbackNoPreBaseline"):
+        fb = out[fbk2]
+        if fb["res"].get("ok") is not False or fb["res"].get("stage") != "fallback_blocked" or fb["res"].get("submitted"):
+            raise AssertionError(f"{fbk2} must be blocked at stage='fallback_blocked' without sending: {fb}")
+        if fb["state"]["sendClicksTotal"] or fb["state"]["clickCalls"] or fb["state"]["snapshotCalls"]:
+            raise AssertionError(f"{fbk2} must not click any send button: {fb['state']}")
+
+    df = out["decoyFirst"]
+    if not df["res"].get("ok") or df["decoyText"] != "DECOY_TEXT" or df["state"]["sentTextsByTab"].get(str(df["res"].get("tabId"))) != ["NEW_PROMPT"]:
+        raise AssertionError(f"Stage1 must write into the aria-labelled prompt box, never the decoy: {df}")
+
     en_h = out["enHappy"]
-    en_tid = str(en_h["res"].get("tabId"))
-    en_queries = [c.get("query") for c in en_h["state"]["calls"] if c["op"] == "locate"]
-    if not en_h["res"].get("ok") or en_h["state"]["sentTextsByTab"].get(en_tid) != ["NEW_PROMPT"] or en_h["state"]["sendClicksTotal"] != 1:
+    if not en_h["res"].get("ok") or en_h["state"]["sentTextsByTab"].get(str(en_h["res"].get("tabId"))) != ["NEW_PROMPT"] or en_h["state"]["sendClicksTotal"] != 1:
         raise AssertionError(f"Stage1 English UI happy path must send once: {en_h}")
-    if en_queries != ["为 Gemini 输入提示", "Enter a prompt for Gemini"]:
-        raise AssertionError(f"Stage1 must try zh then en locate labels on the English UI: {en_queries}")
-    en_sf = out["enStaleFallback"]
-    if not en_sf["res"].get("ok") or en_sf["state"]["sentTextsByTab"].get(str(en_sf["res"].get("tabId"))) != ["NEW_PROMPT"] or en_sf["state"]["sendClicksTotal"] != 1:
-        raise AssertionError(f"Stage1 English UI stale type must recover via fallback and send once: {en_sf}")
-    en_rf = out["enRefusal"]
-    if en_rf["res"].get("ok") is not False or en_rf["res"].get("stage") != "type" or en_rf["res"].get("baselineReady") is not True or en_rf["state"]["sendClicksTotal"] != 0:
-        raise AssertionError(f"Stage1 English UI refusal must abort at stage='type' without sending: {en_rf}")
-    en_fb = out["enSnapshotFallback"]
-    en_fb_clicks = [c for c in en_fb["state"]["calls"] if c["op"] == "click"]
-    if not en_fb["res"].get("submitted") or en_fb["res"].get("baselineReady") is not True or len(en_fb_clicks) != 1:
-        raise AssertionError(f"Stage1 English snapshot fallback must click the English send line once: {en_fb}")
+    for key in ("enSnapshotFallback", "enSnapshotDoubleSpace"):
+        item = out[key]
+        if not item["res"].get("submitted") or [c.get("ref") for c in item["state"]["calls"] if c["op"] == "click"] != ["e77"]:
+            raise AssertionError(f"{key} must click the English send line once: {item}")
     en_dc = out["enDecoyFirst"]
-    if not en_dc["res"].get("ok") or en_dc["decoyText"] != "DECOY_TEXT" or en_dc["state"]["sentTextsByTab"].get(str(en_dc["res"].get("tabId"))) != ["NEW_PROMPT"]:
-        raise AssertionError(f"Stage1 English UI must pick the aria-labelled prompt box, not the decoy: {en_dc}")
-
-    for okey in ("explicitOwnTab", "explicitSecondGroupTab"):
-        oitem = out[okey]
-        if oitem["res"].get("ok") is not False or oitem["res"].get("stage") != "explicit_tab_not_in_group":
-            raise AssertionError(f"{okey} must be rejected at stage='explicit_tab_not_in_group': {oitem}")
-        if any(c["op"] in ("goto", "type", "locate", "tab_open") for c in oitem["state"]["calls"]):
-            raise AssertionError(f"{okey} must not navigate/type/open before refusing: {oitem['state']['calls']}")
-
-    mt = out["explicitMemberTitleLooksLikeHeader"]
-    mt_gotos = [c for c in mt["state"]["calls"] if c["op"] == "goto"]
-    if not mt["res"].get("ok") or mt["res"].get("tabId") != 901 or mt["res"].get("reusedExplicitTab") is not True or len(mt_gotos) != 1:
-        raise AssertionError(f"member tab whose title looks like a group header must stay reusable: {mt}")
-    if any(c["op"] == "tab_open" for c in mt["state"]["calls"]):
-        raise AssertionError(f"member lookalike reuse must not open a new tab: {mt['state']['calls']}")
-    ot = out["explicitOwnTabTitleLooksLikeHeader"]
-    if ot["res"].get("ok") is not False or ot["res"].get("stage") != "explicit_tab_not_in_group":
-        raise AssertionError(f"user tab whose title looks like a group header must stay rejected: {ot}")
-    if any(c["op"] in ("goto", "type", "locate", "tab_open") for c in ot["state"]["calls"]):
-        raise AssertionError(f"own lookalike tab must not be navigated before refusing: {ot['state']['calls']}")
-
+    if not en_dc["res"].get("ok") or en_dc["decoyText"] != "DECOY_TEXT":
+        raise AssertionError(f"Stage1 English UI must pick the aria-labelled prompt box: {en_dc}")
+    en_bare = out["enBareSend"]
+    if not en_bare["res"].get("ok") or en_bare["state"]["sendClicksTotal"] != 1:
+        raise AssertionError(f"Stage1 English bare 'Send' label must still be matched: {en_bare}")
     edl = out["enDomDecoyLooksLikeSend"]
     if not edl["res"].get("ok") or edl["state"]["sendClicksTotal"] != 1 or edl["state"]["decoySendClicks"] != 0:
         raise AssertionError(f"a DOM decoy labelled 'Send message feedback' must never be clicked: {edl}")
-    if edl["state"]["sentTextsByTab"].get(str(edl["res"].get("tabId"))) != ["NEW_PROMPT"]:
-        raise AssertionError(f"enDomDecoyLooksLikeSend must send the real prompt exactly once: {edl}")
     esl = out["enSnapDecoyLooksLikeSend"]
-    esl_refs = [c.get("ref") for c in esl["state"]["calls"] if c["op"] == "click"]
-    if not esl["res"].get("submitted") or esl_refs != ["e77"] or esl["state"]["decoySendClicks"] != 0:
-        raise AssertionError(f"a snapshot decoy line that also mentions feedback must never be clicked: {esl}")
+    if not esl["res"].get("submitted") or [c.get("ref") for c in esl["state"]["calls"] if c["op"] == "click"] != ["e77"]:
+        raise AssertionError(f"a snapshot decoy line that mentions feedback must never be clicked: {esl}")
 
-    for fbk in ("fallbackGenerating", "fallbackDrifted", "fallbackNewImage", "fallbackNoPreBaseline"):
-        fb = out[fbk]
-        if fb["res"].get("ok") is not False or fb["res"].get("stage") != "fallback_blocked" or fb["res"].get("submitted"):
-            raise AssertionError(f"{fbk} must be blocked at stage='fallback_blocked' without sending: {fb}")
-        if fb["state"]["sendClicksTotal"] != 0 or fb["state"]["decoySendClicks"] != 0:
-            raise AssertionError(f"{fbk} must not click any send button: {fb['state']}")
-        if any(c["op"] in ("click", "snapshot") for c in fb["state"]["calls"]):
-            raise AssertionError(f"{fbk} must not reach the snapshot fallback click: {fb['state']['calls']}")
-
-    # workbenchUrl: same-origin override honoured, anything else rejected before any browser call
     wb = out["workbenchUrlEn"]
     wb_opens = [c for c in wb["state"]["calls"] if c["op"] == "tab_open"]
     if not wb["res"].get("ok") or len(wb_opens) != 1 or wb_opens[0].get("url") != "https://gemini.google.com/image?hl=en":
@@ -953,35 +1463,48 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
         if wbad["res"].get("ok") is not False or wbad["res"].get("stage") != "validate" or wbad["state"]["calls"]:
             raise AssertionError(f"{wkey} must be rejected at stage='validate' with zero browser calls: {wbad}")
 
-    for dkey in ("decoyFirst", "decoyFirstTypeStale"):
-        d = out[dkey]
-        dtid = str(d["res"].get("tabId"))
-        if not d["res"].get("ok") or d["state"]["sentTextsByTab"].get(dtid) != ["NEW_PROMPT"] or d["decoyText"] != "DECOY_TEXT":
-            raise AssertionError(f"Stage1 {dkey} must pick real aria-labelled editor not decoy: {d}")
+    for okey in ("explicitOwnTab", "explicitSecondGroupTab"):
+        oitem = out[okey]
+        if oitem["res"].get("ok") is not False or oitem["res"].get("stage") != "explicit_tab_not_in_group":
+            raise AssertionError(f"{okey} must be rejected at stage='explicit_tab_not_in_group': {oitem}")
+        if any(c["op"] in ("goto", "type", "locate", "tab_open") for c in oitem["state"]["calls"]):
+            raise AssertionError(f"{okey} must not navigate/open before refusing: {oitem['state']['calls']}")
 
-    en_bare = out["enBareSend"]
-    if not en_bare["res"].get("ok") or en_bare["state"]["sendClicksTotal"] != 1 or en_bare["state"]["sentTextsByTab"].get(str(en_bare["res"].get("tabId"))) != ["NEW_PROMPT"]:
-        raise AssertionError(f"Stage1 English bare 'Send' label must still be matched and sent once: {en_bare}")
-    en_ds = out["enSnapshotDoubleSpace"]
-    if not en_ds["res"].get("submitted") or en_ds["res"].get("baselineReady") is not True:
-        raise AssertionError(f"Stage1 English snapshot send line with a double space must still be matched: {en_ds}")
-    for dkey2, item in out.items():
+    oth = out["explicitOtherGroupTitleLooksLikeHeader"]
+    if oth["res"].get("ok") is not False or oth["res"].get("stage") != "explicit_tab_not_in_group" or "2 group block(s)" not in str(oth["res"].get("error", "")):
+        raise AssertionError(f"another group's title that looks like a header must still be refused: {oth['res']}")
+
+    mt = out["explicitMemberTitleLooksLikeHeader"]
+    mt_gotos = [c for c in mt["state"]["calls"] if c["op"] == "goto"]
+    if not mt["res"].get("ok") or mt["res"].get("tabId") != 901 or len(mt_gotos) != 1:
+        raise AssertionError(f"member tab whose title looks like a group header must stay reusable: {mt}")
+    if any(c["op"] == "tab_open" for c in mt["state"]["calls"]):
+        raise AssertionError("member lookalike reuse must not open a new tab")
+    ot = out["explicitOwnTabTitleLooksLikeHeader"]
+    if ot["res"].get("ok") is not False or ot["res"].get("stage") != "explicit_tab_not_in_group":
+        raise AssertionError(f"user tab whose title looks like a group header must stay rejected: {ot}")
+
+    for key, item in out.items():
         st2 = item.get("state") if isinstance(item, dict) else None
-        if isinstance(st2, dict) and st2.get("decoySendClicks"):
-            raise AssertionError(f"Stage1 {dkey2} clicked the Send feedback decoy button: {st2.get('decoySendClicks')}")
+        if isinstance(st2, dict):
+            if st2.get("decoySendClicks"):
+                raise AssertionError(f"Stage1 {key} clicked the Send feedback decoy button")
+            if key not in ("invalidTabZero", "invalidTabText", "invalidTabFloat", "invalidBrowser"):
+                assert_binding(st2, expected=("edge" if key == "edgeBinding" else "chrome"), where=key)
 
     code_stages = set(re.findall(r'stage:\s*"([a-z_]+)"', blocks[0]))
     sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-    guide_cn = [ln for ln in sk_text.splitlines() if "若返回 `ok: false` 且带 `stage`" in ln]
-    guide_en = [ln for ln in sk_text.splitlines() if "If `ok: false` comes back with a `stage`" in ln]
+    guide_cn = [ln for ln in sk_text.splitlines() if "若返回 " + bt + "ok: false" + bt + " 且带 " + bt + "stage" + bt + "（" in ln]
+    guide_en = [ln for ln in sk_text.splitlines() if "If " + bt + "ok: false" + bt + " comes back with a " + bt + "stage" + bt + " (" in ln]
     if len(guide_cn) != 1 or len(guide_en) != 1:
         raise AssertionError(f"expected exactly 1 zh and 1 en stage guide line, got zh={len(guide_cn)} en={len(guide_en)}")
-    m_cn = re.search(r"若返回 `ok: false` 且带 `stage`（([^）]+)）", guide_cn[0])
-    m_en = re.search(r"If `ok: false` comes back with a `stage` \(([^)]+)\)", guide_en[0])
+    m_cn = re.search(r"且带 " + bt + "stage" + bt + "（([^）]+)）", guide_cn[0])
+    m_en = re.search(r"comes back with a " + bt + "stage" + bt + r" \(([^)]+)\)", guide_en[0])
     if not m_cn or not m_en:
         raise AssertionError("stage guide enum list missing in zh or en bullet")
-    doc_cn = set(re.findall(r"`([a-z_]+)`", m_cn.group(1)))
-    doc_en = set(re.findall(r"`([a-z_]+)`", m_en.group(1)))
+    pat = bt + r"([a-z_]+)" + bt
+    doc_cn = set(re.findall(pat, m_cn.group(1)))
+    doc_en = set(re.findall(pat, m_en.group(1)))
     missing_in_doc = sorted(s for s in code_stages if s not in doc_cn or s not in doc_en)
     if missing_in_doc:
         raise AssertionError(f"Stage 1 stage values missing in SKILL guide bullet: {missing_in_doc}")
@@ -995,42 +1518,88 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
         "memberTitleLooksLikeHeaderReused": True,
         "ownTabTitleLooksLikeHeaderRejected": True,
         "stage1OriginGuardRefused": True,
+        "originRefusalReturnsOriginOnly": True,
         "openFailNoFallback": True,
-        "stage1PromptReadbackRefusals": 3,
-        "stage1FallbackRecoverySentCorrectPrompt": True,
+        "blankTabReuseRefused": True,
+        "groupErrorKeepsToolReason": True,
+        "invalidTabIdRejectedBeforeBrowserCall": True,
+        "sendAuthorizationGateBlocks": True,
+        "sendUnknownNoSecondClickNoBaselineResave": True,
+        "fallbackClickTransportErrorIsUnknown": True,
+        "browserBoundOnEveryCall": True,
+        "promptWrittenInPageOnly": True,
         "stageValuesDocumented": sorted(code_stages),
         "decoyEditorSkipped": True,
         "englishUiHappyAndFallback": True,
         "englishSnapshotSendLine": True,
+        "snapshotFallbackMatchesSendMessage": True,
         "enFeedbackDecoyLookingLikeSendNeverClicked": True,
-        "englishSendFeedbackDecoyNeverClicked": True,
         "englishBareSendLabelMatched": True,
         "englishSnapshotDoubleSpaceMatched": True,
         "workbenchUrlRejectsWhitespace": True,
         "explicitTabOutsideOwnGroupBlockRejected": True,
         "fallbackRecheckBlocksSend": True,
         "workbenchUrlSameOriginOnly": True,
-        "promptAbortReturnHasStageType": True, "preSaveFailureHonestBaselineReadyFalse": True, "snapshotFallbackBaselineGated": True,
     }
+
+
+
 
 
 def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     node = shutil.which("node")
     blocks = skill_js_blocks(skill_dir)
-    out = run_node(node, STAGE2_HARNESS, {"REG_STAGE2": blocks[1]}, tmp, "stage2_harness")
-    for k in ("originLeft", "baselineMissing"):
+    out = run_node(node, STAGE2_HARNESS, {"REG_STAGE2": blocks[1], "REG_FAST_TIMERS": "1"}, tmp, "stage2_harness")
+    for k, stage in (("originLeft", "origin"), ("baselineMissing", "baseline")):
         r = out[k]["result"]
-        if r.get("ok") is not False or r.get("pending") or out[k]["evalCalls"] != 1:
-            raise AssertionError(f"stage2 {k} should fail fast: {out[k]}")
+        if r.get("ok") is not False or r.get("stage") != stage or out[k]["evalCalls"] != 1:
+            raise AssertionError(f"stage2 {k} should fail fast with stage={stage}: {out[k]}")
+    gm = out["genIdMissing"]
+    if gm["result"].get("ok") is not False or gm["result"].get("stage") != "validate" or gm["evalCalls"] != 0:
+        raise AssertionError(f"stage2 must refuse to run without inputs.genId: {gm}")
+    gmm = out["genIdMismatch"]
+    if gmm["result"].get("ok") is not False or gmm["result"].get("stage") != "genid_mismatch" or gmm["hasCoverPng"]:
+        raise AssertionError(f"stage2 must refuse when the page genId is not this run's: {gmm}")
     hp = out["happy"]["result"]
-    if not hp.get("ok") or hp.get("w") != 1344 or hp.get("genId") != "g_stage2_1" or hp.get("tabId") != 42:
+    if not hp.get("ok") or hp.get("w") != 1344 or hp.get("genId") != "g_stage2_1" or hp.get("attribution") != "generated-alt":
         raise AssertionError(f"stage2 happy path wrong: {hp}")
-    pa = out["previewAlt"]["result"]
-    if pa.get("ok") is not False or not pa.get("pending") or out["previewAlt"]["evalCalls"] != 1:
-        raise AssertionError(f"stage2 must not pick uploaded preview thumbnails (alt 预览图 / preview): {out['previewAlt']}")
-    if pa.get("stillRunning") is not True:
-        raise AssertionError(f"stage2 must trim the stop button aria-label before matching the English 'Stop response': {pa}")
-    return {"stage2OriginFatal": True, "stage2BaselineFatal": True, "stage2HappyGenId": hp["genId"], "stage2PreviewAltExcludedZhEn": True}
+    if out["happy"]["coverGenId"] != "g_stage2_1" or out["happy"]["browsers"] != ["chrome"]:
+        raise AssertionError(f"stage2 must store this run's genId and bind the browser: {out['happy']}")
+    zh = out["happyZhAlt"]["result"]
+    if not zh.get("ok") or zh.get("attribution") != "generated-alt":
+        raise AssertionError(f"stage2 must accept a Chinese AI 生成 alt: {zh}")
+    pt = out["portrait"]["result"]
+    if not pt.get("ok") or pt.get("w") != 756 or pt.get("h") != 1344:
+        raise AssertionError(f"stage2 must accept a 756x1344 portrait result: {pt}")
+    ca = out["containerAttribution"]["result"]
+    if not ca.get("ok") or ca.get("attribution") != "response-container":
+        raise AssertionError(f"stage2 must accept a candidate inside a model-response container: {ca}")
+    for k in ("previewAlt", "lateHistorical", "unattributed", "composerImage"):
+        item = out[k]
+        if item["result"].get("ok") is not False or not item["result"].get("pending") or item["hasCoverPng"]:
+            raise AssertionError(f"stage2 must not pick {k}: {item}")
+    if out["previewAlt"]["result"].get("stillRunning") is not True:
+        raise AssertionError("stage2 must trim the stop button aria-label before matching the English 'Stop response'")
+    if out["unattributed"]["result"].get("attribution") != "unverified":
+        raise AssertionError(f"stage2 must report attribution=unverified when only unattributable images exist: {out['unattributed']['result']}")
+    return {
+        "stage2OriginFatal": True,
+        "stage2BaselineFatal": True,
+        "stage2GenIdRequired": True,
+        "stage2GenIdMismatchFatal": True,
+        "stage2HappyGenId": hp["genId"],
+        "stage2ChineseGeneratedAlt": True,
+        "stage2PortraitAccepted": True,
+        "stage2ResponseContainerAccepted": True,
+        "stage2PreviewAltExcludedZhEn": True,
+        "stage2LateHistoricalExcluded": True,
+        "stage2UnattributedStaysPending": True,
+        "stage2ComposerImageExcluded": True,
+        "stage2BrowserBound": True,
+    }
+
+
+
 
 
 def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
@@ -1038,10 +1607,30 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
     blocks = skill_js_blocks(skill_dir)
     out = run_node(node, EDIT_HARNESS, {"REG_EDIT": blocks[3]}, tmp, "edit_harness")
 
-    ng = out["nonGemini"]
     expected_restored = {"inpAria": "上传图片", "inpHasToken": False, "inpCss": "opacity:0", "wrapAh": "true", "wrapCss": "display:none"}
+
+    nc = out["noConfirm"]
+    if nc["result"].get("stage") != "await_send_confirm" or nc["result"].get("ok") is not False:
+        raise AssertionError(f"the edit script must stop at await_send_confirm without sendConfirmed: {nc['result']}")
+    if nc["state"]["attachCalls"] or nc["state"]["evaluateKinds"] or nc["state"]["sendClicks"] or nc["state"]["clicks"]:
+        raise AssertionError(f"await_send_confirm must not touch the page at all: {nc['state']}")
+    if nc["domAfter"] != expected_restored:
+        raise AssertionError(f"await_send_confirm must leave the DOM untouched: {nc['domAfter']}")
+    for field in ("refImagePath", "promptSummary", "quotaNote", "target"):
+        if not nc["result"].get(field):
+            raise AssertionError(f"await_send_confirm must report {field}: {nc['result']}")
+
+    it = out["invalidTabId"]
+    if it["result"].get("stage") != "validate" or it["state"]["evaluateKinds"]:
+        raise AssertionError(f"an invalid tabId must be rejected before any page call: {it}")
+
+    ng = out["nonGemini"]
     if ng["result"].get("ok") is not False or ng["result"].get("stage") != "origin" or ng["state"]["attachCalls"] or ng["domAfter"] != expected_restored:
         raise AssertionError(f"non-Gemini edit page was not stopped cleanly: {ng}")
+    if "SECRET" in json.dumps(ng["result"]) or "href" in json.dumps(ng["result"]):
+        raise AssertionError(f"origin refusal must not return the full href: {ng['result']}")
+    if ng["winHasBase"] or ng["winGenId"]:
+        raise AssertionError("origin-rejected edit must not initialize the stage-2 baseline")
 
     for key in ("navigatedBeforeAttach", "missingTaggedInput"):
         item = out[key]
@@ -1049,77 +1638,112 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
             raise AssertionError(f"{key} did not fail pre_attach_check cleanly: {item}")
         if item["domAfter"] != expected_restored:
             raise AssertionError(f"{key} DOM restore incomplete: {item['domAfter']}")
+        if "SECRET" in json.dumps(item["result"]):
+            raise AssertionError(f"{key} must not leak the full URL: {item['result']}")
 
     hp = out["happyPath"]
     if not hp["result"].get("ok") or len(hp["state"]["attachCalls"]) != 1 or hp["state"]["attachCalls"][0].get("ref") != "e42" or hp["state"]["sendClicks"] != 1 or hp["state"]["sentTexts"] != ["只改数字 1 为 2"]:
         raise AssertionError(f"edit happy path attach/send wrong: {hp}")
     if hp["domAfter"] != expected_restored:
-        raise AssertionError(f"happy path DOM restore incomplete: {hp['domAfter']}")
+        raise AssertionError("happy path DOM restore incomplete")
+    if hp["state"]["locateCalls"] or hp["state"]["typeCalls"]:
+        raise AssertionError("the edit prompt must be written inside one page expression, not via locate/type")
 
-    for key in ("n3InsertFails", "n4StaleTypeFails"):
-        item = out[key]
-        if item["result"].get("ok") is not False or item["result"].get("stage") != "type":
-            raise AssertionError(f"edit {key} should abort with stage='type': {item['result']}")
-        if item["state"]["sendClicks"] != 0 or item["state"]["sentTexts"] or not item["state"]["attachCalls"]:
-            raise AssertionError(f"edit {key} send count must be 0 (attach did happen): {item['state']}")
-        if item["result"].get("baselineReady") is not True or "baseline pre-saved" not in str(item["result"].get("error")):
-            raise AssertionError(f"edit {key} should report verified baselineReady=true: {item['result']}")
-        if not item["winHasBase"] or not item["winGenId"] or item["result"].get("genId") != item["winGenId"]:
-            raise AssertionError(f"edit {key} must pre-save stage-2 baseline and genId before type abort: {item}")
-    if ng["winHasBase"] or ng["winGenId"]:
-        raise AssertionError(f"origin-rejected edit must not initialize stage-2 baseline: {ng}")
+    wf = out["writeFails"]
+    if wf["result"].get("ok") is not False or wf["result"].get("stage") != "type" or wf["result"].get("baselineReady") is not True:
+        raise AssertionError(f"edit write failure should abort at stage='type' with a verified baseline: {wf['result']}")
+    if wf["state"]["sendClicks"] or wf["state"]["clicks"] or not wf["state"]["attachCalls"]:
+        raise AssertionError(f"edit write failure must not send: {wf['state']}")
+    if not wf["winHasBase"] or not wf["winGenId"] or wf["result"].get("genId") != wf["winGenId"]:
+        raise AssertionError("edit type abort must pre-save the stage-2 baseline and genId")
+    wpf = out["writeFailsPreSaveFails"]
+    if wpf["result"].get("baselineReady") is not False or wpf["state"]["sendClicks"] != 0:
+        raise AssertionError(f"edit pre-save failure must report baselineReady=false: {wpf['result']}")
 
-    rec = out["staleTypeFallbackRecovers"]
-    if not rec["result"].get("ok") or rec["state"]["sentTexts"] != ["只改数字 1 为 2"] or rec["state"]["sendClicks"] != 1:
-        raise AssertionError(f"edit stale-type fallback recovery must send new prompt once: {rec}")
+    em = out["editorMissing"]
+    if em["result"].get("stage") != "editor_missing" or em["state"]["sendClicks"] or em["state"]["baselineWrites"]:
+        raise AssertionError(f"a missing Gemini prompt box must abort without writing or sending: {em}")
 
-    erb = out["revertBeforeSetup"]
-    if erb["result"].get("ok") is not False or erb["state"]["sendClicks"] != 0 or erb["state"]["clicks"] != 0 or erb["state"]["sentTexts"]:
-        raise AssertionError(f"edit revertBeforeSetup should not click send via setup or fallback: {erb}")
-    if erb["result"].get("stage") != "type" or erb["result"].get("promptReady") is not False:
-        raise AssertionError(f"edit promptAbort return missing stage='type'/promptReady: {erb['result']}")
-    edf = out["decoyFirstTypeStale"]
-    if not edf["result"].get("ok") or edf["state"]["sentTexts"] != ["只改数字 1 为 2"] or edf["decoyText"] != "DECOY_EDIT":
-        raise AssertionError(f"edit decoyFirstTypeStale must write/send real prompt editor only: {edf}")
-    en_hp = out["enHappyPath"]
-    if not en_hp["result"].get("ok") or en_hp["state"]["sendClicks"] != 1 or en_hp["state"]["sentTexts"] != ["只改数字 1 为 2"] or len(en_hp["state"]["attachCalls"]) != 1 or en_hp["state"]["attachCalls"][0].get("ref") != "e42":
-        raise AssertionError(f"edit English UI happy path wrong: {en_hp}")
-    en_rec = out["enStaleTypeRecovers"]
-    if not en_rec["result"].get("ok") or en_rec["state"]["sentTexts"] != ["只改数字 1 为 2"] or en_rec["state"]["sendClicks"] != 1:
-        raise AssertionError(f"edit English UI stale type must recover and send once: {en_rec}")
-    en_ref = out["enTypeRefusal"]
-    if en_ref["result"].get("ok") is not False or en_ref["result"].get("stage") != "type" or en_ref["state"]["sendClicks"] != 0 or en_ref["result"].get("baselineReady") is not True:
-        raise AssertionError(f"edit English UI refusal must abort at stage='type' without sending: {en_ref}")
-    for ekey2 in ("enFallbackGenerating", "enFallbackDrifted"):
+    pf = out["prepareFails"]
+    if pf["result"].get("stage") != "prepare_unknown" or pf["state"]["sendClicks"] or pf["state"]["clicks"]:
+        raise AssertionError(f"a failed prepare expression must stop at prepare_unknown: {pf}")
+
+    rbs = out["revertBeforeSend"]
+    if rbs["result"].get("stage") != "fallback_blocked" or rbs["state"]["sendClicks"] or rbs["state"]["clicks"]:
+        raise AssertionError(f"edit prompt drift right before the click must block the fallback: {rbs}")
+
+    srl = out["sendReceiptLost"]
+    if srl["result"].get("stage") != "send_unknown" or srl["result"].get("submitState") != "unknown":
+        raise AssertionError(f"a lost edit send receipt must be reported as send_unknown: {srl['result']}")
+    if srl["state"]["sendClicks"] != 1 or srl["state"]["clicks"] != 0 or srl["state"]["baselineWrites"] != 1:
+        raise AssertionError(f"edit send_unknown must not click again or re-save the baseline: {srl['state']}")
+
+    fbw = out["fallbackWorks"]
+    if not fbw["result"].get("ok") or fbw["state"]["clicks"] != 1 or fbw["state"]["clickRefs"] != ["e77"]:
+        raise AssertionError(f"edit fallback must click the real send line once: {fbw}")
+    zsm = out["fallbackZhSendMessage"]
+    if not zsm["result"].get("ok") or zsm["state"]["clickRefs"] != ["e77"]:
+        raise AssertionError(f"edit snapshot fallback must match a 发送消息 button: {zsm}")
+    fcf = out["fallbackClickFails"]
+    if fcf["result"].get("stage") != "send_unknown" or fcf["state"]["clicks"] != 1:
+        raise AssertionError(f"edit fallback click transport error must be send_unknown: {fcf}")
+
+    for ekey2 in ("fallbackGenerating", "fallbackDrifted", "fallbackNewImage", "fallbackNoPreBaseline"):
         eitem = out[ekey2]
         if eitem["result"].get("ok") is not False or eitem["result"].get("stage") != "fallback_blocked" or eitem["result"].get("submitted"):
             raise AssertionError(f"edit {ekey2} must be blocked at stage='fallback_blocked': {eitem}")
-        if eitem["state"]["sendClicks"] != 0 or eitem["state"]["decoySendClicks"] != 0 or eitem["state"]["clicks"] != 0:
+        if eitem["state"]["sendClicks"] or eitem["state"]["decoySendClicks"] or eitem["state"]["clicks"]:
             raise AssertionError(f"edit {ekey2} must not click send: {eitem['state']}")
-    zsd = out["zhSendFeedbackDecoy"]
-    if not zsd["result"].get("ok") or zsd["state"]["decoySendClicks"] != 0 or zsd["state"]["sendClicks"] != 1:
-        raise AssertionError(f"edit Chinese UI must send once and never click the 发送反馈 decoy: {zsd}")
-    eps = out["typePreSaveFails"]
-    if eps["result"].get("ok") is not False or eps["result"].get("baselineReady") is not False or eps["state"]["sendClicks"] != 0:
-        raise AssertionError(f"edit typePreSaveFails must return baselineReady=false with sendClicks=0: {eps}")
-    if "baseline pre-saved" in str(eps["result"].get("error")) or "baseline pre-save FAILED" not in str(eps["result"].get("error")):
-        raise AssertionError(f"edit typePreSaveFails must not claim baseline pre-saved: {eps['result']}")
+
+    df = out["decoyFirst"]
+    if not df["result"].get("ok") or df["decoyText"] != "DECOY_EDIT" or df["state"]["sentTexts"] != ["只改数字 1 为 2"]:
+        raise AssertionError(f"edit must write/send the real prompt editor only: {df}")
+    en_hp = out["enHappyPath"]
+    if not en_hp["result"].get("ok") or en_hp["state"]["sendClicks"] != 1 or len(en_hp["state"]["attachCalls"]) != 1:
+        raise AssertionError(f"edit English UI happy path wrong: {en_hp}")
+    for key in ("enSnapshotFallback", "enSnapshotDoubleSpace"):
+        item = out[key]
+        if not item["result"].get("ok") or item["state"]["clickRefs"] != ["e77"] or item["state"]["sendClicks"] != 0:
+            raise AssertionError(f"edit {key} must click the English send line exactly once: {item}")
+    edl2 = out["enDomDecoyLooksLikeSend"]
+    if not edl2["result"].get("ok") or edl2["state"]["sendClicks"] != 1 or edl2["state"]["decoySendClicks"] != 0:
+        raise AssertionError("edit: a DOM decoy labelled 'Send message feedback' must never be clicked")
+    esl2 = out["enSnapDecoyLooksLikeSend"]
+    if not esl2["result"].get("ok") or esl2["state"]["clicks"] != 1 or esl2["state"]["clickRefs"] != ["e77"]:
+        raise AssertionError("edit: a snapshot decoy line that mentions feedback must never be clicked")
 
     for ekey, item in out.items():
         st3 = item.get("state") if isinstance(item, dict) else None
-        if isinstance(st3, dict) and st3.get("decoySendClicks"):
-            raise AssertionError(f"edit {ekey} clicked the Send feedback decoy button: {st3.get('decoySendClicks')}")
-    edl2 = out["enDomDecoyLooksLikeSend"]
-    if not edl2["result"].get("ok") or edl2["state"]["sendClicks"] != 1 or edl2["state"]["decoySendClicks"] != 0:
-        raise AssertionError(f"edit: a DOM decoy labelled 'Send message feedback' must never be clicked: {edl2}")
-    esl2 = out["enSnapDecoyLooksLikeSend"]
-    if not esl2["result"].get("ok") or esl2["state"]["clicks"] != 1 or esl2["state"]["clickRefs"] != ["e77"]:
-        raise AssertionError(f"edit: a snapshot decoy line that also mentions feedback must never be clicked: {esl2}")
-    en_fb = out["enSnapshotFallback"]
-    if not en_fb["result"].get("ok") or en_fb["state"]["sendClicks"] != 0 or en_fb["state"]["clicks"] != 1 or en_fb["state"]["clickRefs"] != ["e77"]:
-        raise AssertionError(f"edit English snapshot fallback must click the real send line e77 exactly once: {en_fb}")
+        if isinstance(st3, dict):
+            if st3.get("decoySendClicks"):
+                raise AssertionError(f"edit {ekey} clicked the Send feedback decoy button")
+            if st3.get("browsers") and any(b != "chrome" for b in st3["browsers"]):
+                raise AssertionError(f"edit {ekey} lost the browser binding: {st3['browsers']}")
 
-    return {"nonGeminiStopped": True, "preAttachRecheckAborts": 2, "taggedRefNotDecoy": "e42", "domRestoreVerified": True, "editPromptReadbackRefusals": 2, "editFallbackRecoverySentCorrectPrompt": True, "editBaselinePreInitOnTypeAbort": True, "editPreSaveFailureBaselineReadyFalse": True, "editDecoySkipped": True, "editEnglishUiHappyFallbackRefusal": True, "editEnglishSnapshotSendLine": True, "editFeedbackDecoyLookingLikeSendNeverClicked": True, "editSendFeedbackDecoyNeverClicked": True, "editFallbackRecheckBlocksSend": True, "editChineseSendFeedbackDecoyNeverClicked": True}
+    return {
+        "editSendAuthorizationGateBlocks": True,
+        "editGateLeavesDomUntouched": True,
+        "editInvalidTabIdRejected": True,
+        "nonGeminiStopped": True,
+        "originRefusalReturnsOriginOnly": True,
+        "preAttachRecheckAborts": 2,
+        "taggedRefNotDecoy": "e42",
+        "domRestoreVerified": True,
+        "editPromptWrittenInPageOnly": True,
+        "editTypeAbortPreSavesBaseline": True,
+        "editPreSaveFailureBaselineReadyFalse": True,
+        "editSendUnknownNoSecondClick": True,
+        "editFallbackClicksRealSendOnce": True,
+        "editSnapshotFallbackMatchesSendMessage": True,
+        "editDecoySkipped": True,
+        "editEnglishUiHappyFallback": True,
+        "editFeedbackDecoyNeverClicked": True,
+        "editBrowserBoundOnEveryCall": True,
+        "editFallbackRecheckBlocksSend": True,
+    }
+
+
+
 
 
 def _extract_balanced_calls(text: str, fn_name: str) -> list[str]:
@@ -1301,14 +1925,17 @@ def run_type_abort_stage2_recovery_check(skill_dir: Path, tmp: Path) -> dict:
     if r1.get("ok") is not False or r1.get("stage") != "type" or r1.get("baselineReady") is not True or not r1.get("genId") or not out["baseOk"] or out["winGenId"] != r1["genId"]:
         raise AssertionError(f"stage1 type abort did not verify+pre-save baseline/genId: {out}")
     if not r1.get("tabId") or r1.get("tabId") == 901 or r2.get("tabId") != r1.get("tabId") or out["tab901Editor"] != "OLD_PROMPT":
-        raise AssertionError(f"cross-stage recovery must stay on same r1.tabId and not touch group tab 901: {out}")
+        raise AssertionError(f"cross-stage recovery must stay on the same r1.tabId and not touch group tab 901: {out}")
     if not r2.get("ok") or r2.get("genId") != r1["genId"] or out["coverGenId"] != r1["genId"]:
-        raise AssertionError(f"stage2 after manual send on type-abort baseline failed or genId mismatch: {out}")
-    if "metaObj.genId !== inputs.genId" not in blocks[2]:
-        raise AssertionError("stage3 inputs.genId check expression missing")
-    if rneg.get("ok") is not False or rneg.get("pending") or "__geminiBaseSrcs missing" not in str(rneg.get("error")):
+        raise AssertionError(f"stage2 after a manual send on the type-abort baseline failed or genId mismatch: {out}")
+    if "genId mismatch" not in blocks[2] or "GEN_ID" not in blocks[2]:
+        raise AssertionError("stage3 must verify this run's genId")
+    if rneg.get("ok") is not False or rneg.get("pending") or "__geminiBaseSrcs missing" not in str(rneg.get("error", "")):
         raise AssertionError(f"stage2 missing-baseline negative control must stay fail-fast: {rneg}")
     return {"typeAbortBaselinePreSaved": True, "manualSendStage2FindsNewImageSameTab": True, "stage2CoverGenIdMatchesR1": True, "stage3GenIdCheckVerifiedStatically": True, "missingBaselineStillFatal": True}
+
+
+
 
 
 _BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9])(?:gemini|chrome|google|api|key|nano|banana)(?![A-Za-z0-9])")
@@ -1371,6 +1998,126 @@ def run_bilingual_metadata_check(skill_dir: Path) -> dict:
     return {"pluginJsonLanguageMode": "en-only" if en_only else "bilingual", "skillDescriptionLanguageMode": "en-only" if sk_en_only else "bilingual", "pluginJsonFields": sorted(fields), "englishGuidePresent": True, "englishFirstEnforced": (not en_only) and (not sk_en_only), "privacyReadPathCovered": True}
 
 
+def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
+    """Output-name reservation, symlink refusal, explicit overwrite and ASCII-only JSON."""
+    src_a = tmp / "safe_a.png"
+    src_b = tmp / "safe_b.png"
+    Image.new("RGB", (1344, 756), (10, 200, 30)).save(src_a)
+    Image.new("RGB", (1344, 756), (200, 10, 30)).save(src_b)
+
+    def run(args, env_extra=None):
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.run([sys.executable, "-B", str(cover_tools)] + args, capture_output=True, env=env, timeout=60)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    out = tmp / "safe_out"
+    rc, so, _ = run([f"--png={src_a}", f"--out-dir={out}", "--mode=wechat"])
+    r1 = json.loads(so.decode("ascii"))
+    if rc != 0 or not r1["ok"] or r1["nameSuffix"] != "":
+        raise AssertionError(f"first round must use the plain names: {r1}")
+    rc, so, _ = run([f"--png={src_b}", f"--out-dir={out}", "--mode=wechat"])
+    r2 = json.loads(so.decode("ascii"))
+    if rc != 0 or not r2["ok"] or not r2["nameSuffix"]:
+        raise AssertionError(f"second round in the same directory must be renamed, not overwritten: {r2}")
+    names1 = {Path(f["file"]).name for f in r1["files"]}
+    names2 = {Path(f["file"]).name for f in r2["files"]}
+    if names1 & names2:
+        raise AssertionError(f"two rounds in one directory produced overlapping names: {names1} {names2}")
+    if Image.open(r1["files"][0]["file"]).getpixel((5, 5)) != (10, 200, 30) or Image.open(r2["files"][0]["file"]).getpixel((5, 5)) != (200, 10, 30):
+        raise AssertionError("a later round overwrote an earlier round's image")
+    if len(r1["files"]) != 3 or len(r2["files"]) != 3:
+        raise AssertionError("each round must still write its own three files")
+
+    link_dir = tmp / "safe_link"
+    link_dir.mkdir()
+    outside = tmp / "outside_target.txt"
+    outside.write_text("DO NOT TOUCH", encoding="utf-8")
+    os.symlink(outside, link_dir / "cover.png")
+    rc, so, _ = run([f"--png={src_a}", f"--out-dir={link_dir}", "--mode=raw"])
+    r3 = json.loads(so.decode("ascii"))
+    if rc != 0 or not r3["ok"] or r3["nameSuffix"] == "":
+        raise AssertionError(f"an existing symlink must be treated as a taken name: {r3}")
+    if outside.read_text(encoding="utf-8") != "DO NOT TOUCH" or not os.path.islink(link_dir / "cover.png"):
+        raise AssertionError("the symlink target outside the output directory was modified")
+    rc, so, _ = run([f"--png={src_a}", f"--out-dir={link_dir}", "--mode=raw", "--overwrite"])
+    r4 = json.loads(so.decode("ascii"))
+    if rc != 1 or r4.get("ok") is not False or "non-regular" not in str(r4.get("error", "")):
+        raise AssertionError(f"--overwrite must refuse a symlink / non-regular target: {r4}")
+    if outside.read_text(encoding="utf-8") != "DO NOT TOUCH":
+        raise AssertionError("--overwrite must not follow a symlink")
+
+    rc, so, _ = run([f"--png={src_b}", f"--out-dir={out}", "--mode=raw", "--overwrite"])
+    r5 = json.loads(so.decode("ascii"))
+    if rc != 0 or not r5["ok"] or r5["nameSuffix"] != "" or not Path(r5["files"][0]["file"]).is_file():
+        raise AssertionError(f"explicit --overwrite must replace an existing regular file: {r5}")
+
+    zh_dir = tmp / "中文目录"
+    zh_dir.mkdir()
+    rc, so, se = run([f"--png={src_a}", f"--out-dir={zh_dir}", "--mode=raw", "--prefix=封面"], env_extra={"PYTHONIOENCODING": "ascii", "LC_ALL": "C"})
+    r6 = json.loads(so.decode("ascii"))
+    if rc != 0 or not r6["ok"] or not Path(r6["files"][0]["file"]).is_file() or Path(r6["files"][0]["file"]).name != "封面.png":
+        raise AssertionError(f"a Chinese directory/prefix must still work under a non-UTF-8 pipe: rc={rc} {so!r} {se!r}")
+    if any(b > 127 for b in so):
+        raise AssertionError("the JSON printed to stdout must be pure ASCII")
+
+    return {
+        "outputNamesReservedNotOverwritten": True,
+        "parallelRoundsIsolated": True,
+        "symlinkTargetUntouched": True,
+        "overwriteRefusesNonRegular": True,
+        "explicitOverwriteReplacesRegularFile": True,
+        "asciiOnlyJsonUnderNonUtf8Pipe": True,
+    }
+
+
+def run_static_gate_text_check(skill_dir: Path) -> dict:
+    sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    blocks = skill_js_blocks(skill_dir)
+    joined = "\n".join(blocks)
+    required = [
+        ("sendConfirmed gate in Stage 1", "sendConfirmed" in blocks[0] and "await_send_confirm" in blocks[0]),
+        ("send gate runs before any browser call", blocks[0].index("if (SEND_CONFIRMED !== true)") < blocks[0].index('mb("group_status")')),
+        ("sendConfirmed gate in the edit block", "sendConfirmed" in blocks[3] and "await_send_confirm" in blocks[3]),
+        ("genId required in Stage 2", "inputs.genId is required" in blocks[1]),
+        ("genId required in Stage 3", "inputs.genId is required" in blocks[2]),
+        ("genId re-checked before the canvas write", blocks[1].count("window.__geminiGenId !== EXPECTED") >= 2),
+        ("per-slice genId check in Stage 3", "genId changed while reading slices" in blocks[2]),
+        ("Stage 3 unwrap never throws", "throw new Error" not in blocks[2]),
+        ("structured slice error", "reading an image slice failed" in blocks[2]),
+        ("runner module isolation", "sys.path[:] = [p for p in sys.path if not _drop(p)]" in blocks[2] and "sys.modules.get('os')" in blocks[2]),
+        ("child PYTHONPATH sanitised", "_clean_path_entries" in blocks[2]),
+        ("runner drops entries resolving to the script dir", "_os.path.realpath(p) == _here" in blocks[2] and "_os.path.samefile(p, _here)" in blocks[2]),
+        ("snapshot fallback uses the interactive filter", 'filter: "interactive"' in blocks[0] and 'filter: "interactive"' in blocks[3]),
+        ("private temp dir", "tempfile.mkdtemp" in blocks[2]),
+        ("cleanup mode", "--cleanup" in blocks[2]),
+        ("no -I isolation", "python3 -I" not in joined),
+        ("snapshot fallback matches 发送消息", "发送消息|发送|Send" in blocks[0] and "发送消息|发送|Send" in blocks[3]),
+        ("single prompt read-back definition per template", blocks[0].count("const READ_PROMPT_EXPR") == 1 and blocks[3].count("const READ_PROMPT_EXPR") == 1),
+        ("write expression reuses the shared read-back", "const read = () =>" not in blocks[0] and "const read = () =>" not in blocks[3] and blocks[0].count("(${READ_PROMPT_EXPR}).ok") == 2 and blocks[3].count("(${READ_PROMPT_EXPR}).ok") == 2),
+        ("multi-line read-back collapses newline runs", "replace(/\\\\n+/g, '\\\\n')" in blocks[0] and "replace(/\\\\n+/g, '\\\\n')" in blocks[3]),
+        ("origin refusals return origin only", "location.href" not in joined),
+        ("explicit tabId validated", "must be a positive integer tab id" in blocks[0]),
+        ("blank tab reuse guard", "open_reused_tab" in blocks[0]),
+        ("group error keeps reason", "needsHuman" in blocks[0]),
+        ("browser injected on every call", all("browser: BROWSER" in b for b in blocks)),
+        ("portrait-friendly size filter", "Math.max(i.naturalWidth || 0, i.naturalHeight || 0) >= 800" in blocks[1]),
+        ("attribution signal", "AI\\\\s*generated|AI\\\\s*生成" in blocks[1]),
+        ("element-identity baseline", "__geminiBaseImgs" in blocks[1] and "__geminiBaseImgs" in blocks[0]),
+        ("ownership probe before creating", 'mb("group_status")({ task: GROUP_TASK, autoCreate: false })' in blocks[0]),
+        ("blank tab in group guard", "open_blank_tab_in_group" in blocks[0]),
+        ("runner --run cleans up when the config cannot be read", "runner --run failed before the decode started" in blocks[2]),
+    ]
+    missing = [name for name, ok in required if not ok]
+    if missing:
+        raise AssertionError(f"static contract checks failed: {missing}")
+    for needle in ["sendConfirmed", "await_send_confirm", "send_unknown", "open_reused_tab", "open_blank_tab_in_group", "editor_missing", "prepare_unknown", "--cleanup", "tempfile.mkdtemp()", "overwrite: true", "发送消息"]:
+        if needle not in sk_text:
+            raise AssertionError(f"guide text missing: {needle}")
+    return {"staticContractChecks": len(required), "guideMentionsNewContracts": True}
+
+
 def main() -> int:
     scripts_dir = Path(__file__).resolve().parent
     skill_dir = scripts_dir.parent
@@ -1387,9 +2134,15 @@ def main() -> int:
             "keepContract": run_keep_contract_text_check(skill_dir),
             "bilingual": run_bilingual_metadata_check(skill_dir),
             "crop": run_crop_check(cover_tools, tmp),
+            "coverSafety": run_cover_tools_safety_check(cover_tools, tmp),
+            "runnerInitFailure": run_runner_init_failure_check(skill_dir, tmp),
+            "runnerSymlinkIsolation": run_runner_symlink_isolation_check(skill_dir, tmp),
+            "runnerRunCfgFailure": run_runner_run_cfg_failure_check(skill_dir, tmp),
+            "staticContracts": run_static_gate_text_check(skill_dir),
             "package": run_package_files_check(skill_dir),
         }
-    print("PASS " + json.dumps(summary, ensure_ascii=False))
+    print("PASS")
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 
