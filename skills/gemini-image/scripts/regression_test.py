@@ -44,6 +44,12 @@ Checks:
    Self-tests cover N2 `note: ")"` hiding `task`, escaped quotes, backtick/comment parens,
    comment-only `keep: true` spoofing, and unbalanced input raising AssertionError.
 7. cover_tools.py crop aspect/size consistency (default and --aspect 1) and `--prefix=-poster`.
+8. Bilingual metadata and English-UI decoys: plugin.json display fields and the SKILL frontmatter
+   description must keep real English copy (brand words stripped) before the Chinese segment;
+   English send matchers must never click a `Send feedback` decoy button or a `Send feedback` /
+   `发送反馈` snapshot line, must still match a bare `Send` label and a double-space
+   `Send  message` snapshot line; workbenchUrl must reject whitespace; the privacy skip clause
+   must cover both the `read` and the temporary-upload paths.
 
 Usage: python3 skills/gemini-image/scripts/regression_test.py
 Exit code 0 and prints PASS summary on success; non-zero on failure.
@@ -123,26 +129,31 @@ runner(inputs, tools).then((r) => {
 STAGE1_HARNESS = COMMON_JS + r"""
 const code = process.env.REG_STAGE1;
 function makeTools(opts = {}) {
-  const state = { nextId: 1000, calls: [], genIdsByTab: {}, sentTextsByTab: {}, sendClicksTotal: 0 };
+  const state = { nextId: 1000, calls: [], genIdsByTab: {}, sentTextsByTab: {}, sendClicksTotal: 0, decoySendClicks: 0, decoySentTextsByTab: {} };
   const locByTab = {
     901: { protocol: 'https:', hostname: 'gemini.google.com', href: 'https://gemini.google.com/app/abc' },
     902: { protocol: 'https:', hostname: 'gemini.google.com', href: 'https://gemini.google.com/image' },
   };
-  const editorsByTab = { 901: makePromptEditor('OLD_PROMPT'), 902: makePromptEditor('OLD_PROMPT') };
+  const en = opts.uiLang === 'en';
+  const L = en
+    ? { editor: 'Enter a prompt for Gemini', aspect: 'Aspect ratio', send: 'Send message', decoy: 'Search', domDecoy: 'Send feedback', snapDecoy: 'Send feedback' }
+    : { editor: '为 Gemini 输入提示', aspect: '宽高比', send: '发送', decoy: '搜索', domDecoy: null, snapDecoy: '发送反馈' };
+  const sendLabel = opts.sendLabel || L.send;
+  const editorsByTab = { 901: makePromptEditor('OLD_PROMPT', L.editor), 902: makePromptEditor('OLD_PROMPT', L.editor) };
   const decoysByTab = {};
   const winsByTab = {};
   const rec = (op, tabId, extra) => { state.calls.push({ op, tabId: tabId != null ? tabId : null, ...(extra || {}) }); };
 
   function getDomForTab(tabId) {
-    if (!editorsByTab[tabId]) editorsByTab[tabId] = makePromptEditor('OLD_PROMPT');
-    if (!decoysByTab[tabId]) decoysByTab[tabId] = makePromptEditor('DECOY_TEXT', '搜索');
+    if (!editorsByTab[tabId]) editorsByTab[tabId] = makePromptEditor('OLD_PROMPT', L.editor);
+    if (!decoysByTab[tabId]) decoysByTab[tabId] = makePromptEditor('DECOY_TEXT', L.decoy);
     const editor = editorsByTab[tabId];
     const menu = { open: false };
     let pollCalls = 0;
     const aspectBtn = {
       disabled: false,
-      getAttribute: (k) => (k === 'aria-label' ? '宽高比' : null),
-      innerText: '宽高比',
+      getAttribute: (k) => (k === 'aria-label' ? L.aspect : null),
+      innerText: L.aspect,
       getBoundingClientRect: () => ({ width: 100, height: 40 }),
       click: () => { menu.open = true; },
     };
@@ -152,10 +163,20 @@ function makeTools(opts = {}) {
       getBoundingClientRect: () => ({ width: 80, height: 30 }),
       click: () => { menu.open = false; },
     };
+    const decoySendBtn = L.domDecoy ? {
+      disabled: false,
+      getAttribute: (k) => (k === 'aria-label' ? L.domDecoy : null),
+      innerText: L.domDecoy,
+      getBoundingClientRect: () => ({ width: 100, height: 40 }),
+      click: () => {
+        state.decoySendClicks += 1;
+        (state.decoySentTextsByTab[tabId] = state.decoySentTextsByTab[tabId] || []).push(editor.innerText);
+      },
+    } : null;
     const sendBtn = {
       disabled: !!opts.revertDuringSendPoll,
-      getAttribute: (k) => (k === 'aria-label' ? '发送' : null),
-      innerText: '发送',
+      getAttribute: (k) => (k === 'aria-label' ? sendLabel : null),
+      innerText: sendLabel,
       getBoundingClientRect: () => ({ width: 100, height: 40 }),
       click: () => {
         state.sendClicksTotal += 1;
@@ -169,7 +190,7 @@ function makeTools(opts = {}) {
           if (sel === 'img') return [];
           if (sel === 'button, [role=button]') {
             if (opts.revertDuringSendPoll) { pollCalls += 1; if (pollCalls >= 2) { sendBtn.disabled = false; setEditorText(editor, 'CHANGED_DURING_POLL'); } }
-            return [aspectBtn, sendBtn];
+            return decoySendBtn ? [decoySendBtn, aspectBtn, sendBtn] : [aspectBtn, sendBtn];
           }
           if (sel === '[role="menuitemradio"], [role="menuitem"], li, button') return menu.open ? [item16] : [];
           if (sel === '[role="menu"]') return [];
@@ -198,7 +219,7 @@ function makeTools(opts = {}) {
     tab_open: async (a) => {
       await sleepNode(5);
       const id = state.nextId++;
-      rec('tab_open', id, { browser: a.browser, task: a.task });
+      rec('tab_open', id, { browser: a.browser, task: a.task, url: a.url });
       if (opts.tabOpenFails) return { isError: true, output: 'simulated tab_open failure' };
       locByTab[id] = opts.originFailForNewTabs
         ? { protocol: 'https:', hostname: 'accounts.google.com', href: 'https://accounts.google.com/signin' }
@@ -207,9 +228,11 @@ function makeTools(opts = {}) {
     },
     goto: async (a) => { rec('goto', a.tabId, { browser: a.browser, url: a.url }); await sleepNode(3); return { isError: false, output: 'navigated' }; },
     locate: async (a) => {
-      rec('locate', a.tabId);
+      rec('locate', a.tabId, { query: a.query });
       await sleepNode(2);
-      return opts.locateEmpty ? { isError: false, output: '' } : { isError: false, output: '[e1] textbox "为 Gemini 输入提示"' };
+      if (opts.locateEmpty) return { isError: false, output: '' };
+      // Only the label of the simulated UI language matches; the other language must miss (as on the real English page)
+      return a.query === L.editor ? { isError: false, output: '[e1] textbox "' + L.editor + '"' } : { isError: false, output: 'No element matches "' + a.query + '".' };
     },
     type: async (a) => {
       rec('type', a.tabId, { text: a.text });
@@ -220,8 +243,13 @@ function makeTools(opts = {}) {
       setEditorText(editor, a.text);
       return { isError: false, output: 'Typed into e1. Current value: ' + JSON.stringify(a.text) };
     },
-    snapshot: async (a) => { rec('snapshot', a.tabId); await sleepNode(2); return { isError: false, output: opts.hasSnapshotSendBtn ? '[e77] button "发送"' : '' }; },
-    click: async (a) => { rec('click', a.tabId); await sleepNode(2); return { isError: false, output: 'clicked' }; },
+    snapshot: async (a) => {
+      rec('snapshot', a.tabId, { filter: a.filter });
+      await sleepNode(2);
+      if (!opts.hasSnapshotSendBtn) return { isError: false, output: '' };
+      return { isError: false, output: '[e10] button "' + L.snapDecoy + '"\n[e77] button "' + (opts.snapshotSendLabel || sendLabel) + '"' };
+    },
+    click: async (a) => { rec('click', a.tabId, { ref: a.ref }); await sleepNode(2); return { isError: false, output: 'clicked' }; },
     evaluate: async (a) => {
       const ex = a.expression || '';
       const isSetup = ex.includes('__geminiBaseSrcs = new Set') && ex.includes('ratioOk');
@@ -281,6 +309,17 @@ async function s(fnOpts, runInputs) {
   out.preSaveFails = await s({ typeStale: true, insertFails: true, preSaveFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
   out.setupFailPreSaveFails = await s({ setupFails: true, preSaveFails: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
   out.setupFailFallbackWorks = await s({ setupFails: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.enHappy = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.enStaleFallback = await s({ uiLang: 'en', typeStale: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.enRefusal = await s({ uiLang: 'en', typeStale: true, insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSnapshotFallback = await s({ uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.enDecoyFirst = await s({ uiLang: 'en', decoyVisibleFirst: true, typeStale: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
+  out.workbenchUrlEn = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://gemini.google.com/image?hl=en' }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlEvil = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://evil.example.com/image' }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlLookalike = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, workbenchUrl: 'https://gemini.google.com.evil.com/image' }).then((x) => ({ res: x.r, state: x.state }));
+  out.enBareSend = await s({ uiLang: 'en', sendLabel: 'Send' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSnapshotDoubleSpace = await s({ uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true, snapshotSendLabel: 'Send  message' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlNewline = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://gemini.google.com/\n@evil.example.com' }).then((x) => ({ res: x.r, state: x.state }));
   console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -355,9 +394,15 @@ async function scenario(kind) {
   if (kind === 'happy') {
     imgs.push({ src: 'blob:new-img-1', alt: '生成图', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }), decode: async () => {} });
   }
+  if (kind === 'previewAlt') {
+    // Uploaded-reference previews that are NOT in the baseline and are big enough to pass the size filter; only the alt rule excludes them
+    imgs.push({ src: 'blob:preview-zh', alt: '预览图', naturalWidth: 900, getBoundingClientRect: () => ({ width: 300, height: 200 }), decode: async () => {} });
+    imgs.push({ src: 'blob:preview-en', alt: 'Preview image', naturalWidth: 900, getBoundingClientRect: () => ({ width: 300, height: 200 }), decode: async () => {} });
+  }
   let evalCalls = 0;
+  const stopBtn = { getAttribute: (k) => (k === 'aria-label' ? ' Stop response ' : null), offsetParent: {} };
   const fakeDoc = {
-    querySelectorAll: (sel) => (sel === 'img' ? imgs : []),
+    querySelectorAll: (sel) => (sel === 'img' ? imgs : (sel === 'button' ? (kind === 'previewAlt' ? [stopBtn] : []) : [])),
     createElement: () => ({ width: 0, height: 0, getContext: () => ({ drawImage: () => {} }), toDataURL: () => 'data:image/png;base64,QUJD' }),
     body: { innerText: 'normal page text' },
   };
@@ -377,6 +422,7 @@ async function scenario(kind) {
     originLeft: await scenario('originLeft'),
     baselineMissing: await scenario('baselineMissing'),
     happy: await scenario('happy'),
+    previewAlt: await scenario('previewAlt'),
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -406,16 +452,28 @@ function makeEl(attrs, css, parentGetter) {
 }
 
 async function runScenario(cfg) {
-  const state = { attachCalls: [], promptTyped: 0, sendClicks: 0, sentTexts: [], clicks: 0 };
+  const state = { attachCalls: [], promptTyped: 0, sendClicks: 0, sentTexts: [], clicks: 0, decoySendClicks: 0, clickRefs: [] };
   const wrap = makeEl({ 'aria-hidden': 'true' }, 'display:none');
   const inp = makeEl({ type: 'file', accept: 'image/png', 'aria-label': '上传图片' }, 'opacity:0', () => wrap);
-  const editor = makePromptEditor('OLD_EDIT_PROMPT');
-  const decoy = makePromptEditor('DECOY_EDIT', '搜索');
+  const en = cfg.uiLang === 'en';
+  const L = en
+    ? { editor: 'Enter a prompt for Gemini', send: 'Send message', decoy: 'Search', domDecoy: 'Send feedback', snapDecoy: 'Send feedback' }
+    : { editor: '为 Gemini 输入提示', send: '发送', decoy: '搜索', domDecoy: null, snapDecoy: '发送反馈' };
+  const editor = makePromptEditor('OLD_EDIT_PROMPT', L.editor);
+  const decoy = makePromptEditor('DECOY_EDIT', L.decoy);
   const imgs = [];
+  let snapCalls = 0;
   let loc = { protocol: 'https:', hostname: cfg.originOkAtUnhide ? 'gemini.google.com' : 'example.com', origin: cfg.originOkAtUnhide ? 'https://gemini.google.com' : 'https://example.com', href: cfg.originOkAtUnhide ? 'https://gemini.google.com/image' : 'https://example.com/other' };
+  const decoySendBtn = L.domDecoy ? {
+    disabled: false, offsetParent: {},
+    getAttribute: (k) => (k === 'aria-label' ? L.domDecoy : null),
+    innerText: L.domDecoy,
+    getBoundingClientRect: () => ({ width: 100, height: 40 }),
+    click: () => { state.decoySendClicks += 1; },
+  } : null;
   const sendBtn = {
     disabled: false, offsetParent: {},
-    getAttribute: (k) => (k === 'aria-label' ? '发送' : null),
+    getAttribute: (k) => (k === 'aria-label' ? L.send : null),
     getBoundingClientRect: () => ({ width: 100, height: 40 }),
     click: () => { state.sendClicks += 1; state.sentTexts.push(editor.innerText); },
   };
@@ -424,7 +482,7 @@ async function runScenario(cfg) {
     querySelectorAll: (sel) => {
       if (sel === 'input[type=file]') return [inp];
       if (sel === 'img') return imgs;
-      if (sel === 'button, [role=button]') return [sendBtn];
+      if (sel === 'button, [role=button]') return decoySendBtn ? [decoySendBtn, sendBtn] : [sendBtn];
       if (sel === '[contenteditable="true"],[role="textbox"]') return cfg.decoyVisibleFirst ? [decoy, editor] : [editor];
       return [];
     },
@@ -447,16 +505,23 @@ async function runScenario(cfg) {
     'mcp__mcode-browser__evaluate': async (args) => {
       const ex = args.expression || '';
       if (ex.startsWith('new Promise(r => setTimeout')) return { isError: false, output: 'true' };
+      if (cfg.setupFails && ex.includes('__geminiBaseSrcs = new Set') && ex.includes('promptReady')) return { isError: true, output: 'simulated setup evaluate failure' };
       if (cfg.revertBeforeSetup && ex.includes('__geminiBaseSrcs = new Set') && ex.includes('promptReady')) setEditorText(editor, 'STALE_EDIT_AFTER_TYPE');
       if (cfg.preSaveFails && ex.includes('window.__geminiBaseSrcs instanceof Set')) return { isError: true, output: 'simulated baseline pre-save failure' };
       const r = await runPageExpr(ex, win, fakeDoc, loc);
       return { isError: false, output: typeof r === 'string' ? r : JSON.stringify(r) };
     },
-    'mcp__mcode-browser__snapshot': async () => {
-      if (cfg.navigatesBeforeAttach) {
-        loc = { protocol: 'https:', hostname: 'evil.example.com', origin: 'https://evil.example.com', href: 'https://evil.example.com/' };
+    'mcp__mcode-browser__snapshot': async (a) => {
+      snapCalls += 1;
+      if (snapCalls === 1) {
+        if (cfg.navigatesBeforeAttach) {
+          loc = { protocol: 'https:', hostname: 'evil.example.com', origin: 'https://evil.example.com', href: 'https://evil.example.com/' };
+        }
+        if (cfg.dropsTokenBeforeAttach) inp.removeAttribute('data-gemini-upload-token');
       }
-      if (cfg.dropsTokenBeforeAttach) inp.removeAttribute('data-gemini-upload-token');
+      if (a && a.filter === 'all' && cfg.hasSnapshotSendBtn) {
+        return { isError: false, output: '[e10] button "' + L.snapDecoy + '"\n[e77] button "' + L.send + '"' };
+      }
       return { isError: false, output: `[e99] file "upload-decoy" (no file)\n[e42] file "${inp.getAttribute('aria-label')}" (no file)` };
     },
     'mcp__mcode-browser__attach_files': async (args) => {
@@ -464,7 +529,7 @@ async function runScenario(cfg) {
       imgs.push({ src: 'blob:uploaded-ref-thumb-' + state.attachCalls.length, naturalWidth: 512, alt: '预览图' });
       return { isError: false, output: 'attached' };
     },
-    'mcp__mcode-browser__locate': async () => ({ isError: false, output: '[e5] textbox "为 Gemini 输入提示"' }),
+    'mcp__mcode-browser__locate': async (a) => ({ isError: false, output: a.query === L.editor ? '[e5] textbox "' + L.editor + '"' : 'No element matches "' + a.query + '".' }),
     'mcp__mcode-browser__type': async (a) => {
       if (cfg.typeFails) return { isError: true, output: 'simulated type error' };
       if (cfg.typeStale) return { isError: false, output: 'Current value: "OLD_EDIT_PROMPT"' };
@@ -472,7 +537,7 @@ async function runScenario(cfg) {
       state.promptTyped += 1;
       return { isError: false, output: 'Current value: ' + JSON.stringify(a.text) };
     },
-    'mcp__mcode-browser__click': async () => { state.clicks += 1; return { isError: false, output: 'clicked' }; },
+    'mcp__mcode-browser__click': async (a) => { state.clicks += 1; state.clickRefs.push(a && a.ref); return { isError: false, output: 'clicked' }; },
   };
   const runner = new AsyncFunction('inputs', 'tools', code);
   const result = await runner({ tabId: 777, refImagePath, prompt: '只改数字 1 为 2' }, tools);
@@ -497,6 +562,10 @@ async function runScenario(cfg) {
     revertBeforeSetup: await runScenario({ originOkAtUnhide: true, revertBeforeSetup: true }),
     decoyFirstTypeStale: await runScenario({ originOkAtUnhide: true, decoyVisibleFirst: true, typeStale: true }),
     typePreSaveFails: await runScenario({ originOkAtUnhide: true, typeFails: true, insertFails: true, preSaveFails: true }),
+    enHappyPath: await runScenario({ originOkAtUnhide: true, uiLang: 'en' }),
+    enStaleTypeRecovers: await runScenario({ originOkAtUnhide: true, uiLang: 'en', typeStale: true }),
+    enTypeRefusal: await runScenario({ originOkAtUnhide: true, uiLang: 'en', typeFails: true, insertFails: true }),
+    enSnapshotFallback: await runScenario({ originOkAtUnhide: true, uiLang: 'en', setupFails: true, hasSnapshotSendBtn: true }),
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -686,6 +755,42 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     fb_clicks = [c for c in fb_ok["state"]["calls"] if c["op"] == "click"]
     if not fb_ok["res"].get("submitted") or fb_ok["res"].get("baselineReady") is not True or len(fb_clicks) != 1:
         raise AssertionError(f"Stage1 setupFail with healthy baseline save should allow 1 verified fallback click: {fb_ok}")
+    for fkey in ("setupFailFallbackWorks", "enSnapshotFallback", "enSnapshotDoubleSpace"):
+        frefs = [c.get("ref") for c in out[fkey]["state"]["calls"] if c["op"] == "click"]
+        if frefs != ["e77"]:
+            raise AssertionError(f"{fkey} snapshot fallback must click the real send line e77, got {frefs}")
+
+    # English UI (aria-label Enter a prompt for Gemini / Aspect ratio / Send message, English snapshot send line)
+    en_h = out["enHappy"]
+    en_tid = str(en_h["res"].get("tabId"))
+    en_queries = [c.get("query") for c in en_h["state"]["calls"] if c["op"] == "locate"]
+    if not en_h["res"].get("ok") or en_h["state"]["sentTextsByTab"].get(en_tid) != ["NEW_PROMPT"] or en_h["state"]["sendClicksTotal"] != 1:
+        raise AssertionError(f"Stage1 English UI happy path must send once: {en_h}")
+    if en_queries != ["为 Gemini 输入提示", "Enter a prompt for Gemini"]:
+        raise AssertionError(f"Stage1 must try zh then en locate labels on the English UI: {en_queries}")
+    en_sf = out["enStaleFallback"]
+    if not en_sf["res"].get("ok") or en_sf["state"]["sentTextsByTab"].get(str(en_sf["res"].get("tabId"))) != ["NEW_PROMPT"] or en_sf["state"]["sendClicksTotal"] != 1:
+        raise AssertionError(f"Stage1 English UI stale type must recover via fallback and send once: {en_sf}")
+    en_rf = out["enRefusal"]
+    if en_rf["res"].get("ok") is not False or en_rf["res"].get("stage") != "type" or en_rf["res"].get("baselineReady") is not True or en_rf["state"]["sendClicksTotal"] != 0:
+        raise AssertionError(f"Stage1 English UI refusal must abort at stage='type' without sending: {en_rf}")
+    en_fb = out["enSnapshotFallback"]
+    en_fb_clicks = [c for c in en_fb["state"]["calls"] if c["op"] == "click"]
+    if not en_fb["res"].get("submitted") or en_fb["res"].get("baselineReady") is not True or len(en_fb_clicks) != 1:
+        raise AssertionError(f"Stage1 English snapshot fallback must click the English send line once: {en_fb}")
+    en_dc = out["enDecoyFirst"]
+    if not en_dc["res"].get("ok") or en_dc["decoyText"] != "DECOY_TEXT" or en_dc["state"]["sentTextsByTab"].get(str(en_dc["res"].get("tabId"))) != ["NEW_PROMPT"]:
+        raise AssertionError(f"Stage1 English UI must pick the aria-labelled prompt box, not the decoy: {en_dc}")
+
+    # workbenchUrl: same-origin override honoured, anything else rejected before any browser call
+    wb = out["workbenchUrlEn"]
+    wb_opens = [c for c in wb["state"]["calls"] if c["op"] == "tab_open"]
+    if not wb["res"].get("ok") or len(wb_opens) != 1 or wb_opens[0].get("url") != "https://gemini.google.com/image?hl=en":
+        raise AssertionError(f"workbenchUrl override must be used for tab_open: {wb}")
+    for wkey in ("workbenchUrlEvil", "workbenchUrlLookalike", "workbenchUrlNewline"):
+        wbad = out[wkey]
+        if wbad["res"].get("ok") is not False or wbad["res"].get("stage") != "validate" or wbad["state"]["calls"]:
+            raise AssertionError(f"{wkey} must be rejected at stage='validate' with zero browser calls: {wbad}")
 
     for dkey in ("decoyFirst", "decoyFirstTypeStale"):
         d = out[dkey]
@@ -693,16 +798,30 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
         if not d["res"].get("ok") or d["state"]["sentTextsByTab"].get(dtid) != ["NEW_PROMPT"] or d["decoyText"] != "DECOY_TEXT":
             raise AssertionError(f"Stage1 {dkey} must pick real aria-labelled editor not decoy: {d}")
 
+    en_bare = out["enBareSend"]
+    if not en_bare["res"].get("ok") or en_bare["state"]["sendClicksTotal"] != 1 or en_bare["state"]["sentTextsByTab"].get(str(en_bare["res"].get("tabId"))) != ["NEW_PROMPT"]:
+        raise AssertionError(f"Stage1 English bare 'Send' label must still be matched and sent once: {en_bare}")
+    en_ds = out["enSnapshotDoubleSpace"]
+    if not en_ds["res"].get("submitted") or en_ds["res"].get("baselineReady") is not True:
+        raise AssertionError(f"Stage1 English snapshot send line with a double space must still be matched: {en_ds}")
+    for dkey2, item in out.items():
+        st2 = item.get("state") if isinstance(item, dict) else None
+        if isinstance(st2, dict) and st2.get("decoySendClicks"):
+            raise AssertionError(f"Stage1 {dkey2} clicked the Send feedback decoy button: {st2.get('decoySendClicks')}")
+
     code_stages = set(re.findall(r'stage:\s*"([a-z_]+)"', blocks[0]))
     sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-    guide_lines = [ln for ln in sk_text.splitlines() if "若返回 `ok: false` 且带 `stage`" in ln]
-    if len(guide_lines) != 1:
-        raise AssertionError(f"expected exactly 1 stage guide line, got {len(guide_lines)}")
-    m_enum = re.search(r"若返回 `ok: false` 且带 `stage`（([^）]+)）", guide_lines[0])
-    if not m_enum:
-        raise AssertionError(f"stage guide enum list missing in bullet: {guide_lines[0][:120]}")
-    documented_enum = set(re.findall(r"`([a-z_]+)`", m_enum.group(1)))
-    missing_in_doc = sorted(s for s in code_stages if s not in documented_enum)
+    guide_cn = [ln for ln in sk_text.splitlines() if "若返回 `ok: false` 且带 `stage`" in ln]
+    guide_en = [ln for ln in sk_text.splitlines() if "If `ok: false` comes back with a `stage`" in ln]
+    if len(guide_cn) != 1 or len(guide_en) != 1:
+        raise AssertionError(f"expected exactly 1 zh and 1 en stage guide line, got zh={len(guide_cn)} en={len(guide_en)}")
+    m_cn = re.search(r"若返回 `ok: false` 且带 `stage`（([^）]+)）", guide_cn[0])
+    m_en = re.search(r"If `ok: false` comes back with a `stage` \(([^)]+)\)", guide_en[0])
+    if not m_cn or not m_en:
+        raise AssertionError("stage guide enum list missing in zh or en bullet")
+    doc_cn = set(re.findall(r"`([a-z_]+)`", m_cn.group(1)))
+    doc_en = set(re.findall(r"`([a-z_]+)`", m_en.group(1)))
+    missing_in_doc = sorted(s for s in code_stages if s not in doc_cn or s not in doc_en)
     if missing_in_doc:
         raise AssertionError(f"Stage 1 stage values missing in SKILL guide bullet: {missing_in_doc}")
 
@@ -718,6 +837,13 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
         "stage1FallbackRecoverySentCorrectPrompt": True,
         "stageValuesDocumented": sorted(code_stages),
         "decoyEditorSkipped": True,
+        "englishUiHappyAndFallback": True,
+        "englishSnapshotSendLine": True,
+        "englishSendFeedbackDecoyNeverClicked": True,
+        "englishBareSendLabelMatched": True,
+        "englishSnapshotDoubleSpaceMatched": True,
+        "workbenchUrlRejectsWhitespace": True,
+        "workbenchUrlSameOriginOnly": True,
         "promptAbortReturnHasStageType": True, "preSaveFailureHonestBaselineReadyFalse": True, "snapshotFallbackBaselineGated": True,
     }
 
@@ -733,7 +859,12 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     hp = out["happy"]["result"]
     if not hp.get("ok") or hp.get("w") != 1344 or hp.get("genId") != "g_stage2_1" or hp.get("tabId") != 42:
         raise AssertionError(f"stage2 happy path wrong: {hp}")
-    return {"stage2OriginFatal": True, "stage2BaselineFatal": True, "stage2HappyGenId": hp["genId"]}
+    pa = out["previewAlt"]["result"]
+    if pa.get("ok") is not False or not pa.get("pending") or out["previewAlt"]["evalCalls"] != 1:
+        raise AssertionError(f"stage2 must not pick uploaded preview thumbnails (alt 预览图 / preview): {out['previewAlt']}")
+    if pa.get("stillRunning") is not True:
+        raise AssertionError(f"stage2 must trim the stop button aria-label before matching the English 'Stop response': {pa}")
+    return {"stage2OriginFatal": True, "stage2BaselineFatal": True, "stage2HappyGenId": hp["genId"], "stage2PreviewAltExcludedZhEn": True}
 
 
 def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
@@ -784,13 +915,30 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
     edf = out["decoyFirstTypeStale"]
     if not edf["result"].get("ok") or edf["state"]["sentTexts"] != ["只改数字 1 为 2"] or edf["decoyText"] != "DECOY_EDIT":
         raise AssertionError(f"edit decoyFirstTypeStale must write/send real prompt editor only: {edf}")
+    en_hp = out["enHappyPath"]
+    if not en_hp["result"].get("ok") or en_hp["state"]["sendClicks"] != 1 or en_hp["state"]["sentTexts"] != ["只改数字 1 为 2"] or len(en_hp["state"]["attachCalls"]) != 1 or en_hp["state"]["attachCalls"][0].get("ref") != "e42":
+        raise AssertionError(f"edit English UI happy path wrong: {en_hp}")
+    en_rec = out["enStaleTypeRecovers"]
+    if not en_rec["result"].get("ok") or en_rec["state"]["sentTexts"] != ["只改数字 1 为 2"] or en_rec["state"]["sendClicks"] != 1:
+        raise AssertionError(f"edit English UI stale type must recover and send once: {en_rec}")
+    en_ref = out["enTypeRefusal"]
+    if en_ref["result"].get("ok") is not False or en_ref["result"].get("stage") != "type" or en_ref["state"]["sendClicks"] != 0 or en_ref["result"].get("baselineReady") is not True:
+        raise AssertionError(f"edit English UI refusal must abort at stage='type' without sending: {en_ref}")
     eps = out["typePreSaveFails"]
     if eps["result"].get("ok") is not False or eps["result"].get("baselineReady") is not False or eps["state"]["sendClicks"] != 0:
         raise AssertionError(f"edit typePreSaveFails must return baselineReady=false with sendClicks=0: {eps}")
     if "baseline pre-saved" in str(eps["result"].get("error")) or "baseline pre-save FAILED" not in str(eps["result"].get("error")):
         raise AssertionError(f"edit typePreSaveFails must not claim baseline pre-saved: {eps['result']}")
 
-    return {"nonGeminiStopped": True, "preAttachRecheckAborts": 2, "taggedRefNotDecoy": "e42", "domRestoreVerified": True, "editPromptReadbackRefusals": 2, "editFallbackRecoverySentCorrectPrompt": True, "editBaselinePreInitOnTypeAbort": True, "editPreSaveFailureBaselineReadyFalse": True, "editDecoySkipped": True}
+    for ekey, item in out.items():
+        st3 = item.get("state") if isinstance(item, dict) else None
+        if isinstance(st3, dict) and st3.get("decoySendClicks"):
+            raise AssertionError(f"edit {ekey} clicked the Send feedback decoy button: {st3.get('decoySendClicks')}")
+    en_fb = out["enSnapshotFallback"]
+    if not en_fb["result"].get("ok") or en_fb["state"]["sendClicks"] != 0 or en_fb["state"]["clicks"] != 1 or en_fb["state"]["clickRefs"] != ["e77"]:
+        raise AssertionError(f"edit English snapshot fallback must click the real send line e77 exactly once: {en_fb}")
+
+    return {"nonGeminiStopped": True, "preAttachRecheckAborts": 2, "taggedRefNotDecoy": "e42", "domRestoreVerified": True, "editPromptReadbackRefusals": 2, "editFallbackRecoverySentCorrectPrompt": True, "editBaselinePreInitOnTypeAbort": True, "editPreSaveFailureBaselineReadyFalse": True, "editDecoySkipped": True, "editEnglishUiHappyFallbackRefusal": True, "editEnglishSnapshotSendLine": True, "editSendFeedbackDecoyNeverClicked": True}
 
 
 def _extract_balanced_calls(text: str, fn_name: str) -> list[str]:
@@ -923,7 +1071,7 @@ def run_keep_contract_text_check(skill_dir: Path) -> dict:
     else:
         raise AssertionError("unbalanced call string did not raise AssertionError")
 
-    for needle in ["reapIdle", "关闭 0 个标签", "nothing to clean up", "use goto in the existing tab", "call group_done"]:
+    for needle in ["reapIdle", "关闭 0 个标签", "closes 0 tabs", "nothing to clean up", "use goto in the existing tab", "call group_done", "Enter a prompt for Gemini", "Send message", "Aspect ratio", "Send feedback", "## English guide"]:
         if needle not in skill_text:
             raise AssertionError(f"required contract string missing in SKILL: {needle}")
     return {"keepCallsChecked": len(gd_calls), "tabCloseCallsChecked": len(tc_calls), "unbalancedRaisesAssertionError": True, "lexerSelfTestsPassed": True}
@@ -982,6 +1130,60 @@ def run_type_abort_stage2_recovery_check(skill_dir: Path, tmp: Path) -> dict:
     return {"typeAbortBaselinePreSaved": True, "manualSendStage2FindsNewImageSameTab": True, "stage2CoverGenIdMatchesR1": True, "stage3GenIdCheckVerifiedStatically": True, "missingBaselineStillFatal": True}
 
 
+_BRAND_RE = re.compile(r"(?i)(?<![A-Za-z0-9])(?:gemini|chrome|google|api|key|nano|banana)(?![A-Za-z0-9])")
+_EN_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _mask_brands(text: str) -> str:
+    """Blank out brand / technical proper nouns (Gemini, Chrome, API Key, ...) while keeping offsets."""
+    return _BRAND_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def _english_words(text: str) -> list[str]:
+    """English words left after removing brand / technical proper nouns."""
+    return _EN_WORD_RE.findall(_mask_brands(text))
+
+
+def _assert_english_first(name: str, text: str, min_words: int) -> None:
+    masked = _mask_brands(text)
+    words = _EN_WORD_RE.findall(masked)
+    if len(words) < min_words:
+        raise AssertionError(f"{name} must keep real English copy beyond brand words (got {words}): {text[:80]!r}")
+    m_cjk = _CJK_RE.search(text)
+    if not m_cjk:
+        raise AssertionError(f"{name} must keep the Chinese copy too: {text[:80]!r}")
+    m_en = _EN_WORD_RE.search(masked)
+    if not m_en or m_en.start() > m_cjk.start():
+        raise AssertionError(f"{name} must put the real English segment (brand words excluded) before the Chinese one: {text[:80]!r}")
+
+
+def run_bilingual_metadata_check(skill_dir: Path) -> dict:
+    plugin_json = json.loads((skill_dir.parent.parent / ".minimax-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    fields = {"displayName": plugin_json.get("displayName", ""), "description": plugin_json.get("description", "")}
+    for i, q in enumerate(plugin_json.get("exampleQueries", [])):
+        fields[f"exampleQueries[{i}]"] = q
+    for name, text in fields.items():
+        _assert_english_first(f"plugin.json {name}", text, 2)
+    if len(plugin_json.get("exampleQueries", [])) != 3 or plugin_json.get("name") != "gemini-image":
+        raise AssertionError("plugin.json exampleQueries/name changed unexpectedly")
+    sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    fm = re.findall(r'^description:\s*"(.*)"$', sk_text, re.M)
+    if len(fm) != 1:
+        raise AssertionError(f"expected exactly 1 frontmatter description line, got {len(fm)}")
+    _assert_english_first("SKILL.md frontmatter description", fm[0], 5)
+    for needle in ["Enter a prompt for Gemini", "Send message", "Aspect ratio", "Send feedback", "workbenchUrl", "local only", "skip the temporary-upload path"]:
+        if needle not in sk_text:
+            raise AssertionError(f"English guidance missing in SKILL.md: {needle}")
+    en_read = [ln for ln in sk_text.splitlines() if "If the model can read images directly" in ln]
+    zh_read = [ln for ln in sk_text.splitlines() if "主模型能直接看图" in ln]
+    if len(en_read) != 1 or "local only" not in en_read[0] or "do **not** `read` the image" not in en_read[0]:
+        raise AssertionError(f"English read-branch privacy clause missing: {en_read}")
+    if len(zh_read) != 1 or "本地" not in zh_read[0] or "不要用 `read` 读这张图" not in zh_read[0]:
+        raise AssertionError(f"Chinese read-branch privacy clause missing: {zh_read}")
+    return {"pluginJsonBilingualFields": sorted(fields), "englishGuidePresent": True, "englishFirstEnforced": True, "privacyReadPathCovered": True}
+
+
 def main() -> int:
     scripts_dir = Path(__file__).resolve().parent
     skill_dir = scripts_dir.parent
@@ -995,6 +1197,7 @@ def main() -> int:
             "typeAbortRecovery": run_type_abort_stage2_recovery_check(skill_dir, tmp),
             "editOriginGuards": run_edit_origin_checks(skill_dir, tmp),
             "keepContract": run_keep_contract_text_check(skill_dir),
+            "bilingual": run_bilingual_metadata_check(skill_dir),
             "crop": run_crop_check(cover_tools, tmp),
         }
     print("PASS " + json.dumps(summary, ensure_ascii=False))

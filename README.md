@@ -60,7 +60,7 @@
    - **如果装了但被关掉了**：在 Chrome 地址栏打开 `chrome://extensions`，把 MiniMax Code 的开关打开（MCode 设置页里也有「去开启」按钮）。
 2. **确认已连接**：看 Chrome 工具栏上的 MiniMax Code 扩展图标，必须显示绿色 **`ON`** 徽标才算连上本机程序。刚装完或刚开启时等约 30 秒再试。
 3. **本地会话直接连**：本插件在 macOS 桌面端本地会话中通过本地桥接（local bridge）驱动 Chrome 扩展，不走云端审批链路，因此首次访问 `gemini.google.com` 不会弹「域名授权确认」框；装好并确认工具栏图标显示绿色 **`ON`** 后，直接进入下一步即可。
-4. **登录 Gemini**：在这个 Chrome 里打开 `https://gemini.google.com` 登录你自己的 Google 账号（免费账号或 Google AI Plus/Pro 订阅均可，生图额度以 Google 官方规则为准）。界面语言**建议设为中文**（脚本主选择器按中文按钮文案适配；非中文界面可能退化到提示你手动补点发送，返回 `submitted: false` 或 `pending`）。首次建议手动确认 `https://gemini.google.com/image` 能正常打开并生图。
+4. **登录 Gemini**：在这个 Chrome 里打开 `https://gemini.google.com` 登录你自己的 Google 账号（免费账号或 Google AI Plus/Pro 订阅均可，生图额度以 Google 官方规则为准）。界面语言**中文、英文均可**（脚本对输入框、宽高比、发送、停止、参考图 `alt` 都做了中英双匹配；2026-12-29 已在英文界面实测三段生图与局部改图全流程通过）。首次建议手动确认 `https://gemini.google.com/image` 能正常打开并生图。
 
 ### 第 3 步：准备 Python 3 与 Pillow
 

@@ -1,11 +1,82 @@
 ---
 name: gemini-image
-description: "通过 Gemini 网页版（Nano Banana 3）在用户已登录的 Chrome 中生成封面、海报、信息图或基于参考图改图，消耗 Google 订阅额度而非 API Key。当用户要求「用 Gemini 生成封面 / 用 Gemini 画海报或信息图 / Nano Banana 生图 / 给文章用 Gemini 配图 / 用 Gemini 改图」时使用；不用于纯文字问答或用户明确指定 MiniMax 自带生图的场景。"
+description: "Generate covers, posters, infographics, or reference-image edits with the Gemini web app (Nano Banana 3) in the user's logged-in Chrome, spending Google subscription quota instead of an API key. Use when the user asks to generate a cover / poster / infographic with Gemini, to illustrate an article with Gemini, or to edit an image with Gemini (English or Chinese requests); not for plain text Q&A or when the user explicitly wants MiniMax built-in image generation. 通过 Gemini 网页版（Nano Banana 3）在用户已登录的 Chrome 中生成封面、海报、信息图或基于参考图改图，消耗 Google 订阅额度而非 API Key。当用户要求「用 Gemini 生成封面 / 用 Gemini 画海报或信息图 / Nano Banana 生图 / 给文章用 Gemini 配图 / 用 Gemini 改图」时使用；不用于纯文字问答或用户明确指定 MiniMax 自带生图的场景。"
 ---
 
-# Gemini 网页版生图（三段脚本化 · 走订阅额度 · 零 API 费）
+# Gemini 网页版生图 / Gemini Web Image Generation（三段脚本化 · 走订阅额度 · 零 API 费）
 
 用 `mcode-browser` 驱动用户 Chrome 里已登录的 Gemini 图片工作台（`https://gemini.google.com/image`），按 **提交 → 等图 → 取图裁剪** 三段 `run_code` 跑完，不拆成十几轮逐步 `locate` / `snapshot` 往返。三段职责单一、超时可控、续等幂等。
+
+Drive the Gemini image workbench (`https://gemini.google.com/image`) in the user's logged-in Chrome with `mcode-browser`, in three `run_code` stages — **submit → wait for the image → fetch and crop** — instead of a dozen `locate` / `snapshot` round trips. Each stage has one job, a bounded timeout and idempotent re-entry. The UI matchers accept both the Chinese and the English Gemini UI (verified on the English UI on 2026-12-29).
+
+## English guide (English Gemini UI / US users)
+
+The Chinese sections below state the same rules in Chinese, and the four `run_code` code blocks are shared and language-neutral — run each block verbatim. Every UI matcher accepts both languages: prompt box `为 Gemini 输入提示` / `Enter a prompt for Gemini`, aspect ratio `宽高比` / `Aspect ratio`, send `发送` / `Send message`, stop `停止回答` / `Stop response`, uploaded-preview alt `预览图` / `preview` (verified on the English UI on 2026-12-29).
+
+### Hard limits and pitfalls (measured 2026-12)
+
+- **Two timeouts must not collide**: the `run_code` host sandbox times out after 120 s by default (pass `timeout_ms: 360000` for Stage 2); a single `mcp__mcode-browser__evaluate` call times out after about 90 s, so **never poll longer than 20 s inside one `evaluate`** — do long waits as several short `evaluate` calls from the `run_code` loop.
+- **No `setTimeout` in the `run_code` sandbox**: wait inside a page `evaluate` (`new Promise(r => setTimeout(...))`); `sleepInPage` already wraps this.
+- **Generation can queue for minutes**: about 40 s when fast, more than 4 minutes when queued. Stage 2 is **idempotent and re-entrant**: when it returns `pending: true`, re-run Stage 2 unchanged to keep waiting — it **never re-sends the prompt and never spends extra quota**.
+- **Script path (required by Stage 3)**: `cover_tools.py` sits in `scripts/` next to this `SKILL.md`. Pass its absolute path as `inputs.scriptPath`, derived from the skill's `Location:` field (that directory + `scripts/cover_tools.py`; never hard-code a path, so local, marketplace and Git installs all work). Needs `python3` and Pillow.
+- **Maintenance regression self-check (only after editing this skill or its scripts; never part of a normal generation run)**: run `python3 <this SKILL.md's directory>/scripts/regression_test.py` (needs `node` and a Pillow-enabled `python3`). It extracts the 4 JS blocks, runs `node --check`, and executes the real `evaluate` expressions against an offline fake DOM for shell escaping and leading-hyphen prefixes, non-Gemini and genId refusals, shared-group isolation and explicit-`tabId` rules, prompt read-back and fallback handling, Stage 2 fatal branches, the edit-flow origin and pre-attach guards with DOM restore, the lexical `keep=true` contract, cropping ratios, and Chinese/English UI parity (including never clicking a `Send feedback` decoy button), plus the bilingual `plugin.json` display fields. It must print `PASS` and exit 0.
+- **Page details**: open `https://gemini.google.com/image` directly (do not detour through the `/app` menu). The aspect-ratio button appears only after text is in the prompt box, and picking a ratio changes the send button ref, so click in-page (snapshot ref only as a fallback) and never pass refs across tools.
+- **Fetching the image**: the generated image is a `blob:` URL. Store it with canvas `toDataURL` in `window.__geminiCoverPng`, then read it back inside `run_code` in **58000-character slices with `maxChars: 60000`**. **Do not click the page "Download" button** (nothing lands in `~/Downloads`); **do not fetch a local HTTP receiver from the page** (an HTTPS page calling `http://127.0.0.1` is blocked with `Failed to fetch`).
+- **Tab ownership and keep discipline**: this skill targets Google Chrome (Stage 1 passes `browser: "chrome"` explicitly; `inputs.browser: "edge"` overrides it). `GROUP_TASK` only names the tab group; it is **not an exclusive group** — the desktop bridge matches the group by session first and by `task` title on older hosts, so the group may contain other runs' or the user's tabs. **Ignore the generic advice that `group_status` output always appends** (`use goto in the existing tab`, `call group_done (keep=true only if ...)`): never `goto` a tab just because it is in the group, and never finish with a `group_done` that lacks `keep: true`. Stage 1 always opens a fresh tab with `tab_open`; it reuses a tab only when the caller explicitly passes `inputs.tabId` (recorded by this flow or named by the user) **and** that id appears in this group's `• tabId N` lines, otherwise it returns `stage: "explicit_tab_not_in_group"` and navigates nothing. Operate only on this run's `tabId`. To clean up, close just this run's tab with `tab_close({ tabId, browser })`; only when the user explicitly wants the result page kept, use `group_done({ groupId: Number(groupId), keep: true, browser })` (the non-closing keep path, see "Cleanup" below); never call `group_done` without `keep: true` and never pass `groupId` to `tab_close`.
+
+### Prompt template
+
+The Chinese template below works well for WeChat article covers: 16:9 with a horizontal safe band in the middle (about 12% empty at the top and bottom so it crops to 2.35:1), main title plus subtitle, up to 4 frosted-glass cards, one gold highlight, style and prohibitions. **Numbers must match the article.** For other uses, change the ratio or purpose wording and pass `mode: "raw"` in Stage 3 (keeps the original `cover.png`, no 2.35:1 crop).
+
+### Stage 1 `run_code` — open the workbench → type the prompt → pick the ratio → send (returns in about 10–20 s; does not wait for the image)
+
+Pass `inputs: { prompt: "<full prompt>", aspectRatio: "16:9", groupTask: "Gemini cover", browser: "chrome", tabId: <optional reusable tab id>, workbenchUrl: <optional same-origin workbench URL> }` (`aspectRatio`, `groupTask`, `browser`, `tabId` and `workbenchUrl` are optional; `browser` defaults to `"chrome"`; pass `tabId` only when the caller explicitly knows and confirms the tab is reusable — the script requires it to be listed in this group's `group_status` tabs, otherwise it refuses with `stage: "explicit_tab_not_in_group"`; without `tabId` every run opens its own tab; `workbenchUrl` is only for forcing a UI language, for example `https://gemini.google.com/image?hl=en`, and must be an `https://gemini.google.com` URL with no whitespace, or the script returns `stage: "validate"` without opening a tab). Run the Stage 1 code block below verbatim.
+
+Return values and what to do:
+
+- `ok` is `true` only when `submitted && ratioOk`.
+- **If `ok: false` comes back with a `stage` (`validate` / `type` / `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group`)**: in every case the prompt was **not** sent and no quota was spent. **`validate`** is returned before any tab is opened (missing or non-string `prompt`, malformed `aspectRatio`, or a `workbenchUrl` that is not on `https://gemini.google.com` or contains whitespace): fix the inputs and re-run, and do not try to clean up tabs. **`type`** means the prompt read-back did not match (neither `type` nor the `insertText` fallback made the editor match, or the pre-send re-check inside `setup` found the text changed), so the send button was **not** clicked: snapshot the tab, then type the correct prompt manually in the page and send it. If the error also reports **`baselineReady: true`**, run Stage 2 with the returned `tabId` and then Stage 3 with the returned `genId` (the script verified and saved the page image baseline and `genId` before aborting, so Stage 2 recognises the image from your manual send; do not re-run Stage 1). If it reports **`baselineReady: false`**, the baseline save itself failed (usually a degraded page or browser connection): do not assume Stage 2 can run and do not blindly re-run Stage 1 — snapshot, check the browser connection and whether an image already exists, and only proceed once the page and connection are healthy and you know the prompt was not sent. The other five stages (`group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group`) must **not** be blindly retried, because each retry opens another tab: for `group` / `open` check the `mcode-browser` connection and the `group_status` output; for `reuse_goto` / `origin` / `explicit_tab_not_in_group`, if the result carries a `tabId` you know is this run's failed tab, snapshot it, confirm nothing is running, close that one empty tab with `tab_close({ tabId, browser })` and only then decide whether to retry. If `origin` was caused by a redirect to `accounts.google.com` (not signed in), follow the `mcode-browser` login handoff rules (use `need_human` when the user must sign in) and never loop `goto` automatically. `explicit_tab_not_in_group` means the `tabId` you passed is not in the `group_status` list: use a correct member `tabId` or omit it.
+- If `submitted: false` (no `stage`, or with a `promptReady` field): snapshot the tab. `promptReady: false` is handled like `type` above. Otherwise, when `baselineReady: true` (the baseline was written by `setup`, or verified before the snapshot fallback), confirm the prompt is still in the box, click send manually, then run Stage 2 with the returned `tabId` and Stage 3 with the returned `genId`; when `baselineReady: false`, restore the page and connection first and do not click send or re-run. **Never re-run Stage 1 unchanged**, or the prompt may be submitted twice.
+- If `submitted: true` but `ratioOk: false`: the prompt **was** sent; do not re-run Stage 1 (that would spend quota twice). Pick the wanted aspect ratio manually in the page; if the image came out in the wrong ratio, check whether it still satisfies the crop safe band before deciding to regenerate.
+- **Parallel and interleaved runs, and reuse**: every run opens its own tab and keeps its own page `window` baseline; record each run's `tabId`, `genId` and `groupId` and pass them only to that run's Stages 2 and 3. Only an explicit `inputs.tabId` reuse navigates that tab and clears its `window` baseline and any un-fetched image, so confirm ownership and that no earlier run is still working there before passing it. Stages 2 and 3 accept only this run's recorded `tabId` (or one the user explicitly names) and re-check that the page is still on `https://gemini.google.com` before reading.
+
+### Stage 2 `run_code` — wait for the image and convert it to a dataURL (idempotent, re-entrant; pass `timeout_ms: 360000`)
+
+Pass `inputs: { tabId: <Stage 1's tabId> }`. Each `evaluate` polls at most 18 s (far below the 90 s tool timeout), about 280 s in total. The `tabId` must be this run's Stage 1 result (or the local-edit record) or a tab the user explicitly named — never pick a tab from a shared group by its Gemini URL. `pending: true` means keep waiting: **re-run this stage unchanged** (the `__geminiBaseSrcs` baseline was saved before submitting, so no old image is mistaken for the new one and the prompt is never re-sent). A `pending: true` with `transient: true` (one recoverable error or an unparsable result) can be retried after a few seconds; after three in a row, snapshot the tab. If it reports `baseline __geminiBaseSrcs missing` (page reloaded or navigated), stop waiting and snapshot: **as long as the prompt may already have been sent (including a manual send after a Stage 1 error), never re-run Stage 1** (that would send and bill it twice) — check whether an image already exists and let the user confirm before any further action; only consider re-running Stage 1 when you are sure nothing was ever sent. Run the Stage 2 code block below verbatim.
+
+If `stillRunning: false` twice in a row with no new image, read `tail` to tell a content rejection (rephrase the prompt and re-run Stage 1) from a page problem.
+
+### Stage 3 `run_code` — read the slices, decode to disk and crop
+
+Pass `timeout_ms: 360000` (a 2K or 4K PNG can be hundreds of slices, so the default 120 s is tight). Pass `inputs: { tabId, outDir: "<absolute target directory>", mode: "wechat", scriptPath: "<absolute path of cover_tools.py>", genId: "<genId from Stage 1 or 2; optional but recommended>" }` (`scriptPath` comes from this `SKILL.md`'s directory; `mode` defaults to `"wechat"` and writes `cover.png`, `cover.jpg` and `cover_900x383.jpg`; use `"raw"` for ordinary illustrations to keep only `cover.png`; `prefix` renames the files and may start with a hyphen such as `"-poster"`, because the command passes `--prefix=...` with `=` and runs `python3 --`). When `genId` is passed, the script verifies that the image on the page belongs to this run and refuses to write anything on a mismatch. Run the Stage 3 code block below verbatim.
+
+### Visual verification (mandatory), writing the cover into an article, and cleanup
+
+1. **Verify text and crop**:
+   - If the model can read images directly, `read` `<outDir>/<prefix>.jpg` (or the 900×383 version; for `mode: "raw"` read `<outDir>/<prefix>.png`) and check the title, every card's numbers and prices, and the crop safe area character by character. **Privacy first:** if the user requires images to stay local or explicitly asked not to send them out (for example "do not upload", "local only", "keep it private"), do **not** `read` the image at all (reading sends it to the current model provider as multimodal input) and do not use the temporary-upload path below either — ask the user to check the image locally instead; never read or upload silently.
+   - If the model cannot read images inline (`read` says the modality is unsupported): **check the privacy requirement first.** If the user requires images to stay local or explicitly asked not to upload them (for example "do not upload", "local only", "keep it private"), **skip the temporary-upload path below entirely** and ask the user to verify the image themselves (or use a local-only method); never upload silently. Only when the user has no such requirement: **load the `mcode-tools-master` skill first** (required before any `mcode-tools` command), run `mcode-tools upload_temp_url <image path>` to get a `temp_url` (this temporarily publishes the image to a reachable URL that expires), then `mcode-tools connector call connector__matrix__describe_images --args-file <json>` with `{"image_info":[{"url":"<temp_url>","prompt":"Check the title, subtitle, every card name, number and price for typos, and whether any text is cut off after the 2.35:1 crop"}]}`.
+   - If verification fails, prefer the local edit flow below to change only the wrong number or text, or change the prompt and re-run the three stages.
+2. **Write the cover into `article.md` (only when writing a WeChat article and the workspace has an `article.md`)**: take the actual large cover JPG from Stage 3's `result.files` (the `.jpg` entry whose `w` is `2400`; the large cover is always 2400 wide and the small one 900), compute `relCover` relative to `article.md`'s directory (forward slashes; `python3 -c "import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))" <large cover absolute path> <article.md directory>`), and insert a standalone line `![封面：<summary>](<relCover>)` right after the `# H1` (with the default prefix `cover` and `outDir` set to a sibling `images/` this is `![封面：<summary>](images/cover.jpg)`; with a custom prefix use that file name; **never hard-code `images/cover.jpg`** and do not use HTML comments). The conversion script belongs to a separate skill (`wechat-publish`) and is **not part of this plugin**: run it only when `test -f ~/.agents/skills/wechat-publish/scripts/transform.py` and `articles/<slug>/article.md` exists (`python3 ~/.agents/skills/wechat-publish/scripts/transform.py articles/<slug> --author <author>`), then check that `report.json` has `cover` = `images/cover.jpg` and empty `warnings`; when the script does not exist, skip this step (the cover image itself is finished; tell the user to publish manually).
+3. **Cleanup and keeping the result page (`tab_close` versus `group_done` with `keep: true`)**: first confirm the user's intent (done and wants cleanup, leave it alone, or explicitly wants the result page kept). Operate only on this run's Stage 1 `tabId` (the same verified `tabId` for a local edit) and the `groupId` Stage 1 returned, with the `browser` bound for this run:
+   - **User is done and wants cleanup (default cleanup path)**: call `tab_close({ tabId, browser })` (in `run_code`: `await tools["mcp__mcode-browser__tab_close"]({ tabId, browser })`) to close only this run's tab. **Never** pass `groupId` to `tab_close`, and **never** call `group_done` for cleanup (a `group_done` without `keep: true` closes the whole group). When the user neither asked for cleanup nor for keeping, leave the tab alone, but tell the user honestly that the extension reaps idle, un-kept tab groups after about 30 minutes; do not close it on your own.
+   - **User explicitly wants the result page kept**: **merely not calling `tab_close` is not enough** — the `mcode-browser` extension runs `reapIdle()` every minute and closes tab groups that have been idle for about 30 minutes and are not marked `kept`. Use the official non-closing keep path: `group_done({ groupId: Number(groupId), keep: true, browser })` (in `run_code`: `await tools["mcp__mcode-browser__group_done"]({ groupId: Number(groupId), keep: true, browser })`). **Pass only `groupId`, `keep: true` and `browser`; do not pass `task`** (passing `task` or `sessionTitle` makes `resolveGroup` rename the group and reset `meta.kept` to `false`). With `keep: true` the tool **closes 0 tabs** and only sets the group-level `meta.kept = true`, collapses the group with a `✓` prefix and excludes it from idle cleanup (there is no per-tab `kept` switch). **You must verify the returned text**: the success wording is `Kept N tab(s) in group "…" (collapsed, excluded from auto-cleanup).` — it counts only when the text contains `Kept ` and `tab(s) in group` (a non-error answer such as `Group N is not available any more … nothing to clean up` means it did not take effect). If the group is shared with other tasks, this marks the **whole group** as kept (still closing nothing), so tell the user the group name (`✓` prefix) and the effect beforehand.
+   - **A keep from an earlier run is reset**: `resolveGroup` resets `meta.kept` to `false` whenever a call that matches the group carries `task` or `sessionTitle` (the desktop bridge injects `sessionTitle` automatically), so a new run's `group_status` or `tab_open` can silently un-keep a result group you kept before. Track which `groupId`s the user asked to keep in this conversation; after **all** `group_status` and `tab_open` calls of the current run are finished, re-apply `group_done({ groupId: Number(groupId), keep: true, browser })` to each group that should stay kept and check for `Kept` in each answer. After the cleanup step, do not call **any** `group_status` or `tab_open` on that group again (even without `task`, the bridge injects `sessionTitle` and resets `meta.kept`).
+   - **Honest degradation when keep cannot be applied**: if `group_done` returns `isError` (for example a shared group reports `belongs to another conversation`) **or** the text lacks `Kept ` or contains `nothing to clean up` or `not available any more`, treat it as not applied; do **not** try a closing command instead and do **not** claim idle cleanup is prevented. Tell the user the result `tabId` and the group name or `groupId`, and say that `keep=true` could not be set because the group belongs to another conversation or is no longer managed by this one, so it may still be reaped after about 30 minutes idle; suggest dragging the tab out of the MiniMax tab group or renaming the group manually if they need it long-term. Do not retry `group_done` in a loop.
+
+### Local edit (change text or colour on an existing cover instead of regenerating)
+
+Measured on 2026-12-26 and re-checked on the English UI on 2026-12-29:
+
+- The visible "上传照片 / Upload a photo" button (`<button class="start-card-upload-button">`) **cannot** be passed to `attach_files` directly (it reports `not an <input type="file"> and has no associated file input`). The real receiver is the hidden `input[type=file][accept*="image"]`; its `.hidden-uploader` wrapper carries `aria-hidden="true"`, so it gets no snapshot ref. Temporarily remove that wrapper's `aria-hidden` and expand its size, take a `snapshot` to get the `file` ref, attach, **restore immediately**, then poll until the reference thumbnail appears.
+- After sending, the reference image reuses the same `blob:` URL inside the message bubble (already in the `__geminiBaseSrcs` baseline, so Stage 2 will not mistake it for a new image); Stage 2 additionally excludes images whose `alt` contains `预览图` or `preview` (measured on the English UI on 2026-12-29: before sending, the thumbnail in the composer has an empty `alt` and is 256 px wide; after sending, the reference image in the message bubble has `alt` = `Uploaded image preview` and is 1024 px wide, which passes the size filter, so this `alt` rule matters in English too; generated images carry `alt` = `, AI generated` and are never excluded by it). The edit script keeps the session's current ratio; write the wanted ratio in the edit prompt if you need another one.
+
+Run it in a Chrome Gemini tab whose ownership is known. `inputs.tabId` may only be the `tabId` this flow's Stage 1 returned and recorded, a workbench `tabId` the caller already recorded, or a tab id the user explicitly named — **never** pick a tab from a shared group just because its URL is Gemini (if you need a fresh workbench without ownership evidence, `tab_open` `https://gemini.google.com/image` first and use the new `tabId`, but a brand-new `/image` session has no earlier context, so text edits should normally stay on the original tab). The script checks `location.hostname === 'gemini.google.com'` when it starts and again immediately before attaching the reference image, and verifies that the uniquely tagged image `input` still exists; on any mismatch it aborts without calling `attach_files`. It creates no tab group or tab.
+
+1. **Prepare and submit the edit** `run_code`: pass `inputs: { tabId: <target tab id>, refImagePath: "<absolute reference image path>", prompt: "<edit instruction, for example: keep this cover's layout, colours and all other text exactly as they are, change only the number X on card 3 to Y, output a 16:9 image>" }`. Run the edit code block below verbatim.
+2. **Wait and save**: after the script returns `ok: true`, run **Stage 2** with the same `tabId` (re-run unchanged while `pending: true`), then **Stage 3** with `tabId`, `outDir`, `scriptPath` and `genId: <the genId this script returned>`.
+3. **Avoid overwriting, verify and clean up**: to keep the previous version for comparison, change `prefix` in Stage 3 (for example `cover_v2`) or back up the old files first; after saving, verify with "Visual verification" above that the target numbers really changed and nothing else was altered, then follow the cleanup and keep rules in item 3 above: cleanup uses `tab_close({ tabId, browser })` for that tab only; when the user explicitly wants the result page kept, call `group_done({ groupId: Number(groupId), keep: true, browser })` after all browser queries of this run (never pass `task`; it closes 0 tabs and prevents idle reaping; **you must check that the returned text contains `Kept ` and `tab(s) in group`**, and treat any non-error text without `Kept`, or an error, as not applied and degrade honestly; prefer the `groupId` this run's Stage 1 returned, and if you only have the `tabId` you may `group_status` once to confirm ownership and then immediately apply `group_done` — never guess a `groupId`).
+
+Return values of the edit script: if `ok: false`, read `stage`. `validate` means `inputs.tabId`, `refImagePath` or `prompt` is missing or empty (nothing was touched; fill it in and re-run). `origin` or `pre_attach_check` means the tab is not on `https://gemini.google.com`, or the origin or the tagged image file control was lost before attaching, so **no reference image was uploaded and no prompt was sent**: do not blindly re-run; confirm the `tabId` is still the workbench the user meant, ask the user to restore `https://gemini.google.com/image` if needed, or use a correct `tabId` the user explicitly names. `unhide`, `attach` and `thumb` mean the prompt was not sent yet and can be investigated with a `snapshot`. `type` means the reference image is attached but the prompt read-back did not match (read-back failed before `setup`, or the pre-send `promptReady` re-check failed) and the script intercepted it, so the **send button was not clicked**: snapshot the page, type the correct edit instruction manually and send it; when the error reports `baselineReady: true`, run Stage 2 with the returned `tabId` and Stage 3 with the returned `genId` (the baseline and `genId` were verified before the abort); when it reports `baselineReady: false`, the baseline save failed too — restore the page and connection and check whether an image already exists instead of assuming Stage 2 can run. In both cases do not blindly re-run this edit script, or the reference image may be attached and billed twice.
 
 ## 硬边界与避坑（2026-12 实测，务必遵守）
 
@@ -13,8 +84,8 @@ description: "通过 Gemini 网页版（Nano Banana 3）在用户已登录的 Ch
 - **`run_code` 沙箱没有 `setTimeout`**：等待必须放在页面 `evaluate` 的 `new Promise(r => setTimeout(...))` 里执行（模板中的 `sleepInPage` 已封装）。
 - **出图可能排队数分钟**：实测快时约 40 秒，慢时排队超过 4 分钟。第 2 段设计成**幂等可重入**：没等到就返回 `pending: true`，原样再跑一次第 2 段即可续等，**不会重复发送提示词、不会多扣生图额度**。
 - **脚本路径（第 3 段必传）**：`cover_tools.py` 在本 `SKILL.md` 同目录的 `scripts/cover_tools.py`。调用第 3 段时通过 `inputs.scriptPath` 传入它的绝对路径——从本技能加载信息的 `Location:` 字段拿到本 `SKILL.md` 的绝对路径，取所在目录拼接 `scripts/cover_tools.py` 即可（自动适配本地、插件市场或 Git 导入等不同安装目录，不要写死路径）。依赖 `python3` 与 Pillow。
-- **维护回归自检（仅修改本 Skill 或脚本后手动跑，正常生图流程不执行）**：运行同目录脚本 `python3 <本 SKILL.md 所在目录>/scripts/regression_test.py`（相对本 SKILL.md 路径为 `scripts/regression_test.py`，需 PATH 中有 `node` 与带 Pillow 的 `python3`）——离线抽取本 SKILL 全部 4 个 JS 代码块做 `node --check`，并在离线伪 DOM 上执行各段真实 `evaluate` 表达式实测：①第 3 段在真 bash 下含字面量 `$HOME`/反引号/`$()`/单引号参数不执行命令、以连字符开头的 `prefix` 经 `--prefix=...` 原样落盘，非 Gemini 域名或 `genId` 不符拒绝落盘且不留临时 b64；②第 1 段共享标签组/共享 `task` 下两轮默认并发与「显式 `tabId` + 默认」并发各自隔离、不抢组内既有 Gemini 标签，只有显式传本组成员 `inputs.tabId` 才复用，非组成员 `tabId` 与第 1 段非 Gemini 来源直接中止，另含官方 `group_status` 通用建议覆盖声明，以及提示词写入读回拦截/fallback 恢复（type 陈旧或 insertText 失败时不点发送、早退后已核验基线（`baselineReady` 标识）可续跑第 2 段、多可见输入框 aria 优先、setup 前内容漂移不盲点发送）；③第 2 段非 Gemini 域名与基线缺失 fatal 分支及正常出图；④改图在非 Gemini 域名页面或 `attach_files` 前来源/文件控件丢失时中止上传（含干扰 file ref 不串台），且 `restoreUpload` 真实恢复 `aria-label`/`aria-hidden`/内联样式并移除 token 属性，另含改图提示词读回拦截与 fallback 恢复；⑤经词法扫描（跳过字符串/模板/注释）的 `keep=true` 参数白名单契约（只含 `groupId`/`keep`/`browser`、不含 `task`，`tab_close` 不含 `groupId`，含 N2/转义/未配平自检）；⑥宽图/16:9/方图居中裁剪比例与两档 JPG 尺寸一致。输出 `PASS` 且退出码为 0 才算通过。
-- **页面细节**：直达 `https://gemini.google.com/image`（不要从 `/app` 菜单绕）。输入框 aria-label 为 `为 Gemini 输入提示`（2026-12-26 复核未变）。「宽高比」按钮在输入提示词后才出现；选完比例后「发送」ref 会变，所以用页面内 DOM 点击（带快照 ref 兜底），不跨工具传 ref。界面文案按中文 Gemini 适配（英文界面 `locate`/停止状态判断可能退化，按 `submitted:false`/`pending` 指引人工补点处理）。
+- **维护回归自检（仅修改本 Skill 或脚本后手动跑，正常生图流程不执行）**：运行同目录脚本 `python3 <本 SKILL.md 所在目录>/scripts/regression_test.py`（相对本 SKILL.md 路径为 `scripts/regression_test.py`，需 PATH 中有 `node` 与带 Pillow 的 `python3`）——离线抽取本 SKILL 全部 4 个 JS 代码块做 `node --check`，并在离线伪 DOM 上执行各段真实 `evaluate` 表达式实测：①第 3 段在真 bash 下含字面量 `$HOME`/反引号/`$()`/单引号参数不执行命令、以连字符开头的 `prefix` 经 `--prefix=...` 原样落盘，非 Gemini 域名或 `genId` 不符拒绝落盘且不留临时 b64；②第 1 段共享标签组/共享 `task` 下两轮默认并发与「显式 `tabId` + 默认」并发各自隔离、不抢组内既有 Gemini 标签，只有显式传本组成员 `inputs.tabId` 才复用，非组成员 `tabId` 与第 1 段非 Gemini 来源直接中止，另含官方 `group_status` 通用建议覆盖声明，以及提示词写入读回拦截/fallback 恢复（type 陈旧或 insertText 失败时不点发送、早退后已核验基线（`baselineReady` 标识）可续跑第 2 段、多可见输入框 aria 优先、setup 前内容漂移不盲点发送）；③第 2 段非 Gemini 域名与基线缺失 fatal 分支及正常出图；④改图在非 Gemini 域名页面或 `attach_files` 前来源/文件控件丢失时中止上传（含干扰 file ref 不串台），且 `restoreUpload` 真实恢复 `aria-label`/`aria-hidden`/内联样式并移除 token 属性，另含改图提示词读回拦截与 fallback 恢复；⑤经词法扫描（跳过字符串/模板/注释）的 `keep=true` 参数白名单契约（只含 `groupId`/`keep`/`browser`、不含 `task`，`tab_close` 不含 `groupId`，含 N2/转义/未配平自检）；⑥宽图/16:9/方图居中裁剪比例与两档 JPG 尺寸一致；⑦中英文界面双适配（英文 `Enter a prompt for Gemini`/`Send message`/`Aspect ratio`/英文快照发送行/英文 `preview` alt、`workbenchUrl` 同域校验）以及 `plugin.json` 中英双语展示字段（英文在前、剔除品牌词后仍含英文词）、隐私跳过条款（中英 `read` 与临时上传两条路径都要覆盖）。输出 `PASS` 且退出码为 0 才算通过。
+- **页面细节（中英文界面双适配）**：直达 `https://gemini.google.com/image`（不要从 `/app` 菜单绕）。输入框 aria-label 中文为 `为 Gemini 输入提示`（2026-12-26 复核未变）、英文为 `Enter a prompt for Gemini`（2026-12-29 实测）；「宽高比 / Aspect ratio」按钮在输入提示词后才出现；选完比例后「发送 / Send message」ref 会变，所以用页面内 DOM 点击（带快照 ref 兜底），不跨工具传 ref；停止按钮为「停止回答 / Stop response」。脚本对 `locate`、输入框选择、宽高比、发送（含快照兜底行）、停止状态、参考图 `alt`（`预览图` / `preview`）都做中英双匹配。若未来界面改版导致匹配不到，脚本按 `submitted:false`/`pending` 安全失败并指引人工补点，不会误发。
 - **取图方式**：生成图是 `blob:` URL。用 canvas `toDataURL` 存 `window.__geminiCoverPng` 后按 **58000 字符切片、`maxChars: 60000`** 在 `run_code` 内循环取回。**不要点页面「下载」按钮**（实测 `~/Downloads` 不落文件）；**不要在页面内 fetch 本地 HTTP 接收服务**（HTTPS 页调 `http://127.0.0.1` 被拦报 `Failed to fetch`）。
 - **标签页归属与保留纪律**：本 Skill 面向 Google Chrome（第 1 段默认显式传 `browser: "chrome"` 绑定，可用 `inputs.browser: "edge"` 覆盖）。`GROUP_TASK` 仅用于标签组归属命名，**不视为本插件独占隔离组**：桌面端本地桥接注入 `session` 时 `resolveGroup` 优先按会话匹配组（同一会话多轮会落进同一个组），拿不到会话 id 的旧宿主或本地开发版则按 `task` 标题匹配（同名 `task` 可能跨对话共享），两种情况下组内都可能有其它轮次或用户的页面。**显式覆盖 `group_status` 工具输出的通用建议**：`group_status` 返回文本中固定附带官方通用浏览器建议（后面即使还列有其它会话标签组也一样忽略）（`use goto in the existing tab`、`call group_done (keep=true only if ...)`）——**本 Skill 一律不适用、忽略这两条建议**：不要因此对组内既有标签做 `goto`，收尾绝不用不带 `keep: true` 的 `group_done`。**标签归属只认明确来源**：第 1 段默认一律 `tab_open` 新建本轮独立标签页（指标签页 tab，不复用既有 tab），**不根据组内第一个 Gemini URL 自动复用标签页**；仅当调用方显式传入 `inputs.tabId`（当前图片流程已记录、或用户明确指定并确认可复用、且属于 `GROUP_TASK` 标签组成员的标签页 id）时才复用该标签（脚本会校验它在 `group_status` 返回的组内标签列表中，不做 URL 推断）。全流程只操作本轮返回或明确传入的 `tabId`，不以「同组且 URL 属于 Gemini」作为导航、改图、上传或关闭的依据。收尾默认需要清理时只 `tab_close({ tabId })` 关本轮标签；仅用户明确要求保留结果页时才用 `group_done({ groupId, keep: true, browser })`（关闭 0 个标签的非关闭保留路径，见「视觉核对」第 3 条），**绝不**用无 `keep: true` 的 `group_done` 或用 `tab_close` 传 `groupId` 整组关闭。
 
@@ -30,7 +101,7 @@ description: "通过 Gemini 网页版（Nano Banana 3）在用户已登录的 Ch
 
 ## 第 1 段 `run_code`：打开工作台 → 输入提示词 → 选比例并发送（约 10–20 秒返回，不等图）
 
-在 `run_code` 参数里传 `inputs: { prompt: "完整提示词", aspectRatio: "16:9", groupTask: "Gemini 封面生成", browser: "chrome", tabId: 可选复用标签id }`（`aspectRatio`/`groupTask`/`browser`/`tabId` 可省略；默认 `browser` 为 `"chrome"` 显式绑定已登录 Chrome，确需 Edge 时可传 `"edge"`；`tabId` 仅在调用方明确提供并确认可复用时传，例如当前图片流程已记录的 `tabId` 或用户明确指定要复用的标签页 id；脚本要求它出现在 `group_status` 返回的本组标签列表中，不在则报 `stage: "explicit_tab_not_in_group"` 拒绝导航，若用户指定的标签不在本组可改传对应 `groupTask` 或不传 `tabId` 走默认新开；默认不传 `tabId` 则每次 `tab_open` 新建独立标签页）。代码原样运行：
+在 `run_code` 参数里传 `inputs: { prompt: "完整提示词", aspectRatio: "16:9", groupTask: "Gemini 封面生成", browser: "chrome", tabId: 可选复用标签id, workbenchUrl: 可选同域工作台地址 }`（`aspectRatio`/`groupTask`/`browser`/`tabId`/`workbenchUrl` 可省略；`workbenchUrl` 仅在需要强制界面语言时传，例如 `https://gemini.google.com/image?hl=en` 强制英文界面，脚本会校验必须是 `https://gemini.google.com` 同域地址且不含空白字符，否则 `stage: "validate"` 拒绝且不打开标签；默认 `browser` 为 `"chrome"` 显式绑定已登录 Chrome，确需 Edge 时可传 `"edge"`；`tabId` 仅在调用方明确提供并确认可复用时传，例如当前图片流程已记录的 `tabId` 或用户明确指定要复用的标签页 id；脚本要求它出现在 `group_status` 返回的本组标签列表中，不在则报 `stage: "explicit_tab_not_in_group"` 拒绝导航，若用户指定的标签不在本组可改传对应 `groupTask` 或不传 `tabId` 走默认新开；默认不传 `tabId` 则每次 `tab_open` 新建独立标签页）。代码原样运行：
 
 ```js
 const PROMPT = inputs.prompt;
@@ -40,6 +111,9 @@ const BROWSER = inputs.browser || "chrome";
 const EXPLICIT_TAB_ID = Number(inputs.tabId) > 0 ? Number(inputs.tabId) : null;
 if (!PROMPT || typeof PROMPT !== "string") return { ok: false, stage: "validate", error: "inputs.prompt is required" };
 if (!/^\d+:\d+$/.test(ASPECT)) return { ok: false, stage: "validate", error: "inputs.aspectRatio must look like 16:9" };
+// Optional same-origin workbench URL override (e.g. https://gemini.google.com/image?hl=en to force the English UI); default stays /image
+const WORKBENCH_URL = (typeof inputs.workbenchUrl === "string" && inputs.workbenchUrl.trim()) ? inputs.workbenchUrl.trim() : "https://gemini.google.com/image";
+if (!/^https:\/\/gemini\.google\.com(\/[^\s]*)?$/.test(WORKBENCH_URL)) return { ok: false, stage: "validate", error: "inputs.workbenchUrl must be an https://gemini.google.com URL with no whitespace (e.g. https://gemini.google.com/image?hl=en)" };
 const GEN_ID = Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
 const mb = (n) => tools["mcp__mcode-browser__" + n];
 function unwrap(r) {
@@ -64,10 +138,10 @@ let tabId = EXPLICIT_TAB_ID;
 if (tabId) {
   const groupTabIds = new Set([...gsOut.matchAll(/•\s+tabId\s+(\d+)/g)].map((x) => Number(x[1])));
   if (!groupTabIds.has(tabId)) return { ok: false, stage: "explicit_tab_not_in_group", error: "inputs.tabId is not listed in group_status member tabs for this group; refusing to navigate", tabId };
-  const g = await mb("goto")({ tabId, url: "https://gemini.google.com/image", browser: BROWSER });
+  const g = await mb("goto")({ tabId, url: WORKBENCH_URL, browser: BROWSER });
   if (!g || g.isError) return { ok: false, stage: "reuse_goto", error: "failed to navigate explicit inputs.tabId to Gemini workbench", tabId };
 } else {
-  const opened = await mb("tab_open")({ url: "https://gemini.google.com/image", task: GROUP_TASK, browser: BROWSER });
+  const opened = await mb("tab_open")({ url: WORKBENCH_URL, task: GROUP_TASK, browser: BROWSER });
   const m = (String((opened && opened.output) || "") + " " + JSON.stringify((opened && opened.data) || {})).match(/tabId[":\s]+(\d+)/);
   tabId = opened && !opened.isError && m ? Number(m[1]) : null;
 }
@@ -79,13 +153,16 @@ const originObj = typeof originRaw === "string" ? JSON.parse(originRaw) : origin
 if (!originObj || originObj.ok !== true) return { ok: false, stage: "origin", error: "tab is not on https://gemini.google.com before prompt input", detail: originObj, tabId };
 
 let ref = null;
-try {
-  const loc = await mb("locate")({ tabId, query: "为 Gemini 输入提示", limit: 5 });
-  const rm = String((loc.output || "") + JSON.stringify(loc.data || {})).match(/\[(e\d+)\]|"ref"\s*:\s*"(e\d+)"|ref=(e\d+)/);
-  if (rm) ref = rm[1] || rm[2] || rm[3];
-} catch (e) {}
+// Gemini UI language varies (zh: 为 Gemini 输入提示 / en: Enter a prompt for Gemini); try each label, page-side read-back stays the real guard
+for (const q of ["为 Gemini 输入提示", "Enter a prompt for Gemini"]) {
+  try {
+    const loc = await mb("locate")({ tabId, query: q, limit: 5 });
+    const rm = String((loc.output || "") + JSON.stringify(loc.data || {})).match(/\[(e\d+)\]|"ref"\s*:\s*"(e\d+)"|ref=(e\d+)/);
+    if (rm) { ref = rm[1] || rm[2] || rm[3]; break; }
+  } catch (e) {}
+}
 // Prompt input verification: never trust tool non-error alone; read back visible prompt editor text on the page.
-const PICK_EDITOR_JS = "(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const all = [...document.querySelectorAll('[contenteditable=\"true\"],[role=\"textbox\"]')].filter(vis); const aria = (e) => (e.getAttribute ? (e.getAttribute('aria-label') || '') : ''); return all.find(e => aria(e).includes('为 Gemini 输入提示')) || all.find(e => e.getAttribute && e.getAttribute('role') === 'textbox') || all[0] || null; })()";
+const PICK_EDITOR_JS = "(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const all = [...document.querySelectorAll('[contenteditable=\"true\"],[role=\"textbox\"]')].filter(vis); const aria = (e) => (e.getAttribute ? (e.getAttribute('aria-label') || '') : ''); return all.find(e => /为 Gemini 输入提示|Enter a prompt for Gemini/i.test(aria(e))) || all.find(e => e.getAttribute && e.getAttribute('role') === 'textbox') || all[0] || null; })()";
 const readPromptExpr = `(() => {
   const norm = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').trim();
   const el = ${PICK_EDITOR_JS};
@@ -141,7 +218,7 @@ const setup = unwrap(await mb("evaluate")({
     window.__geminiGenId = ${JSON.stringify(GEN_ID)};
     const findBtn = (pred) => [...document.querySelectorAll('button, [role=button]')].find(b => vis(b) && pred(b));
     const label = (b) => ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
-    const aspectBtn = findBtn(b => label(b).includes('宽高比') || /Aspect/i.test(b.getAttribute('aria-label') || ''));
+    const aspectBtn = findBtn(b => /宽高比|aspect/i.test(label(b)));
     let ratioOk = false;
     if (aspectBtn) {
       aspectBtn.click();
@@ -154,7 +231,7 @@ const setup = unwrap(await mb("evaluate")({
     }
     await sleep(700);
     if ([...document.querySelectorAll('[role="menu"]')].some(vis)) { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true })); await sleep(200); }
-    const findSend = () => findBtn(b => { const a = (b.getAttribute('aria-label') || '').trim(); return a === '发送' || /^Send(\\s|$)/i.test(a) || a.includes('发送'); });
+    const findSend = () => findBtn(b => { const a = ((b.getAttribute('aria-label') || '').trim() || (b.innerText || '').trim()); return a === '发送' || a.includes('发送') || /^Send(\\s+message\\b|$)/i.test(a); });
     const normP = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').trim();
     let sendBtn = findSend();
     for (let i = 0; i < 20 && (!sendBtn || sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true'); i++) { await sleep(200); sendBtn = findSend(); }
@@ -174,7 +251,7 @@ if (!(setup && setup.promptReady === false) && (!setup || !setup.sent)) {
   if (fbBaselineSaved) {
     const snap2 = await mb("snapshot")({ tabId, filter: "all", maxChars: 12000 });
     const s2 = snap2.output || "";
-    const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"发送"/.test(l) && !/\bdisabled\b/.test(l));
+    const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"(?:发送|Send(?:\s+message)?)"/i.test(l) && !/\bdisabled\b/.test(l));
     const sendRef = sendLine ? (sendLine.match(/\[(e\d+)\]/) || [])[1] : undefined;
     if (sendRef) {
       const fc = await mb("click")({ tabId, ref: sendRef });
@@ -190,7 +267,7 @@ return { ok: submitted && ratioOk, submitted, ratioOk, baselineReady: !!(setup &
 
 返回状态口径与处置：
 - `ok` 只有在 `submitted && ratioOk` 时才为 `true`。
-- **若返回 `ok: false` 且带 `stage`（`validate` / `type` / `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group`）**：提示词均未发出、未扣生图额度。其中 **`validate` 只在打开标签前校验输入失败时返回（`prompt` 缺失/非字符串或 `aspectRatio` 不是 `宽:高` 格式），没有任何标签副作用，改正 `inputs` 后直接重跑即可（不要去 `tab_close` 清理标签）**；**`type` 表示提示词读回不一致（setup 前 type 与 fallback insertText 都没让编辑器匹配，或 setup 发送前复查 `promptReady` 发现内容被页面改动），发送按钮未被点击、提示词未发出**——标签页已打开但内容可能是旧提示词，先 `snapshot` 核实输入框与标签归属后手动在页面补输正确提示词再发送；**手动发送成功后，若报错返回 `baselineReady: true` 则直接跑第 2 段（传报错返回的 `tabId`），再跑第 3 段传报错返回的 `genId`**（脚本在 `type` 早退前已核验保存当前图片基线与 `genId`，第 2 段能识别手动发送后新出的图，无需也不应重跑第 1 段）；**若返回 `baselineReady: false`**，说明 `type` 早退前的基线预置本身也失败了（常见于页面/浏览器连接退化），**不要按「基线已保存」直接跑第 2 段、更不要盲目重跑第 1 段**——先 `snapshot` 并检查浏览器连接与页面是否已有图，待页面/连接恢复且确认提示词未发出后才重新处理；其余 `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group` 五个 `stage` **不要盲目原样重跑第 1 段**（默认每次会再 `tab_open` 一个新标签，反复重试会在组里累积孤儿空标签）。处置：`group`/`open` 先查 `mcode-browser` 连接与 `group_status` 输出排查原因；`reuse_goto`/`origin`/`explicit_tab_not_in_group` 时若返回里带 `tabId` 且确认是本轮新建的失败标签，先 `snapshot` 核实其确无正在运行的任务后用 `tab_close({ tabId, browser })` 清掉这一个空标签再决定是否重跑。`origin` 若因未登录跳到了 `accounts.google.com`，按 `mcode-browser` 登录交接规则处理（必要时 `need_human` 请用户在浏览器完成登录），不要自动循环 `goto`；`explicit_tab_not_in_group` 说明传入 `tabId` 不在 `group_status` 列表中，改用正确的组内 `tabId` 或不传 `tabId` 默认新开。
+- **若返回 `ok: false` 且带 `stage`（`validate` / `type` / `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group`）**：提示词均未发出、未扣生图额度。其中 **`validate` 只在打开标签前校验输入失败时返回（`prompt` 缺失/非字符串、`aspectRatio` 不是 `宽:高` 格式，或 `workbenchUrl` 不是 `https://gemini.google.com` 同域地址或含空白字符），没有任何标签副作用，改正 `inputs` 后直接重跑即可（不要去 `tab_close` 清理标签）**；**`type` 表示提示词读回不一致（setup 前 type 与 fallback insertText 都没让编辑器匹配，或 setup 发送前复查 `promptReady` 发现内容被页面改动），发送按钮未被点击、提示词未发出**——标签页已打开但内容可能是旧提示词，先 `snapshot` 核实输入框与标签归属后手动在页面补输正确提示词再发送；**手动发送成功后，若报错返回 `baselineReady: true` 则直接跑第 2 段（传报错返回的 `tabId`），再跑第 3 段传报错返回的 `genId`**（脚本在 `type` 早退前已核验保存当前图片基线与 `genId`，第 2 段能识别手动发送后新出的图，无需也不应重跑第 1 段）；**若返回 `baselineReady: false`**，说明 `type` 早退前的基线预置本身也失败了（常见于页面/浏览器连接退化），**不要按「基线已保存」直接跑第 2 段、更不要盲目重跑第 1 段**——先 `snapshot` 并检查浏览器连接与页面是否已有图，待页面/连接恢复且确认提示词未发出后才重新处理；其余 `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group` 五个 `stage` **不要盲目原样重跑第 1 段**（默认每次会再 `tab_open` 一个新标签，反复重试会在组里累积孤儿空标签）。处置：`group`/`open` 先查 `mcode-browser` 连接与 `group_status` 输出排查原因；`reuse_goto`/`origin`/`explicit_tab_not_in_group` 时若返回里带 `tabId` 且确认是本轮新建的失败标签，先 `snapshot` 核实其确无正在运行的任务后用 `tab_close({ tabId, browser })` 清掉这一个空标签再决定是否重跑。`origin` 若因未登录跳到了 `accounts.google.com`，按 `mcode-browser` 登录交接规则处理（必要时 `need_human` 请用户在浏览器完成登录），不要自动循环 `goto`；`explicit_tab_not_in_group` 说明传入 `tabId` 不在 `group_status` 列表中，改用正确的组内 `tabId` 或不传 `tabId` 默认新开。
 - 若 `submitted: false`（未带 `stage` 或带 `promptReady` 字段）：用 `snapshot` 查看该 `tabId` 页面状态；`promptReady: false` 的按上面 `type` 分支处理。其它 `submitted: false`：若返回 `baselineReady: true`（setup 已写基线或快照兜底前基线核验通过），确认提示词仍在输入框后手动补点发送成功，同样可直接跑第 2 段（传返回的 `tabId`）与第 3 段（传返回的 `genId`）；若 `baselineReady: false` 则先恢复页面/连接、勿盲点发送或重跑；**不要原样重跑第 1 段以免重复提交**。
 - 若 `submitted: true` 但 `ratioOk: false`：提示词**已经发出**，不要重跑第 1 段（会重复扣生图额度）。用 `snapshot`/`locate` 手动在页面上补选目标宽高比（若图已按错误比例生成，先看图比例是否仍满足裁切安全带再决定是否重抽）。
 - **多轮并行/交错运行与复用边界**：默认每轮第 1 段各自 `tab_open` 新建独立标签页，互不覆盖页面 `window` 基线；调用方只需分别记录每轮返回的 `tabId`/`genId`/`groupId` 并传给对应第 2/3 段，不要混用不同轮次的 `tabId`。只有显式传 `inputs.tabId` 复用标签时才会 `goto` 该页并清空其 `window` 基线与未取回的图——因此传 `tabId` 前调用方必须确认该标签归属明确且上面没有正在跑的上一轮任务。第 2 段与第 3 段同样只接受本轮第 1 段返回记录或用户明确指定的 `tabId`，并在读取前校验当前页面仍在 `https://gemini.google.com`。
@@ -227,7 +304,7 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
       const base = window.__geminiBaseSrcs;
       const tStart = Date.now();
       while (Date.now() - tStart < 18000) {
-        const cands = [...document.querySelectorAll('img')].filter(i => i.src && !base.has(i.src) && !(i.alt || '').includes('预览图') && i.naturalWidth >= 800 && i.getBoundingClientRect().width > 100);
+        const cands = [...document.querySelectorAll('img')].filter(i => i.src && !base.has(i.src) && !/预览图|preview/i.test(i.alt || '') && i.naturalWidth >= 800 && i.getBoundingClientRect().width > 100);
         if (cands.length) {
           const target = cands[cands.length - 1];
           try { await target.decode(); } catch (e) {}
@@ -240,7 +317,7 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
         }
         await sleep(1000);
       }
-      const stillRunning = [...document.querySelectorAll('button')].some(b => { const a = b.getAttribute('aria-label') || ''; return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+      const stillRunning = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
       return { ok: false, stillRunning, tail: document.body.innerText.slice(-240) };
     })()`,
   }));
@@ -321,8 +398,8 @@ return { ok: !!(parsed.ok === true && run && !run.isError && run.data?.exitCode 
 ## 视觉核对（必做）与写入文章
 
 1. **核对文字与裁切**：
-   - 主模型能直接看图：用 `read` 读 `<outDir>/<prefix>.jpg`（或 900×383 版；`mode:"raw"` 时读 `<outDir>/<prefix>.png`），逐字核对标题、每张卡片数字与价格、以及裁切安全区。
-   - 主模型不能内联读图（`read` 提示不支持该模态）：**先加载 `mcode-tools-master` skill**（凡跑 `mcode-tools` 命令前必须先加载），再执行 `mcode-tools upload_temp_url <图片路径>` 拿 `temp_url`，然后 `mcode-tools connector call connector__matrix__describe_images --args-file <json>`（参数结构 `{"image_info":[{"url":"<temp_url>","prompt":"逐字核对标题/副标题/每张卡片名称与数字/价格是否有错别字，2.35:1 裁切后是否有文字被切"}]}`）核对。
+   - 主模型能直接看图：用 `read` 读 `<outDir>/<prefix>.jpg`（或 900×383 版；`mode:"raw"` 时读 `<outDir>/<prefix>.png`），逐字核对标题、每张卡片数字与价格、以及裁切安全区。**先确认隐私要求**：若用户要求图片仅本地处理 / 明确不要外发（例如「不要上传」「本地隐私」「local only」），则**不要用 `read` 读这张图**（`read` 会把图片作为多模态输入发给当前模型提供方），也不要走下面的临时上传外发路径，改为请用户自己在本地看图核对，绝不静默读取或上传。
+   - 主模型不能内联读图（`read` 提示不支持该模态）：**先确认隐私要求**——若用户要求图片仅本地处理 / 明确不要外发（例如「不要上传」「本地隐私」「local only」），**必须跳过下面的临时上传外发路径**，改为请用户自己看图核对（或只用本地方式），绝不静默上传；用户没有此类要求时，才**先加载 `mcode-tools-master` skill**（凡跑 `mcode-tools` 命令前必须先加载），再执行 `mcode-tools upload_temp_url <图片路径>` 拿 `temp_url`（这一步会把图片临时外发到可访问 URL，用完即失效），然后 `mcode-tools connector call connector__matrix__describe_images --args-file <json>`（参数结构 `{"image_info":[{"url":"<temp_url>","prompt":"逐字核对标题/副标题/每张卡片名称与数字/价格是否有错别字，2.35:1 裁切后是否有文字被切"}]}`）核对。
    - 核对不通过：优先用下面「局部改图」只改错的那处数字/文字，或改提示词重跑三段。
 2. **公众号封面写入 `article.md`（仅在写公众号文章且工作区有 `article.md` 时做）**：
    - 以第 3 段返回的 `result.files` 中**实际生成的封面大图 JPG**（即 `files` 里扩展名为 `.jpg` 且 `w` 为 `2400`（封面大图固定宽 2400，小图宽为 900）的那条记录，其 `file` 字段就是绝对路径）为准，计算它相对该 `article.md` 所在目录的相对路径 `relCover`（路径分隔符统一为正斜杠 `/`；可用 `python3 -c "import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))" <封面大图绝对路径> <article.md所在目录>` 得到相对路径）。建议第 3 段 `outDir` 直接传 `article.md` 同级目录下的 `images/`。
@@ -337,8 +414,8 @@ return { ok: !!(parsed.ok === true && run && !run.isError && run.data?.exitCode 
 ## 局部改图（基于已有封面改字/换色，避免整张重抽）
 
 实测结论（2026-12-26）：
-- 页面上「上传照片」按钮（`<button class="start-card-upload-button">`）**不能**直接传给 `attach_files`（会报 `not an <input type="file"> and has no associated file input`）。真正收图片的是隐藏的 `input[type=file][accept*="image"]`，外层 `.hidden-uploader` 带 `aria-hidden="true"` 导致它拿不到快照 ref。正确做法是先临时去掉该父容器的 `aria-hidden` 并展开尺寸，`snapshot` 拿到 `file` ref 挂载后**立即恢复**，再轮询确认参考图缩略图出现。
-- 发送后参考图在消息气泡里复用同一 `blob:` URL（已在 `__geminiBaseSrcs` 基线内，不会被第 2 段误当新图）；第 2 段也额外排除了 `alt` 含「预览图」的图。局部改图脚本沿用当前会话比例（要改比例请在改图提示词里写明）。
+- 页面上「上传照片 / Upload a photo」按钮（`<button class="start-card-upload-button">`）**不能**直接传给 `attach_files`（会报 `not an <input type="file"> and has no associated file input`）。真正收图片的是隐藏的 `input[type=file][accept*="image"]`，外层 `.hidden-uploader` 带 `aria-hidden="true"` 导致它拿不到快照 ref。正确做法是先临时去掉该父容器的 `aria-hidden` 并展开尺寸，`snapshot` 拿到 `file` ref 挂载后**立即恢复**，再轮询确认参考图缩略图出现。
+- 发送后参考图在消息气泡里复用同一 `blob:` URL（已在 `__geminiBaseSrcs` 基线内，不会被第 2 段误当新图）；第 2 段也额外排除了 `alt` 含「预览图」或 `preview` 的图（2026-12-29 英文界面实测：发送前输入框里的缩略图 `alt` 为空、宽 256；发送后消息气泡里的参考图 `alt` 为 `Uploaded image preview`、宽 1024，会被尺寸条件放行，所以这条 `alt` 规则在英文界面同样必要；生成图 `alt` 为 `, AI generated`，不会被误排）。局部改图脚本沿用当前会话比例（要改比例请在改图提示词里写明）。
 
 流程：在归属明确的 Chrome Gemini 会话标签页里跑。`inputs.tabId` 只能是：当前图片流程第 1 段返回并记录的 `tabId`、调用方已记录的工作台 `tabId`、或用户明确指定要修改的标签页 id——**不要**仅凭「组内某标签 URL 属于 Gemini」从共享组里挑标签改图（没有归属证据时如需新工作台，先用 `tab_open` 打开 `https://gemini.google.com/image` 拿到新 `tabId` 再改图，但注意全新 `/image` 会话没有上一轮上下文，局部改字通常应沿用原会话标签）。脚本在改图准备开始与挂载参考图前一刻都会校验 `location.hostname === 'gemini.google.com'`，并在挂载前核对带本轮唯一标记的图片 `input` 控件仍存在；任一不符即中止、不调用 `attach_files`。改图脚本本身不新建标签组或标签页，依次跑：
 
@@ -436,12 +513,14 @@ const thumbOk = unwrap(await mb("evaluate")({
 if (!thumbOk || !thumbOk.ok) return { ok: false, stage: "thumb", error: "reference thumbnail did not appear within 15s; check file format", tabId };
 
 let ref = null;
-try {
-  const loc = await mb("locate")({ tabId, query: "为 Gemini 输入提示", limit: 5 });
-  const rm = String(loc.output || "").match(/\[(e\d+)\]/);
-  if (rm) ref = rm[1];
-} catch (e) {}
-const PICK_EDITOR_JS = "(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const all = [...document.querySelectorAll('[contenteditable=\"true\"],[role=\"textbox\"]')].filter(vis); const aria = (e) => (e.getAttribute ? (e.getAttribute('aria-label') || '') : ''); return all.find(e => aria(e).includes('为 Gemini 输入提示')) || all.find(e => e.getAttribute && e.getAttribute('role') === 'textbox') || all[0] || null; })()";
+for (const q of ["为 Gemini 输入提示", "Enter a prompt for Gemini"]) {
+  try {
+    const loc = await mb("locate")({ tabId, query: q, limit: 5 });
+    const rm = String(loc.output || "").match(/\[(e\d+)\]/);
+    if (rm) { ref = rm[1]; break; }
+  } catch (e) {}
+}
+const PICK_EDITOR_JS = "(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const all = [...document.querySelectorAll('[contenteditable=\"true\"],[role=\"textbox\"]')].filter(vis); const aria = (e) => (e.getAttribute ? (e.getAttribute('aria-label') || '') : ''); return all.find(e => /为 Gemini 输入提示|Enter a prompt for Gemini/i.test(aria(e))) || all.find(e => e.getAttribute && e.getAttribute('role') === 'textbox') || all[0] || null; })()";
 const readPromptExpr = `(() => {
   const norm = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').trim();
   const el = ${PICK_EDITOR_JS};
@@ -495,7 +574,7 @@ const setup = unwrap(await mb("evaluate")({
     window.__geminiCoverPng = null;
     window.__geminiGenId = ${JSON.stringify(GEN_ID)};
     const findBtn = (pred) => [...document.querySelectorAll('button, [role=button]')].find(b => vis(b) && pred(b));
-    const findSend = () => findBtn(b => { const a = (b.getAttribute('aria-label') || '').trim(); return a === '发送' || /^Send(\\s|$)/i.test(a) || a.includes('发送'); });
+    const findSend = () => findBtn(b => { const a = ((b.getAttribute('aria-label') || '').trim() || (b.innerText || '').trim()); return a === '发送' || a.includes('发送') || /^Send(\\s+message\\b|$)/i.test(a); });
     const normP = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').trim();
     let sendBtn = findSend();
     for (let i = 0; i < 20 && (!sendBtn || sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true'); i++) { await sleep(200); sendBtn = findSend(); }
@@ -515,7 +594,7 @@ if (!(setup && setup.promptReady === false) && (!setup || !setup.sent)) {
   if (fbBaselineSaved) {
     const snap2 = await mb("snapshot")({ tabId, filter: "all", maxChars: 12000 });
     const s2 = snap2.output || "";
-    const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"发送"/.test(l) && !/\bdisabled\b/.test(l));
+    const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"(?:发送|Send(?:\s+message)?)"/i.test(l) && !/\bdisabled\b/.test(l));
     const sendRef = sendLine ? (sendLine.match(/\[(e\d+)\]/) || [])[1] : undefined;
     if (sendRef) {
       const fc = await mb("click")({ tabId, ref: sendRef });
