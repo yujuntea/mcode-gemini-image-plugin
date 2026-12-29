@@ -1,6 +1,6 @@
 ---
 name: gemini-image
-description: "Generate covers, posters, infographics, or reference-image edits with the Gemini web app (Nano Banana 3) in the user's logged-in Chrome, spending Google subscription quota instead of an API key. Use when the user asks to generate a cover / poster / infographic with Gemini, to illustrate an article with Gemini, or to edit an image with Gemini (English or Chinese requests); not for plain text Q&A or when the user explicitly wants MiniMax built-in image generation. 通过 Gemini 网页版（Nano Banana 3）在用户已登录的 Chrome 中生成封面、海报、信息图或基于参考图改图，消耗 Google 订阅额度而非 API Key。当用户要求「用 Gemini 生成封面 / 用 Gemini 画海报或信息图 / Nano Banana 生图 / 给文章用 Gemini 配图 / 用 Gemini 改图」时使用；不用于纯文字问答或用户明确指定 MiniMax 自带生图的场景。"
+description: "Generate covers, posters, infographics, or reference-image edits with the Gemini web app (Nano Banana 3) in the user's logged-in Chrome, spending Google subscription quota instead of an API key. Use when the user asks to generate a cover / poster / infographic with Gemini, to illustrate an article with Gemini, or to edit an image with Gemini (English or Chinese requests); not for plain text Q&A or when the user explicitly wants MiniMax built-in image generation."
 ---
 
 # Gemini 网页版生图 / Gemini Web Image Generation（三段脚本化 · 走订阅额度 · 零 API 费）

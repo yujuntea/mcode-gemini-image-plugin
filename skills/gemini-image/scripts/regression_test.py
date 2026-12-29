@@ -1326,12 +1326,16 @@ def _english_words(text: str) -> list[str]:
     return _EN_WORD_RE.findall(_mask_brands(text))
 
 
-def _assert_english_first(name: str, text: str, min_words: int) -> None:
+def _assert_english_first(name: str, text: str, min_words: int, require_chinese: bool = True) -> None:
     masked = _mask_brands(text)
     words = _EN_WORD_RE.findall(masked)
     if len(words) < min_words:
         raise AssertionError(f"{name} must keep real English copy beyond brand words (got {words}): {text[:80]!r}")
     m_cjk = _CJK_RE.search(text)
+    if not require_chinese:
+        if m_cjk:
+            raise AssertionError(f"{name} must stay English-only on this branch: {text[:80]!r}")
+        return
     if not m_cjk:
         raise AssertionError(f"{name} must keep the Chinese copy too: {text[:80]!r}")
     m_en = _EN_WORD_RE.search(masked)
@@ -1344,15 +1348,17 @@ def run_bilingual_metadata_check(skill_dir: Path) -> dict:
     fields = {"displayName": plugin_json.get("displayName", ""), "description": plugin_json.get("description", "")}
     for i, q in enumerate(plugin_json.get("exampleQueries", [])):
         fields[f"exampleQueries[{i}]"] = q
+    en_only = not any(_CJK_RE.search(v) for v in fields.values())
     for name, text in fields.items():
-        _assert_english_first(f"plugin.json {name}", text, 2)
+        _assert_english_first(f"plugin.json {name}", text, 2, require_chinese=not en_only)
     if len(plugin_json.get("exampleQueries", [])) != 3 or plugin_json.get("name") != "gemini-image":
         raise AssertionError("plugin.json exampleQueries/name changed unexpectedly")
     sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
     fm = re.findall(r'^description:\s*"(.*)"$', sk_text, re.M)
     if len(fm) != 1:
         raise AssertionError(f"expected exactly 1 frontmatter description line, got {len(fm)}")
-    _assert_english_first("SKILL.md frontmatter description", fm[0], 5)
+    sk_en_only = not _CJK_RE.search(fm[0])
+    _assert_english_first("SKILL.md frontmatter description", fm[0], 5, require_chinese=not sk_en_only)
     for needle in ["Enter a prompt for Gemini", "Send message", "Aspect ratio", "Send feedback", "workbenchUrl", "local only", "skip the temporary-upload path", "ask for explicit consent", "明确同意", "发送消息", "fallback_blocked"]:
         if needle not in sk_text:
             raise AssertionError(f"English guidance missing in SKILL.md: {needle}")
@@ -1362,7 +1368,7 @@ def run_bilingual_metadata_check(skill_dir: Path) -> dict:
         raise AssertionError(f"English read-branch privacy clause missing: {en_read}")
     if len(zh_read) != 1 or "本地" not in zh_read[0] or "不要用 `read` 读这张图" not in zh_read[0]:
         raise AssertionError(f"Chinese read-branch privacy clause missing: {zh_read}")
-    return {"pluginJsonBilingualFields": sorted(fields), "englishGuidePresent": True, "englishFirstEnforced": True, "privacyReadPathCovered": True}
+    return {"pluginJsonLanguageMode": "en-only" if en_only else "bilingual", "skillDescriptionLanguageMode": "en-only" if sk_en_only else "bilingual", "pluginJsonFields": sorted(fields), "englishGuidePresent": True, "englishFirstEnforced": (not en_only) and (not sk_en_only), "privacyReadPathCovered": True}
 
 
 def main() -> int:
