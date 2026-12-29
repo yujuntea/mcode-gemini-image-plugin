@@ -39,8 +39,8 @@
 |---|---|---|---|
 | MCode 官方插件**「浏览器扩展」（`mcode-browser`）** | **必需（硬依赖）** | 提供 `mcp__mcode-browser__*` 工具（标签组管理、打开网页、输入、点击、`evaluate`、传文件 `attach_files` 等） | 见下方第 1 步 |
 | **Google Chrome（≥ 116）** + **MiniMax Code 浏览器扩展** + 已登录的 **Gemini** | **必需** | 真正在你自己已登录的 Chrome 里打开 Gemini 页面生图 | 见下方第 2 步 |
-| **macOS + MiniMax Code 桌面端本地会话**（含 `bash` 与 `/tmp`） | **必需（运行环境）** | 脚本运行与临时文件存放 | 在 macOS 桌面端本地对话使用（不支持云端沙箱、纯 CLI 无桌面会话或 Windows 原生环境） |
-| **`python3` 与 Pillow** | **必需** | 本地解码图片与可选的裁剪（无需装任何 npm 包） | 见下方第 3 步 |
+| **MiniMax Code 桌面端本地会话**（macOS / Linux / Windows，需可执行 Python 的本地终端与可写工作区） | **必需（运行环境）** | 脚本运行与临时文件存放 | 在桌面端本地对话使用（不支持云端沙箱或纯 CLI 无桌面会话）；第 3 段落盘不依赖任何 shell 专有语法，设计上 macOS / Linux / Windows 行为一致（目前仅 macOS 做过端到端实测） |
+| **Python 3（`python3` 或 `python`）与 Pillow** | **必需** | 本地解码图片与可选的裁剪（无需装任何 npm 包） | 见下方第 3 步 |
 | 模型看图能力，或 `mcode-tools` 的 `describe_images` 连接器 | 可选（仅文字核对用） | 核对图内文字有没有画错 | 模型能看图就直接核对，或由连接器核对、或人工查看；不影响图片生成本身 |
 
 ## 详细安装与准备步骤（先装依赖）
@@ -59,12 +59,12 @@
    - **如果 Chrome 商店打不开**（例如网络受限）：在同一个 MCode **设置 → 浏览器 → 浏览器扩展** 页面点**「手动安装」**，按指引下载离线包安装。
    - **如果装了但被关掉了**：在 Chrome 地址栏打开 `chrome://extensions`，把 MiniMax Code 的开关打开（MCode 设置页里也有「去开启」按钮）。
 2. **确认已连接**：看 Chrome 工具栏上的 MiniMax Code 扩展图标，必须显示绿色 **`ON`** 徽标才算连上本机程序。刚装完或刚开启时等约 30 秒再试。
-3. **本地会话直接连**：本插件在 macOS 桌面端本地会话中通过本地桥接（local bridge）驱动 Chrome 扩展，不走云端审批链路，因此首次访问 `gemini.google.com` 不会弹「域名授权确认」框；装好并确认工具栏图标显示绿色 **`ON`** 后，直接进入下一步即可。
+3. **本地会话直接连**：本插件在桌面端本地会话中通过本地桥接（local bridge）驱动 Chrome 扩展，不走云端审批链路，因此首次访问 `gemini.google.com` 不会弹「域名授权确认」框；装好并确认工具栏图标显示绿色 **`ON`** 后，直接进入下一步即可。
 4. **登录 Gemini**：在这个 Chrome 里打开 `https://gemini.google.com` 登录你自己的 Google 账号（免费账号或 Google AI Plus/Pro 订阅均可，生图额度以 Google 官方规则为准）。界面语言**中文、英文均可**（脚本对输入框、宽高比、发送、停止、参考图 `alt` 都做了中英双匹配；2026-12-29 已在英文界面实测三段生图与局部改图全流程通过）。首次建议手动确认 `https://gemini.google.com/image` 能正常打开并生图。
 
 ### 第 3 步：准备 Python 3 与 Pillow
 
-仅用于本地图片解码和可选裁剪，无需安装任何 npm 包。请确认 Agent 可调用的 `python3` 带 Pillow：
+仅用于本地图片解码和可选裁剪，无需安装任何 npm 包。请确认 Agent 可调用的 Python 3（`python3`，Windows 上通常是 `python`）带 Pillow：
 
 ```bash
 python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
@@ -72,14 +72,16 @@ python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
 python3 -m pip install Pillow
 ```
 
-- **若 pip 报 `externally-managed-environment`**（如 Homebrew Python 受 PEP 668 保护）：运行 `python3 -m venv /tmp/img-venv && /tmp/img-venv/bin/python3 -m pip install Pillow` 建虚拟环境安装，然后告诉 Agent 运行脚本时在命令前加上 `PATH=/tmp/img-venv/bin:$PATH`（因为第 3 段模板里默认调的是 `python3`），或者改用 python.org 官方安装版。
-- **多 `python3` 路径问题**：macOS 常有 `/usr/bin/python3` 与 Homebrew/官网安装版等多个 `python3`。如果你在终端里能 import Pillow、插件里却报缺模块，多半是 Agent 进程解析到了另一个 `python3`，告诉 Agent 用哪个解释器路径即可。
+Windows 上把上面两条命令里的 `python3` 换成 `python`。
+
+- **若 pip 报 `externally-managed-environment`**（如 Homebrew Python 受 PEP 668 保护）：用 `python3 -m venv <目录>` 建虚拟环境并在其中 `pip install Pillow`，然后把该虚拟环境的 `bin`（Windows 为 `Scripts`）目录加进 Agent 的 `PATH`，或改用 python.org 官方安装版。第 3 段会先试 `python3`，只要 `--init` 失败（起不来、没装 Pillow 等）就自动回退 `python`。
+- **多 Python 解释器问题**：macOS 常有 `/usr/bin/python3` 与 Homebrew/官网安装版等多个 `python3`；Windows 上通常只有 `python`。如果你在终端里能 import Pillow、插件里却报缺模块，多半是 Agent 进程解析到了另一个解释器，告诉 Agent 用哪个解释器路径即可。
 
 ### 第 4 步：一句话自检依赖是否就绪（可选，不生图）
 
-在 Mac 的桌面端对话里把下面这句发给 Agent，一次性检查官方插件、Chrome 连接和 Pillow（不会触发任何生图）：
+在桌面端对话里把下面这句发给 Agent，一次性检查官方插件、Chrome 连接和 Pillow（不会触发任何生图）：
 
-> 「帮我检查 MCode 官方「浏览器扩展」(`mcode-browser`) 插件是否启用、我的 Chrome 浏览器扩展能否连上，并用 `python3 -c 'import PIL'` 检查 Pillow 是否可用，只检查不生图。」
+> 「帮我检查 MCode 官方「浏览器扩展」(`mcode-browser`) 插件是否启用、我的 Chrome 浏览器扩展能否连上，并用 `python3 -c 'import PIL'`（Windows 上用 `python -c "import PIL"`）检查 Pillow 是否可用，只检查不生图。」
 
 ## 安装本插件（Gemini 生图）
 
@@ -87,7 +89,7 @@ python3 -m pip install Pillow
 
 - **方式一 · 从 Git 仓库导入**：MiniMax Code 插件市场 →「创建」→「从 Git 仓库导入」→ 粘贴 `https://github.com/yujuntea/mcode-gemini-image-plugin`（插件包就在仓库根目录）。
 - **方式二 · 本地目录安装**：克隆或下载本仓库后，把包含 `.minimax-plugin/plugin.json` 的整个目录复制为 `~/.minimax/plugins/gemini-image/`，确保入口文件位于 `~/.minimax/plugins/gemini-image/.minimax-plugin/plugin.json`（不要多套一层同名目录）。MiniMax Code 会自动扫描识别并默认启用（来源显示本地/个人）。若当前会话里还没出现 `gemini-image:gemini-image` 技能，新开一个会话或在插件管理面板确认 `gemini-image` 已启用即可。
-- 在桌面客户端导入或本地安装后默认启用，无需额外设置；本插件只适用于 macOS 桌面端本地会话，不需要连接任何 App 或填写 API Key。
+- 在桌面客户端导入或本地安装后默认启用，无需额外设置；本插件只适用于桌面端本地会话（macOS / Linux / Windows；其中仅 macOS 做过端到端实测），不需要连接任何 App 或填写 API Key。
 
 ## 工作原理
 

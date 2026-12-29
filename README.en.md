@@ -39,8 +39,8 @@ This plugin is a **Skill-script plugin**: it does not bundle or auto-install its
 |---|---|---|---|
 | MCode official plugin **「浏览器扩展」（`mcode-browser`）** | **Required** | Provides `mcp__mcode-browser__*` tools (tab groups, navigation, typing, clicking, evaluate, `attach_files`, etc.) | See Step 1 below |
 | **Google Chrome (≥ 116)** + **MiniMax Code Chrome extension** + logged-in **Gemini** | **Required** | Actually opens `gemini.google.com/image` in your own logged-in browser | See Step 2 below |
-| **macOS + MiniMax Code desktop local session** (with `bash` and `/tmp`) | **Required** | Runtime environment for the scripts and temp files | Use a local desktop chat on macOS (cloud sandbox / non-desktop CLI / native Windows are unsupported) |
-| **`python3` with Pillow** | **Required** | Local image decoding and optional cropping (no npm packages needed) | See Step 3 below |
+| **MiniMax Code desktop local session** (macOS / Linux / Windows; needs a local terminal that can run Python and a writable workspace) | **Required** | Runtime environment for the scripts and temp files | Use a local desktop chat (cloud sandbox and non-desktop CLI are unsupported); Stage 3 uses no shell-specific syntax, so it is designed to behave identically on macOS, Linux and Windows (only macOS has been verified end to end) |
+| **Python 3 (`python3` or `python`) with Pillow** | **Required** | Local image decoding and optional cropping (no npm packages needed) | See Step 3 below |
 | Model vision or `mcode-tools` `describe_images` connector | Optional (verification only) | Checks whether text inside the generated image is drawn correctly | Covered by your model reading the image, or by the connector (or manual check); does not affect image generation itself |
 
 ## Setup guide: install dependencies first
@@ -59,12 +59,12 @@ The official「浏览器扩展」plugin is the local bridge; the actual browser 
    - **If the Chrome Web Store won't load** (e.g., network restrictions): click **「手动安装」** (Manual install) on the same MCode **设置 → 浏览器 → 浏览器扩展** page and follow the offline-package instructions.
    - **If it is installed but turned off**: open `chrome://extensions` in Chrome and turn the MiniMax Code toggle ON (or use the「去开启」entry in MCode's browser settings page).
 2. **Confirm it is connected**: Look at the MiniMax Code extension icon in Chrome's toolbar — it must show a green **`ON`** badge. Right after installing, wait about 30 seconds for it to connect to the local program.
-3. **Direct local connection**: In a macOS desktop local session, this plugin drives Chrome via the local bridge rather than the cloud approval path — the first visit to `gemini.google.com` does not show a domain-approval popup. Once the extension icon shows a green **`ON`** badge, proceed straight to the next step.
+3. **Direct local connection**: In a desktop local session, this plugin drives Chrome via the local bridge rather than the cloud approval path — the first visit to `gemini.google.com` does not show a domain-approval popup. Once the extension icon shows a green **`ON`** badge, proceed straight to the next step.
 4. **Log in to Gemini**: In this Chrome, open `https://gemini.google.com` and log into your own Google account (free account or Google AI Plus/Pro subscription, subject to Google's quota rules). Gemini's UI language may be **Chinese or English** (the script matches the prompt box, aspect ratio, send, stop and reference-image `alt` labels in both languages; the full three-stage flow and the local edit flow were verified on the English UI on 2026-12-29). Confirm manually that `https://gemini.google.com/image` opens and can generate an image.
 
 ### Step 3: Prepare Python 3 with Pillow
 
-Only used locally to decode images and optionally crop them; no npm packages needed. Check that the `python3` visible to the agent has Pillow:
+Only used locally to decode images and optionally crop them; no npm packages needed. Check that the Python 3 interpreter visible to the agent (`python3`, or `python` on Windows) has Pillow:
 
 ```bash
 python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
@@ -72,14 +72,16 @@ python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
 python3 -m pip install Pillow
 ```
 
-- **If pip reports `externally-managed-environment`** (e.g., Homebrew Python protected by PEP 668): run `python3 -m venv /tmp/img-venv && /tmp/img-venv/bin/python3 -m pip install Pillow`, then tell the agent to prepend `PATH=/tmp/img-venv/bin:$PATH` when running the script (because Stage 3 invokes `python3` by default), or switch to a python.org installer build.
-- **Multiple `python3` binaries**: macOS often has both `/usr/bin/python3` and Homebrew/python.org builds. If Pillow imports in your terminal but fails inside MiniMax Code, the agent is resolving a different `python3` — tell the agent which interpreter path to use.
+On Windows, replace `python3` with `python` in both commands above.
+
+- **If pip reports `externally-managed-environment`** (e.g., Homebrew Python protected by PEP 668): create a virtual environment with `python3 -m venv <dir>` and `pip install Pillow` inside it, then put that environment's `bin` directory (on Windows: `Scripts`) on the agent's `PATH`, or switch to a python.org installer build. Stage 3 tries `python3` first and falls back to `python` whenever `--init` fails (cannot start, no Pillow, and so on).
+- **Multiple Python interpreters**: macOS often has both `/usr/bin/python3` and Homebrew/python.org builds; Windows usually only has `python`. If Pillow imports in your terminal but fails inside MiniMax Code, the agent is resolving a different interpreter — tell the agent which interpreter path to use.
 
 ### Step 4: One-line readiness self-check (optional)
 
-Send this to the agent in a desktop conversation on your Mac — it checks the MCode plugin, the Chrome connection, and Pillow without generating any image:
+Send this to the agent in a desktop conversation — it checks the MCode plugin, the Chrome connection, and Pillow without generating any image:
 
-> "Check that the official MiniMax Code plugin 「浏览器扩展」 (`mcode-browser`) is installed and enabled, that my Chrome MiniMax Code extension is connected, and that `python3 -c 'import PIL'` works. Only check readiness — do not generate any image."
+> "Check that the official MiniMax Code plugin 「浏览器扩展」 (`mcode-browser`) is installed and enabled, that my Chrome MiniMax Code extension is connected, and that `python3 -c 'import PIL'` (on Windows: `python -c "import PIL"`) works. Only check readiness — do not generate any image."
 
 ## Install this plugin (Gemini image)
 
@@ -87,7 +89,7 @@ Make sure Steps 1–2 above (the「浏览器扩展」plugin and connected Chrome
 
 - **Option 1 · Import from Git repository**: In MiniMax Code, go to Plugin Marketplace →「创建」(Create) →「从 Git 仓库导入」(Import from Git repository), and paste `https://github.com/yujuntea/mcode-gemini-image-plugin` (the plugin package is at the repository root).
 - **Option 2 · Install from local folder**: Clone or download this repository, then copy the folder containing `.minimax-plugin/plugin.json` to `~/.minimax/plugins/gemini-image/` so that the manifest lands at `~/.minimax/plugins/gemini-image/.minimax-plugin/plugin.json` (do not nest an extra directory level). MiniMax Code scans and enables it by default (source shows as local/personal). If the `gemini-image:gemini-image` skill does not appear in your current conversation right away, open a new conversation or check that `gemini-image` is enabled in the plugin management panel.
-- Once imported or copied locally in the desktop client, this plugin is enabled by default with no extra toggle. It works only in macOS desktop local sessions, with no App connection or API key setup needed.
+- Once imported or copied locally in the desktop client, this plugin is enabled by default with no extra toggle. It works only in desktop local sessions (macOS / Linux / Windows; only macOS has been verified end to end), with no App connection or API key setup needed.
 
 ## How it works
 

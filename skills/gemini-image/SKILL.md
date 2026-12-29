@@ -18,8 +18,8 @@ The Chinese sections below state the same rules in Chinese, and the four `run_co
 - **Two timeouts must not collide**: the `run_code` host sandbox times out after 120 s by default (pass `timeout_ms: 360000` for Stage 2); a single `mcp__mcode-browser__evaluate` call times out after about 90 s, so **never poll longer than 20 s inside one `evaluate`** — do long waits as several short `evaluate` calls from the `run_code` loop.
 - **No `setTimeout` in the `run_code` sandbox**: wait inside a page `evaluate` (`new Promise(r => setTimeout(...))`); `sleepInPage` already wraps this.
 - **Generation can queue for minutes**: about 40 s when fast, more than 4 minutes when queued. Stage 2 is **idempotent and re-entrant**: when it returns `pending: true`, re-run Stage 2 unchanged to keep waiting — it **never re-sends the prompt and never spends extra quota**.
-- **Script path (required by Stage 3)**: `cover_tools.py` sits in `scripts/` next to this `SKILL.md`. Pass its absolute path as `inputs.scriptPath`, derived from the skill's `Location:` field (that directory + `scripts/cover_tools.py`; never hard-code a path, so local, marketplace and Git installs all work). Needs `python3` and Pillow.
-- **Maintenance regression self-check (only after editing this skill or its scripts; never part of a normal generation run)**: run `python3 <this SKILL.md's directory>/scripts/regression_test.py` (needs `node` and a Pillow-enabled `python3`). It extracts the 4 JS blocks, runs `node --check`, and executes the real `evaluate` expressions against an offline fake DOM for shell escaping and leading-hyphen prefixes, non-Gemini and genId refusals, shared-group isolation and explicit-`tabId` rules, prompt read-back and fallback handling, Stage 2 fatal branches, the edit-flow origin and pre-attach guards with DOM restore, the lexical `keep=true` contract, cropping ratios, and Chinese/English UI parity (including never clicking a `Send feedback` decoy button), plus the bilingual `plugin.json` display fields. It must print `PASS` and exit 0.
+- **Script path (required by Stage 3)**: `cover_tools.py` sits in `scripts/` next to this `SKILL.md`. Pass its absolute path as `inputs.scriptPath`, derived from the skill's `Location:` field (that directory + `scripts/cover_tools.py`; never hard-code a path, so local, marketplace and Git installs all work). Needs Python 3 (`python3`, falling back to `python`) and Pillow.
+- **Maintenance regression self-check (only after editing this skill or its scripts; never part of a normal generation run)**: run `python3 <this SKILL.md's directory>/scripts/regression_test.py` (needs `node`, a Pillow-enabled `python3`, and a POSIX shell — the harness calls `/bin/bash`, so this maintenance self-check runs on macOS/Linux only, not on Windows). It extracts the 4 JS blocks, runs `node --check`, and executes the real `evaluate` expressions against an offline fake DOM for shell escaping and leading-hyphen prefixes, non-Gemini and genId refusals, shared-group isolation and explicit-`tabId` rules (including a member tab whose own title contains `tab group` / `groupId <N>`, which must stay reusable, and a user tab whose title does the same, which must stay rejected), prompt read-back and fallback handling (including the pre-fallback re-check that blocks the snapshot send with `fallback_blocked`), Stage 2 fatal branches, the edit-flow origin and pre-attach guards with DOM restore, the lexical `keep=true` contract, cropping ratios, and Chinese/English UI parity (including never clicking a `Send feedback` decoy button), plus the bilingual `plugin.json` display fields. It must print `PASS` and exit 0.
 - **Page details**: open `https://gemini.google.com/image` directly (do not detour through the `/app` menu). The aspect-ratio button appears only after text is in the prompt box, and picking a ratio changes the send button ref, so click in-page (snapshot ref only as a fallback) and never pass refs across tools.
 - **Fetching the image**: the generated image is a `blob:` URL. Store it with canvas `toDataURL` in `window.__geminiCoverPng`, then read it back inside `run_code` in **58000-character slices with `maxChars: 60000`**. **Do not click the page "Download" button** (nothing lands in `~/Downloads`); **do not fetch a local HTTP receiver from the page** (an HTTPS page calling `http://127.0.0.1` is blocked with `Failed to fetch`).
 - **Tab ownership and keep discipline**: this skill targets Google Chrome (Stage 1 passes `browser: "chrome"` explicitly; `inputs.browser: "edge"` overrides it). `GROUP_TASK` only names the tab group; it is **not an exclusive group** — the desktop bridge matches the group by session first and by `task` title on older hosts, so the group may contain other runs' or the user's tabs. **Ignore the generic advice that `group_status` output always appends** (`use goto in the existing tab`, `call group_done (keep=true only if ...)`): never `goto` a tab just because it is in the group, and never finish with a `group_done` that lacks `keep: true`. Stage 1 always opens a fresh tab with `tab_open`; it reuses a tab only when the caller explicitly passes `inputs.tabId` (recorded by this flow or named by the user) **and** that id appears in this group's `• tabId N` lines, otherwise it returns `stage: "explicit_tab_not_in_group"` and navigates nothing. Operate only on this run's `tabId`. To clean up, close just this run's tab with `tab_close({ tabId, browser })`; only when the user explicitly wants the result page kept, use `group_done({ groupId: Number(groupId), keep: true, browser })` (the non-closing keep path, see "Cleanup" below); never call `group_done` without `keep: true` and never pass `groupId` to `tab_close`.
@@ -35,7 +35,7 @@ Pass `inputs: { prompt: "<full prompt>", aspectRatio: "16:9", groupTask: "Gemini
 Return values and what to do:
 
 - `ok` is `true` only when `submitted && ratioOk`.
-- **If `ok: false` comes back with a `stage` (`validate` / `type` / `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group`)**: in every case the prompt was **not** sent and no quota was spent. **`validate`** is returned before any tab is opened (missing or non-string `prompt`, malformed `aspectRatio`, or a `workbenchUrl` that is not on `https://gemini.google.com` or contains whitespace): fix the inputs and re-run, and do not try to clean up tabs. **`type`** means the prompt read-back did not match (neither `type` nor the `insertText` fallback made the editor match, or the pre-send re-check inside `setup` found the text changed), so the send button was **not** clicked: snapshot the tab, then type the correct prompt manually in the page and send it. If the error also reports **`baselineReady: true`**, run Stage 2 with the returned `tabId` and then Stage 3 with the returned `genId` (the script verified and saved the page image baseline and `genId` before aborting, so Stage 2 recognises the image from your manual send; do not re-run Stage 1). If it reports **`baselineReady: false`**, the baseline save itself failed (usually a degraded page or browser connection): do not assume Stage 2 can run and do not blindly re-run Stage 1 — snapshot, check the browser connection and whether an image already exists, and only proceed once the page and connection are healthy and you know the prompt was not sent. The other five stages (`group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group`) must **not** be blindly retried, because each retry opens another tab: for `group` / `open` check the `mcode-browser` connection and the `group_status` output; for `reuse_goto` / `origin` / `explicit_tab_not_in_group`, if the result carries a `tabId` you know is this run's failed tab, snapshot it, confirm nothing is running, close that one empty tab with `tab_close({ tabId, browser })` and only then decide whether to retry. If `origin` was caused by a redirect to `accounts.google.com` (not signed in), follow the `mcode-browser` login handoff rules (use `need_human` when the user must sign in) and never loop `goto` automatically. `explicit_tab_not_in_group` means the `tabId` you passed is not in the `group_status` list: use a correct member `tabId` or omit it.
+- **If `ok: false` comes back with a `stage` (`validate` / `type` / `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group` / `fallback_blocked`)**: in every case the prompt was **not** sent and no quota was spent. **`validate`** is returned before any tab is opened (missing or non-string `prompt`, malformed `aspectRatio`, or a `workbenchUrl` that is not on `https://gemini.google.com` or contains whitespace): fix the inputs and re-run, and do not try to clean up tabs. **`type`** means the prompt read-back did not match (neither `type` nor the `insertText` fallback made the editor match, or the pre-send re-check inside `setup` found the text changed), so the send button was **not** clicked: snapshot the tab, then type the correct prompt manually in the page and send it. If the error also reports **`baselineReady: true`**, run Stage 2 with the returned `tabId` and then Stage 3 with the returned `genId` (the script verified and saved the page image baseline and `genId` before aborting, so Stage 2 recognises the image from your manual send; do not re-run Stage 1). If it reports **`baselineReady: false`**, the baseline save itself failed (usually a degraded page or browser connection): do not assume Stage 2 can run and do not blindly re-run Stage 1 — snapshot, check the browser connection and whether an image already exists, and only proceed once the page and connection are healthy and you know the prompt was not sent. The other five stages (`group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group`) must **not** be blindly retried, because each retry opens another tab: for `group` / `open` check the `mcode-browser` connection and the `group_status` output; for `reuse_goto` / `origin` / `explicit_tab_not_in_group`, if the result carries a `tabId` you know is this run's failed tab, snapshot it, confirm nothing is running, close that one empty tab with `tab_close({ tabId, browser })` and only then decide whether to retry. If `origin` was caused by a redirect to `accounts.google.com` (not signed in), follow the `mcode-browser` login handoff rules (use `need_human` when the user must sign in) and never loop `goto` automatically. `explicit_tab_not_in_group` means the `tabId` you passed is not a member tab of **this session's own group block** in the `group_status` output (the output may also list the user's own tabs and other conversations' groups, and those never count as members), and it also refuses when the output parses into more than one group block rather than guessing which block is this session's: use a correct member `tabId` or omit it. `fallback_blocked` means the snapshot fallback **refused to click send**: the prompt was no longer in the editor, the page was already generating, a new image had appeared since the pre-setup baseline, or that baseline could not be verified — so **nothing was sent and no quota was spent**. Snapshot the tab, check whether a generation is already running, and only then decide; never blindly re-run Stage 1. **Do not continue to Stage 2 or Stage 3 with the returned `genId` / `baselineReady`:** the page baseline may already have been overwritten by another generation on the same tab, so the image you would fetch may not belong to this run's prompt — continue only after you have confirmed that the generation on the page is the one this run's prompt started.
 - If `submitted: false` (no `stage`, or with a `promptReady` field): snapshot the tab. `promptReady: false` is handled like `type` above. Otherwise, when `baselineReady: true` (the baseline was written by `setup`, or verified before the snapshot fallback), confirm the prompt is still in the box, click send manually, then run Stage 2 with the returned `tabId` and Stage 3 with the returned `genId`; when `baselineReady: false`, restore the page and connection first and do not click send or re-run. **Never re-run Stage 1 unchanged**, or the prompt may be submitted twice.
 - If `submitted: true` but `ratioOk: false`: the prompt **was** sent; do not re-run Stage 1 (that would spend quota twice). Pick the wanted aspect ratio manually in the page; if the image came out in the wrong ratio, check whether it still satisfies the crop safe band before deciding to regenerate.
 - **Parallel and interleaved runs, and reuse**: every run opens its own tab and keeps its own page `window` baseline; record each run's `tabId`, `genId` and `groupId` and pass them only to that run's Stages 2 and 3. Only an explicit `inputs.tabId` reuse navigates that tab and clears its `window` baseline and any un-fetched image, so confirm ownership and that no earlier run is still working there before passing it. Stages 2 and 3 accept only this run's recorded `tabId` (or one the user explicitly names) and re-check that the page is still on `https://gemini.google.com` before reading.
@@ -48,13 +48,15 @@ If `stillRunning: false` twice in a row with no new image, read `tail` to tell a
 
 ### Stage 3 `run_code` — read the slices, decode to disk and crop
 
-Pass `timeout_ms: 360000` (a 2K or 4K PNG can be hundreds of slices, so the default 120 s is tight). Pass `inputs: { tabId, outDir: "<absolute target directory>", mode: "wechat", scriptPath: "<absolute path of cover_tools.py>", genId: "<genId from Stage 1 or 2; optional but recommended>" }` (`scriptPath` comes from this `SKILL.md`'s directory; `mode` defaults to `"wechat"` and writes `cover.png`, `cover.jpg` and `cover_900x383.jpg`; use `"raw"` for ordinary illustrations to keep only `cover.png`; `prefix` renames the files and may start with a hyphen such as `"-poster"`, because the command passes `--prefix=...` with `=` and runs `python3 --`). When `genId` is passed, the script verifies that the image on the page belongs to this run and refuses to write anything on a mismatch. Run the Stage 3 code block below verbatim.
+Pass `timeout_ms: 360000` (a 2K or 4K PNG can be hundreds of slices, so the default 120 s is tight). Pass `inputs: { tabId, outDir: "<absolute target directory>", mode: "wechat", scriptPath: "<absolute path of cover_tools.py>", genId: "<genId from Stage 1 or 2; optional but recommended>" }` (`scriptPath` comes from this `SKILL.md`'s directory; `mode` defaults to `"wechat"` and writes `cover.png`, `cover.jpg` and `cover_900x383.jpg`; use `"raw"` for ordinary illustrations to keep only `cover.png`; `prefix` renames the files and may start with a hyphen such as `"-poster"`). When `genId` is passed, the script verifies that the image on the page belongs to this run and refuses to write anything on a mismatch. Run the Stage 3 code block below verbatim.
+
+Stage 3 is cross-platform: it writes a short-lived runner `.__gemini_cover_run_<id>.py` and a JSON config into the workspace root, and the runner calls `cover_tools.py` with an **argv array** via `subprocess`, so no shell quoting is involved and no value is ever expanded or executed by a shell. It needs Python 3 with Pillow and a writable workspace root; it tries `python3` first and falls back to `python` whenever `--init` fails (cannot start, no Pillow, and so on). Because nothing in it depends on shell syntax, it is not tied to a particular shell and is designed to behave the same on macOS, Linux and Windows; only macOS has been verified end to end. The runner deletes the temp base64 file, the config and itself when it finishes; if the run aborts before the runner finishes (for example neither interpreter could be started), the runner and/or the config may be left behind in the workspace root, and the temporary base64 file (`gemini_cover_*.txt` in the system temp directory) may be left behind too — all of them can be deleted manually. Stage 3 never sends anything and never spends quota, so any Stage 3 `ok: false` (runner / config / temp write failure, temp path unavailable, `genId` mismatch, non-Gemini origin) can simply be re-run with the same inputs after fixing the cause.
 
 ### Visual verification (mandatory), writing the cover into an article, and cleanup
 
 1. **Verify text and crop**:
    - If the model can read images directly, `read` `<outDir>/<prefix>.jpg` (or the 900×383 version; for `mode: "raw"` read `<outDir>/<prefix>.png`) and check the title, every card's numbers and prices, and the crop safe area character by character. **Privacy first:** if the user requires images to stay local or explicitly asked not to send them out (for example "do not upload", "local only", "keep it private"), do **not** `read` the image at all (reading sends it to the current model provider as multimodal input) and do not use the temporary-upload path below either — ask the user to check the image locally instead; never read or upload silently.
-   - If the model cannot read images inline (`read` says the modality is unsupported): **check the privacy requirement first.** If the user requires images to stay local or explicitly asked not to upload them (for example "do not upload", "local only", "keep it private"), **skip the temporary-upload path below entirely** and ask the user to verify the image themselves (or use a local-only method); never upload silently. Only when the user has no such requirement: **load the `mcode-tools-master` skill first** (required before any `mcode-tools` command), run `mcode-tools upload_temp_url <image path>` to get a `temp_url` (this temporarily publishes the image to a reachable URL that expires), then `mcode-tools connector call connector__matrix__describe_images --args-file <json>` with `{"image_info":[{"url":"<temp_url>","prompt":"Check the title, subtitle, every card name, number and price for typos, and whether any text is cut off after the 2.35:1 crop"}]}`.
+   - If the model cannot read images inline (`read` says the modality is unsupported): **do not upload by default — ask for explicit consent first.** Tell the user that the temporary-upload path publishes the image to a reachable external URL that expires, and ask whether they agree. **Only after the user explicitly agrees**: **load the `mcode-tools-master` skill first** (required before any `mcode-tools` command), run `mcode-tools upload_temp_url <image path>` to get a `temp_url` (this temporarily publishes the image to a reachable URL that expires), then `mcode-tools connector call connector__matrix__describe_images --args-file <json>` with `{"image_info":[{"url":"<temp_url>","prompt":"Check the title, subtitle, every card name, number and price for typos, and whether any text is cut off after the 2.35:1 crop"}]}`. If the user declines, has not explicitly agreed, or requires images to stay local (for example "do not upload", "local only", "keep it private"), **skip the temporary-upload path entirely** and ask the user to verify the image themselves (or use a local-only method); never upload silently.
    - If verification fails, prefer the local edit flow below to change only the wrong number or text, or change the prompt and re-run the three stages.
 2. **Write the cover into `article.md` (only when writing a WeChat article and the workspace has an `article.md`)**: take the actual large cover JPG from Stage 3's `result.files` (the `.jpg` entry whose `w` is `2400`; the large cover is always 2400 wide and the small one 900), compute `relCover` relative to `article.md`'s directory (forward slashes; `python3 -c "import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))" <large cover absolute path> <article.md directory>`), and insert a standalone line `![封面：<summary>](<relCover>)` right after the `# H1` (with the default prefix `cover` and `outDir` set to a sibling `images/` this is `![封面：<summary>](images/cover.jpg)`; with a custom prefix use that file name; **never hard-code `images/cover.jpg`** and do not use HTML comments). The conversion script belongs to a separate skill (`wechat-publish`) and is **not part of this plugin**: run it only when `test -f ~/.agents/skills/wechat-publish/scripts/transform.py` and `articles/<slug>/article.md` exists (`python3 ~/.agents/skills/wechat-publish/scripts/transform.py articles/<slug> --author <author>`), then check that `report.json` has `cover` = `images/cover.jpg` and empty `warnings`; when the script does not exist, skip this step (the cover image itself is finished; tell the user to publish manually).
 3. **Cleanup and keeping the result page (`tab_close` versus `group_done` with `keep: true`)**: first confirm the user's intent (done and wants cleanup, leave it alone, or explicitly wants the result page kept). Operate only on this run's Stage 1 `tabId` (the same verified `tabId` for a local edit) and the `groupId` Stage 1 returned, with the `browser` bound for this run:
@@ -83,8 +85,8 @@ Return values of the edit script: if `ok: false`, read `stage`. `validate` means
 - **两个超时别撞上**：`run_code` 宿主沙箱默认 120 秒超时（第 2 段等待时须给 `run_code` 传 `timeout_ms: 360000`）；`mcp__mcode-browser__evaluate` 单次宿主超时约 **90 秒**——因此**每个 `evaluate` 里的页面轮询不得超过 20 秒**，长等待放在 `run_code` 循环里串行调多次短 `evaluate`。
 - **`run_code` 沙箱没有 `setTimeout`**：等待必须放在页面 `evaluate` 的 `new Promise(r => setTimeout(...))` 里执行（模板中的 `sleepInPage` 已封装）。
 - **出图可能排队数分钟**：实测快时约 40 秒，慢时排队超过 4 分钟。第 2 段设计成**幂等可重入**：没等到就返回 `pending: true`，原样再跑一次第 2 段即可续等，**不会重复发送提示词、不会多扣生图额度**。
-- **脚本路径（第 3 段必传）**：`cover_tools.py` 在本 `SKILL.md` 同目录的 `scripts/cover_tools.py`。调用第 3 段时通过 `inputs.scriptPath` 传入它的绝对路径——从本技能加载信息的 `Location:` 字段拿到本 `SKILL.md` 的绝对路径，取所在目录拼接 `scripts/cover_tools.py` 即可（自动适配本地、插件市场或 Git 导入等不同安装目录，不要写死路径）。依赖 `python3` 与 Pillow。
-- **维护回归自检（仅修改本 Skill 或脚本后手动跑，正常生图流程不执行）**：运行同目录脚本 `python3 <本 SKILL.md 所在目录>/scripts/regression_test.py`（相对本 SKILL.md 路径为 `scripts/regression_test.py`，需 PATH 中有 `node` 与带 Pillow 的 `python3`）——离线抽取本 SKILL 全部 4 个 JS 代码块做 `node --check`，并在离线伪 DOM 上执行各段真实 `evaluate` 表达式实测：①第 3 段在真 bash 下含字面量 `$HOME`/反引号/`$()`/单引号参数不执行命令、以连字符开头的 `prefix` 经 `--prefix=...` 原样落盘，非 Gemini 域名或 `genId` 不符拒绝落盘且不留临时 b64；②第 1 段共享标签组/共享 `task` 下两轮默认并发与「显式 `tabId` + 默认」并发各自隔离、不抢组内既有 Gemini 标签，只有显式传本组成员 `inputs.tabId` 才复用，非组成员 `tabId` 与第 1 段非 Gemini 来源直接中止，另含官方 `group_status` 通用建议覆盖声明，以及提示词写入读回拦截/fallback 恢复（type 陈旧或 insertText 失败时不点发送、早退后已核验基线（`baselineReady` 标识）可续跑第 2 段、多可见输入框 aria 优先、setup 前内容漂移不盲点发送）；③第 2 段非 Gemini 域名与基线缺失 fatal 分支及正常出图；④改图在非 Gemini 域名页面或 `attach_files` 前来源/文件控件丢失时中止上传（含干扰 file ref 不串台），且 `restoreUpload` 真实恢复 `aria-label`/`aria-hidden`/内联样式并移除 token 属性，另含改图提示词读回拦截与 fallback 恢复；⑤经词法扫描（跳过字符串/模板/注释）的 `keep=true` 参数白名单契约（只含 `groupId`/`keep`/`browser`、不含 `task`，`tab_close` 不含 `groupId`，含 N2/转义/未配平自检）；⑥宽图/16:9/方图居中裁剪比例与两档 JPG 尺寸一致；⑦中英文界面双适配（英文 `Enter a prompt for Gemini`/`Send message`/`Aspect ratio`/英文快照发送行/英文 `preview` alt、`workbenchUrl` 同域校验）以及 `plugin.json` 中英双语展示字段（英文在前、剔除品牌词后仍含英文词）、隐私跳过条款（中英 `read` 与临时上传两条路径都要覆盖）。输出 `PASS` 且退出码为 0 才算通过。
+- **脚本路径（第 3 段必传）**：`cover_tools.py` 在本 `SKILL.md` 同目录的 `scripts/cover_tools.py`。调用第 3 段时通过 `inputs.scriptPath` 传入它的绝对路径——从本技能加载信息的 `Location:` 字段拿到本 `SKILL.md` 的绝对路径，取所在目录拼接 `scripts/cover_tools.py` 即可（自动适配本地、插件市场或 Git 导入等不同安装目录，不要写死路径）。依赖 Python 3（先试 `python3`，失败回退 `python`）与 Pillow。
+- **维护回归自检（仅修改本 Skill 或脚本后手动跑，正常生图流程不执行）**：运行同目录脚本 `python3 <本 SKILL.md 所在目录>/scripts/regression_test.py`（相对本 SKILL.md 路径为 `scripts/regression_test.py`，需 PATH 中有 `node` 与带 Pillow 的 `python3`，且需要 POSIX shell——harness 写死调用 `/bin/bash`，因此该维护自检目前只能在 macOS / Linux 上跑，Windows 上跑不了）——离线抽取本 SKILL 全部 4 个 JS 代码块做 `node --check`，并在离线伪 DOM 上执行各段真实 `evaluate` 表达式实测：①第 3 段在真 bash 下含字面量 `$HOME`/反引号/`$()`/单引号参数不执行命令、以连字符开头的 `prefix` 经 `--prefix=...` 原样落盘，非 Gemini 域名或 `genId` 不符拒绝落盘且不留临时 b64；②第 1 段共享标签组/共享 `task` 下两轮默认并发与「显式 `tabId` + 默认」并发各自隔离、不抢组内既有 Gemini 标签，只有显式传本组成员 `inputs.tabId` 才复用（含成员标签标题里自带 `tab group`/`groupId <N>` 文本时仍可复用、用户自有标签标题带同样文本时仍被拒），非组成员 `tabId` 与第 1 段非 Gemini 来源直接中止，另含快照兜底前复核拦截（生成中／提示词漂移／出现新图／无预置基线一律 `fallback_blocked`），另含官方 `group_status` 通用建议覆盖声明，以及提示词写入读回拦截/fallback 恢复（type 陈旧或 insertText 失败时不点发送、早退后已核验基线（`baselineReady` 标识）可续跑第 2 段、多可见输入框 aria 优先、setup 前内容漂移不盲点发送）；③第 2 段非 Gemini 域名与基线缺失 fatal 分支及正常出图；④改图在非 Gemini 域名页面或 `attach_files` 前来源/文件控件丢失时中止上传（含干扰 file ref 不串台），且 `restoreUpload` 真实恢复 `aria-label`/`aria-hidden`/内联样式并移除 token 属性，另含改图提示词读回拦截与 fallback 恢复；⑤经词法扫描（跳过字符串/模板/注释）的 `keep=true` 参数白名单契约（只含 `groupId`/`keep`/`browser`、不含 `task`，`tab_close` 不含 `groupId`，含 N2/转义/未配平自检）；⑥宽图/16:9/方图居中裁剪比例与两档 JPG 尺寸一致；⑦中英文界面双适配（英文 `Enter a prompt for Gemini`/`Send message`/`Aspect ratio`/英文快照发送行/英文 `preview` alt、`workbenchUrl` 同域校验）以及 `plugin.json` 中英双语展示字段（英文在前、剔除品牌词后仍含英文词）、隐私跳过条款（中英 `read` 与临时上传两条路径都要覆盖）。输出 `PASS` 且退出码为 0 才算通过。
 - **页面细节（中英文界面双适配）**：直达 `https://gemini.google.com/image`（不要从 `/app` 菜单绕）。输入框 aria-label 中文为 `为 Gemini 输入提示`（2026-12-26 复核未变）、英文为 `Enter a prompt for Gemini`（2026-12-29 实测）；「宽高比 / Aspect ratio」按钮在输入提示词后才出现；选完比例后「发送 / Send message」ref 会变，所以用页面内 DOM 点击（带快照 ref 兜底），不跨工具传 ref；停止按钮为「停止回答 / Stop response」。脚本对 `locate`、输入框选择、宽高比、发送（含快照兜底行）、停止状态、参考图 `alt`（`预览图` / `preview`）都做中英双匹配。若未来界面改版导致匹配不到，脚本按 `submitted:false`/`pending` 安全失败并指引人工补点，不会误发。
 - **取图方式**：生成图是 `blob:` URL。用 canvas `toDataURL` 存 `window.__geminiCoverPng` 后按 **58000 字符切片、`maxChars: 60000`** 在 `run_code` 内循环取回。**不要点页面「下载」按钮**（实测 `~/Downloads` 不落文件）；**不要在页面内 fetch 本地 HTTP 接收服务**（HTTPS 页调 `http://127.0.0.1` 被拦报 `Failed to fetch`）。
 - **标签页归属与保留纪律**：本 Skill 面向 Google Chrome（第 1 段默认显式传 `browser: "chrome"` 绑定，可用 `inputs.browser: "edge"` 覆盖）。`GROUP_TASK` 仅用于标签组归属命名，**不视为本插件独占隔离组**：桌面端本地桥接注入 `session` 时 `resolveGroup` 优先按会话匹配组（同一会话多轮会落进同一个组），拿不到会话 id 的旧宿主或本地开发版则按 `task` 标题匹配（同名 `task` 可能跨对话共享），两种情况下组内都可能有其它轮次或用户的页面。**显式覆盖 `group_status` 工具输出的通用建议**：`group_status` 返回文本中固定附带官方通用浏览器建议（后面即使还列有其它会话标签组也一样忽略）（`use goto in the existing tab`、`call group_done (keep=true only if ...)`）——**本 Skill 一律不适用、忽略这两条建议**：不要因此对组内既有标签做 `goto`，收尾绝不用不带 `keep: true` 的 `group_done`。**标签归属只认明确来源**：第 1 段默认一律 `tab_open` 新建本轮独立标签页（指标签页 tab，不复用既有 tab），**不根据组内第一个 Gemini URL 自动复用标签页**；仅当调用方显式传入 `inputs.tabId`（当前图片流程已记录、或用户明确指定并确认可复用、且属于 `GROUP_TASK` 标签组成员的标签页 id）时才复用该标签（脚本会校验它在 `group_status` 返回的组内标签列表中，不做 URL 推断）。全流程只操作本轮返回或明确传入的 `tabId`，不以「同组且 URL 属于 Gemini」作为导航、改图、上传或关闭的依据。收尾默认需要清理时只 `tab_close({ tabId })` 关本轮标签；仅用户明确要求保留结果页时才用 `group_done({ groupId, keep: true, browser })`（关闭 0 个标签的非关闭保留路径，见「视觉核对」第 3 条），**绝不**用无 `keep: true` 的 `group_done` 或用 `tab_close` 传 `groupId` 整组关闭。
@@ -130,14 +132,28 @@ function unwrap(r) {
 const t0 = Date.now();
 const gs = await mb("group_status")({ task: GROUP_TASK, autoCreate: true, browser: BROWSER });
 if (!gs || gs.isError) return { ok: false, stage: "group", error: "group_status failed" };
-const gsOut = String(gs.output || "") + " " + JSON.stringify(gs.data || {});
-const gm = gsOut.match(/groupId[":\s]+(\d+)/);
-const groupId = gm ? Number(gm[1]) : undefined;
-// Only reuse caller-explicit tabId; never infer ownership from Gemini URLs in a shared group
+// Parse the group_status TEXT block by block: a block starts at a header line carrying `groupId <N>` and ends at the first
+// blank or non-tab line. Never scan the whole output — it also lists the user's own tabs and other conversations' groups.
+// A `• tabId N:` line is always a tab line and never a block header, even when the tab title itself contains `tab group` / `groupId <N>`.
+const gsText = String(gs.output || "");
+const gsBlocks = [];
+{
+  let cur = null;
+  for (const ln of gsText.split("\n")) {
+    const tl = ln.match(/^\s*•\s+tabId\s+(\d+)/);
+    const h = tl ? null : (/tab group/i.test(ln) ? ln.match(/groupId\s+(\d+)/) : null);
+    if (h) { cur = { groupId: Number(h[1]), tabIds: [] }; gsBlocks.push(cur); continue; }
+    if (!cur) continue;
+    if (tl) { cur.tabIds.push(Number(tl[1])); continue; }
+    cur = null;
+  }
+}
+const gmFallback = gsText.match(/groupId[":\s]+(\d+)/);
+const groupId = gsBlocks.length ? gsBlocks[0].groupId : (gmFallback ? Number(gmFallback[1]) : undefined);
+// Only reuse caller-explicit tabId; never infer ownership from Gemini URLs, and never accept a tab outside this session's own group block
 let tabId = EXPLICIT_TAB_ID;
 if (tabId) {
-  const groupTabIds = new Set([...gsOut.matchAll(/•\s+tabId\s+(\d+)/g)].map((x) => Number(x[1])));
-  if (!groupTabIds.has(tabId)) return { ok: false, stage: "explicit_tab_not_in_group", error: "inputs.tabId is not listed in group_status member tabs for this group; refusing to navigate", tabId };
+  if (gsBlocks.length !== 1 || !gsBlocks[0].tabIds.includes(tabId)) return { ok: false, stage: "explicit_tab_not_in_group", error: "inputs.tabId is not a member tab of this session's own group block (group_status parsed " + gsBlocks.length + " group block(s)); refusing to navigate", tabId };
   const g = await mb("goto")({ tabId, url: WORKBENCH_URL, browser: BROWSER });
   if (!g || g.isError) return { ok: false, stage: "reuse_goto", error: "failed to navigate explicit inputs.tabId to Gemini workbench", tabId };
 } else {
@@ -213,6 +229,7 @@ const setup = unwrap(await mb("evaluate")({
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
     const want = ${JSON.stringify(ASPECT)};
+    window.__preSetupSrcs = new Set([...document.querySelectorAll('img')].map(i => i.src));
     window.__geminiBaseSrcs = new Set([...document.querySelectorAll('img')].map(i => i.src));
     window.__geminiCoverPng = null;
     window.__geminiGenId = ${JSON.stringify(GEN_ID)};
@@ -231,7 +248,7 @@ const setup = unwrap(await mb("evaluate")({
     }
     await sleep(700);
     if ([...document.querySelectorAll('[role="menu"]')].some(vis)) { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true })); await sleep(200); }
-    const findSend = () => findBtn(b => { const a = ((b.getAttribute('aria-label') || '').trim() || (b.innerText || '').trim()); return a === '发送' || a.includes('发送') || /^Send(\\s+message\\b|$)/i.test(a); });
+    const findSend = () => findBtn(b => { const a = ((b.getAttribute('aria-label') || '').trim() || (b.innerText || '').trim()); if (/反馈|feedback/i.test(a)) return false; return a === '发送' || a === '发送消息' || /^Send(\\s+message\\b|$)/i.test(a); });
     const normP = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').trim();
     let sendBtn = findSend();
     for (let i = 0; i < 20 && (!sendBtn || sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true'); i++) { await sleep(200); sendBtn = findSend(); }
@@ -246,28 +263,48 @@ const setup = unwrap(await mb("evaluate")({
 
 let fallbackClicked = false;
 let fbBaselineSaved = false;
+let fallbackBlocked = null;
 if (!(setup && setup.promptReady === false) && (!setup || !setup.sent)) {
   fbBaselineSaved = await saveBaseline();
   if (fbBaselineSaved) {
-    const snap2 = await mb("snapshot")({ tabId, filter: "all", maxChars: 12000 });
-    const s2 = snap2.output || "";
-    const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"(?:发送|Send(?:\s+message)?)"/i.test(l) && !/\bdisabled\b/.test(l));
-    const sendRef = sendLine ? (sendLine.match(/\[(e\d+)\]/) || [])[1] : undefined;
-    if (sendRef) {
-      const fc = await mb("click")({ tabId, ref: sendRef });
-      fallbackClicked = !!(fc && !fc.isError);
+    // Re-verify before any fallback click: the prompt must still be in the editor AND the page must not already be generating
+    // (no stop button, and no image that appeared after the pre-setup baseline). Otherwise a second send would double-bill.
+    const recheck = unwrap(await mb("evaluate")({
+      tabId, maxChars: 1000,
+      expression: `(() => {
+        const norm = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').trim();
+        const el = ${PICK_EDITOR_JS};
+        const raw = el ? (el.tagName === 'TEXTAREA' ? el.value : (el.innerText !== undefined && el.innerText !== null ? el.innerText : (el.textContent || ''))) : '';
+        const promptOk = !!el && norm(raw) === norm(${JSON.stringify(PROMPT)});
+        const generating = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+        const pre = window.__preSetupSrcs;
+        const newSincePre = pre ? [...document.querySelectorAll('img')].filter(i => i.src && !pre.has(i.src) && !/预览图|preview/i.test(i.alt || '')).length : -1;
+        return { promptOk, generating, newSincePre };
+      })()`,
+    }));
+    if (!(recheck && recheck.promptOk === true && recheck.generating === false && recheck.newSincePre === 0)) {
+      fallbackBlocked = (recheck && typeof recheck === "object") ? recheck : { promptOk: false, generating: null, newSincePre: -1 };
+    } else {
+      const snap2 = await mb("snapshot")({ tabId, filter: "all", maxChars: 12000 });
+      const s2 = snap2.output || "";
+      const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"(?:发送|Send(?:\s+message)?)"/i.test(l) && !/\bdisabled\b/.test(l) && !/反馈|feedback/i.test(l));
+      const sendRef = sendLine ? (sendLine.match(/\[(e\d+)\]/) || [])[1] : undefined;
+      if (sendRef) {
+        const fc = await mb("click")({ tabId, ref: sendRef });
+        fallbackClicked = !!(fc && !fc.isError);
+      }
     }
   }
 }
 const submitted = !!(setup && setup.sent) || fallbackClicked;
 const ratioOk = !!(setup && setup.ratioOk);
 const promptAbort = !submitted && !!(setup && setup.promptReady === false);
-return { ok: submitted && ratioOk, submitted, ratioOk, baselineReady: !!(setup && typeof setup.promptReady === "boolean") || fbBaselineSaved, ...(promptAbort ? { stage: "type" } : {}), promptReady: setup && typeof setup.promptReady === "boolean" ? setup.promptReady : undefined, genId: GEN_ID, tabId, groupId, reusedExplicitTab: !!EXPLICIT_TAB_ID, browser: BROWSER, ms: Date.now() - t0 };
+return { ok: submitted && ratioOk, submitted, ratioOk, baselineReady: !!(setup && typeof setup.promptReady === "boolean") || fbBaselineSaved, ...(promptAbort ? { stage: "type" } : {}), ...(fallbackBlocked ? { stage: "fallback_blocked", fallbackCheck: fallbackBlocked } : {}), promptReady: setup && typeof setup.promptReady === "boolean" ? setup.promptReady : undefined, genId: GEN_ID, tabId, groupId, reusedExplicitTab: !!EXPLICIT_TAB_ID, browser: BROWSER, ms: Date.now() - t0 };
 ```
 
 返回状态口径与处置：
 - `ok` 只有在 `submitted && ratioOk` 时才为 `true`。
-- **若返回 `ok: false` 且带 `stage`（`validate` / `type` / `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group`）**：提示词均未发出、未扣生图额度。其中 **`validate` 只在打开标签前校验输入失败时返回（`prompt` 缺失/非字符串、`aspectRatio` 不是 `宽:高` 格式，或 `workbenchUrl` 不是 `https://gemini.google.com` 同域地址或含空白字符），没有任何标签副作用，改正 `inputs` 后直接重跑即可（不要去 `tab_close` 清理标签）**；**`type` 表示提示词读回不一致（setup 前 type 与 fallback insertText 都没让编辑器匹配，或 setup 发送前复查 `promptReady` 发现内容被页面改动），发送按钮未被点击、提示词未发出**——标签页已打开但内容可能是旧提示词，先 `snapshot` 核实输入框与标签归属后手动在页面补输正确提示词再发送；**手动发送成功后，若报错返回 `baselineReady: true` 则直接跑第 2 段（传报错返回的 `tabId`），再跑第 3 段传报错返回的 `genId`**（脚本在 `type` 早退前已核验保存当前图片基线与 `genId`，第 2 段能识别手动发送后新出的图，无需也不应重跑第 1 段）；**若返回 `baselineReady: false`**，说明 `type` 早退前的基线预置本身也失败了（常见于页面/浏览器连接退化），**不要按「基线已保存」直接跑第 2 段、更不要盲目重跑第 1 段**——先 `snapshot` 并检查浏览器连接与页面是否已有图，待页面/连接恢复且确认提示词未发出后才重新处理；其余 `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group` 五个 `stage` **不要盲目原样重跑第 1 段**（默认每次会再 `tab_open` 一个新标签，反复重试会在组里累积孤儿空标签）。处置：`group`/`open` 先查 `mcode-browser` 连接与 `group_status` 输出排查原因；`reuse_goto`/`origin`/`explicit_tab_not_in_group` 时若返回里带 `tabId` 且确认是本轮新建的失败标签，先 `snapshot` 核实其确无正在运行的任务后用 `tab_close({ tabId, browser })` 清掉这一个空标签再决定是否重跑。`origin` 若因未登录跳到了 `accounts.google.com`，按 `mcode-browser` 登录交接规则处理（必要时 `need_human` 请用户在浏览器完成登录），不要自动循环 `goto`；`explicit_tab_not_in_group` 说明传入 `tabId` 不在 `group_status` 列表中，改用正确的组内 `tabId` 或不传 `tabId` 默认新开。
+- **若返回 `ok: false` 且带 `stage`（`validate` / `type` / `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group` / `fallback_blocked`）**：提示词均未发出、未扣生图额度。其中 **`validate` 只在打开标签前校验输入失败时返回（`prompt` 缺失/非字符串、`aspectRatio` 不是 `宽:高` 格式，或 `workbenchUrl` 不是 `https://gemini.google.com` 同域地址或含空白字符），没有任何标签副作用，改正 `inputs` 后直接重跑即可（不要去 `tab_close` 清理标签）**；**`type` 表示提示词读回不一致（setup 前 type 与 fallback insertText 都没让编辑器匹配，或 setup 发送前复查 `promptReady` 发现内容被页面改动），发送按钮未被点击、提示词未发出**——标签页已打开但内容可能是旧提示词，先 `snapshot` 核实输入框与标签归属后手动在页面补输正确提示词再发送；**手动发送成功后，若报错返回 `baselineReady: true` 则直接跑第 2 段（传报错返回的 `tabId`），再跑第 3 段传报错返回的 `genId`**（脚本在 `type` 早退前已核验保存当前图片基线与 `genId`，第 2 段能识别手动发送后新出的图，无需也不应重跑第 1 段）；**若返回 `baselineReady: false`**，说明 `type` 早退前的基线预置本身也失败了（常见于页面/浏览器连接退化），**不要按「基线已保存」直接跑第 2 段、更不要盲目重跑第 1 段**——先 `snapshot` 并检查浏览器连接与页面是否已有图，待页面/连接恢复且确认提示词未发出后才重新处理；其余 `group` / `open` / `reuse_goto` / `origin` / `explicit_tab_not_in_group` 五个 `stage` **不要盲目原样重跑第 1 段**（默认每次会再 `tab_open` 一个新标签，反复重试会在组里累积孤儿空标签）。处置：`group`/`open` 先查 `mcode-browser` 连接与 `group_status` 输出排查原因；`reuse_goto`/`origin`/`explicit_tab_not_in_group` 时若返回里带 `tabId` 且确认是本轮新建的失败标签，先 `snapshot` 核实其确无正在运行的任务后用 `tab_close({ tabId, browser })` 清掉这一个空标签再决定是否重跑。`origin` 若因未登录跳到了 `accounts.google.com`，按 `mcode-browser` 登录交接规则处理（必要时 `need_human` 请用户在浏览器完成登录），不要自动循环 `goto`；`explicit_tab_not_in_group` 说明传入 `tabId` 不在**本会话所属分组块**的成员里（`group_status` 输出里还可能列出用户自己的标签页和其它会话的标签组，那些一律不算成员），输出若解析出多个分组块也会直接拒绝而不猜哪个是本会话的；改用正确的组内 `tabId` 或不传 `tabId` 默认新开。`fallback_blocked` 表示快照兜底**拒绝点击发送**：提示词已不在输入框、页面已在生成中、预置基线之后已出现新图，或基线无法核验——**提示词未发出、未扣生图额度**；先 `snapshot` 核实是否已有生成在跑，再决定后续处理，绝不要盲目重跑第 1 段。**不要用返回的 `genId` / `baselineReady` 续跑第 2 段或第 3 段**：页面基线可能已被同一标签页上其它轮次的生成覆盖，取回的图未必属于本轮提示词；只有确认页面上的那次生成就是本轮提示词发出的，才可继续。
 - 若 `submitted: false`（未带 `stage` 或带 `promptReady` 字段）：用 `snapshot` 查看该 `tabId` 页面状态；`promptReady: false` 的按上面 `type` 分支处理。其它 `submitted: false`：若返回 `baselineReady: true`（setup 已写基线或快照兜底前基线核验通过），确认提示词仍在输入框后手动补点发送成功，同样可直接跑第 2 段（传返回的 `tabId`）与第 3 段（传返回的 `genId`）；若 `baselineReady: false` 则先恢复页面/连接、勿盲点发送或重跑；**不要原样重跑第 1 段以免重复提交**。
 - 若 `submitted: true` 但 `ratioOk: false`：提示词**已经发出**，不要重跑第 1 段（会重复扣生图额度）。用 `snapshot`/`locate` 手动在页面上补选目标宽高比（若图已按错误比例生成，先看图比例是否仍满足裁切安全带再决定是否重抽）。
 - **多轮并行/交错运行与复用边界**：默认每轮第 1 段各自 `tab_open` 新建独立标签页，互不覆盖页面 `window` 基线；调用方只需分别记录每轮返回的 `tabId`/`genId`/`groupId` 并传给对应第 2/3 段，不要混用不同轮次的 `tabId`。只有显式传 `inputs.tabId` 复用标签时才会 `goto` 该页并清空其 `window` 基线与未取回的图——因此传 `tabId` 前调用方必须确认该标签归属明确且上面没有正在跑的上一轮任务。第 2 段与第 3 段同样只接受本轮第 1 段返回记录或用户明确指定的 `tabId`，并在读取前校验当前页面仍在 `https://gemini.google.com`。
@@ -334,7 +371,9 @@ return { ok: false, pending: true, stillRunning: !!(last && last.stillRunning), 
 
 ## 第 3 段 `run_code`：循环取回分片 → 解码落盘并裁剪
 
-建议给 `run_code` 传 `timeout_ms: 360000`（2K/4K 大图 PNG 分片可能有几百片，默认 120 秒超时偏紧）。传入 `inputs: { tabId: 上面同一个tabId, outDir: 目标图片目录绝对路径, mode: "wechat", scriptPath: cover_tools.py 的绝对路径, genId: 第1段或第2段返回的genId（可选，建议传） }`（`scriptPath` 从本 `SKILL.md` 所在目录拼出；`mode` 缺省 `"wechat"` 生成 `cover.png`、`cover.jpg`、`cover_900x383.jpg`；普通配图传 `"raw"` 只落 `cover.png`，可用 `prefix` 改文件名前缀——支持以连字符开头的 `prefix`（如 `"-poster"`），命令以 `--prefix=...` 等号形式传参且 `python3 --` 防止脚本路径被当作选项）。传了 `genId` 时会校验页面上的图确实属于本轮生成，不一致直接报错而不落盘。
+建议给 `run_code` 传 `timeout_ms: 360000`（2K/4K 大图 PNG 分片可能有几百片，默认 120 秒超时偏紧）。传入 `inputs: { tabId: 上面同一个tabId, outDir: 目标图片目录绝对路径, mode: "wechat", scriptPath: cover_tools.py 的绝对路径, genId: 第1段或第2段返回的genId（可选，建议传） }`（`scriptPath` 从本 `SKILL.md` 所在目录拼出；`mode` 缺省 `"wechat"` 生成 `cover.png`、`cover.jpg`、`cover_900x383.jpg`；普通配图传 `"raw"` 只落 `cover.png`，可用 `prefix` 改文件名前缀——支持以连字符开头的 `prefix`（如 `"-poster"`））。传了 `genId` 时会校验页面上的图确实属于本轮生成，不一致直接报错而不落盘。
+
+第 3 段是跨平台的：它把一个短命的包装脚本 `.__gemini_cover_run_<id>.py` 与一份 JSON 配置写进工作区根目录，包装脚本用 `subprocess` 以 **argv 数组**调用 `cover_tools.py`，因此完全不经过 shell 引号、任何值都不会被 shell 展开或执行。它需要 Python 3 + Pillow，以及可写的工作区根目录；先试 `python3`，只要 `--init` 失败（起不来、没装 Pillow 等）就自动回退 `python`。由于全程不依赖任何 shell 语法，它不绑定特定 shell，设计上在 macOS / Linux / Windows 上行为一致；目前只有 macOS 做过端到端实测。包装脚本结束时会删除临时 b64 文件、配置与自身；若在包装脚本跑完之前就中断（例如两个解释器都起不来），工作区根目录可能残留包装脚本和／或配置文件，系统临时目录里也可能残留临时 b64 文件（`gemini_cover_*.txt`），均可手动删除。第 3 段不发送任何内容、不扣生图额度，因此第 3 段任何 `ok: false`（包装脚本／配置／临时文件写入失败、拿不到临时路径、`genId` 不符、非 Gemini 来源）修好原因后用同一 inputs 重跑即可。
 
 ```js
 const tabId = inputs.tabId;
@@ -375,31 +414,82 @@ for (let off = 0; off < total; off += STEP) {
 }
 const full = parts.join("");
 if (full.length !== total || !full.startsWith("data:image")) return { ok: false, error: "assembled dataURL invalid", length: full.length, expected: total };
-const tmpB64 = `/tmp/gemini_cover_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`;
-let run;
-// Bash 参数统一用单引号转义（不要用 JSON.stringify：双引号内 $HOME、反引号、$() 仍会被 shell 展开或执行）；选项一律用 = 连接值，避免以 - 开头的值被 argparse 当成新选项
-const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
-try {
-  const wr = await tools.write({ path: tmpB64, content: full });
-  if (wr && wr.isError) return { ok: false, error: "write temp b64 failed", detail: String(wr.output || "") };
-  run = await tools.bash({
-    command: `python3 -- ${shq(scriptPath)} --b64=${shq(tmpB64)} --out-dir=${shq(outDir)} --mode=${shq(mode)} --prefix=${shq(prefix)}`,
-  });
-} finally {
-  await tools.bash({ command: `rm -f ${shq(tmpB64)}` });
+// Cross-platform decode: no /tmp, no shell quoting, no rm, no python3-only assumption (falls back to python).
+// A tiny runner is written to a relative path in the workspace root; every path and option travels through a JSON config,
+// and the runner calls cover_tools.py with an argv array via subprocess, so no shell ever sees the values.
+const RUN_ID = Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+const RUNNER_REL = ".__gemini_cover_run_" + RUN_ID + ".py";
+const CFG_REL = ".__gemini_cover_run_" + RUN_ID + ".json";
+const RUNNER_SRC = [
+  "import json, os, subprocess, sys, tempfile",
+  "",
+  "def main():",
+  "    here = os.path.dirname(os.path.abspath(__file__))",
+  "    cfg_path = os.path.join(here, " + JSON.stringify(CFG_REL) + ")",
+  "    if len(sys.argv) > 1 and sys.argv[1] == '--init':",
+  "        try:",
+  "            import PIL  # noqa: F401",
+  "        except Exception as e:",
+  "            sys.stderr.write('Pillow is required by this runner: ' + str(e))",
+  "            return 3",
+  "        fd, path = tempfile.mkstemp(prefix='gemini_cover_', suffix='.txt')",
+  "        os.close(fd)",
+  "        os.remove(path)",
+  "        print(json.dumps({'ok': True, 'tmpB64': path}))",
+  "        return 0",
+  "    with open(cfg_path, encoding='utf-8') as f:",
+  "        cfg = json.load(f)",
+  "    argv = [sys.executable, cfg['scriptPath'], '--b64=' + cfg['tmpB64'], '--out-dir=' + cfg['outDir'], '--mode=' + cfg['mode'], '--prefix=' + cfg['prefix']]",
+  "    try:",
+  "        p = subprocess.run(argv, capture_output=True, text=True)",
+  "        sys.stdout.write(p.stdout)",
+  "        sys.stderr.write(p.stderr)",
+  "        return p.returncode",
+  "    finally:",
+  "        for f in (cfg.get('tmpB64'), cfg_path):",
+  "            try:",
+  "                if f and os.path.exists(f):",
+  "                    os.remove(f)",
+  "            except OSError:",
+  "                pass",
+  "        try:",
+  "            os.remove(os.path.abspath(__file__))",
+  "        except OSError:",
+  "            pass",
+  "",
+  "sys.exit(main())",
+  "",
+].join("\n");
+const wrRunner = await tools.write({ path: RUNNER_REL, content: RUNNER_SRC });
+if (wrRunner && wrRunner.isError) return { ok: false, error: "write runner failed (the workspace root must be writable)", detail: String(wrRunner.output || "") };
+// The two command strings below contain no quotes and no shell metacharacters, so bash / PowerShell / cmd behave identically.
+let py = "python3";
+let init = await tools.bash({ command: py + " " + RUNNER_REL + " --init" });
+if (!init || init.isError || (init.data && init.data.exitCode !== 0)) {
+  py = "python";
+  init = await tools.bash({ command: py + " " + RUNNER_REL + " --init" });
 }
+const initLine = String((init && init.output) || "").split("\n").filter((l) => l.trim().startsWith("{")).pop() || "{}";
+let tmpB64 = null;
+try { tmpB64 = (JSON.parse(initLine) || {}).tmpB64 || null; } catch (e) { tmpB64 = null; }
+if (!tmpB64) return { ok: false, error: "could not obtain a temp path from the runner (needs python3 or python with Pillow)", detail: String((init && init.output) || ""), interpreter: py };
+const wrB64 = await tools.write({ path: tmpB64, content: full });
+if (wrB64 && wrB64.isError) return { ok: false, error: "write temp b64 failed", detail: String(wrB64.output || "") };
+const wrCfg = await tools.write({ path: CFG_REL, content: JSON.stringify({ scriptPath, tmpB64, outDir, mode, prefix }) });
+if (wrCfg && wrCfg.isError) return { ok: false, error: "write runner config failed", detail: String(wrCfg.output || "") };
+const run = await tools.bash({ command: py + " " + RUNNER_REL + " --run" });
 const out = (run && run.output) || "";
 const line = out.split("\n").filter((l) => l.trim().startsWith("{")).pop() || "{}";
 let parsed;
 try { parsed = JSON.parse(line); } catch (e) { parsed = { ok: false, raw: out.slice(0, 500) }; }
-return { ok: !!(parsed.ok === true && run && !run.isError && run.data?.exitCode === 0), result: parsed, charCount: full.length };
+return { ok: !!(parsed.ok === true && run && !run.isError && run.data?.exitCode === 0), result: parsed, charCount: full.length, interpreter: py };
 ```
 
 ## 视觉核对（必做）与写入文章
 
 1. **核对文字与裁切**：
    - 主模型能直接看图：用 `read` 读 `<outDir>/<prefix>.jpg`（或 900×383 版；`mode:"raw"` 时读 `<outDir>/<prefix>.png`），逐字核对标题、每张卡片数字与价格、以及裁切安全区。**先确认隐私要求**：若用户要求图片仅本地处理 / 明确不要外发（例如「不要上传」「本地隐私」「local only」），则**不要用 `read` 读这张图**（`read` 会把图片作为多模态输入发给当前模型提供方），也不要走下面的临时上传外发路径，改为请用户自己在本地看图核对，绝不静默读取或上传。
-   - 主模型不能内联读图（`read` 提示不支持该模态）：**先确认隐私要求**——若用户要求图片仅本地处理 / 明确不要外发（例如「不要上传」「本地隐私」「local only」），**必须跳过下面的临时上传外发路径**，改为请用户自己看图核对（或只用本地方式），绝不静默上传；用户没有此类要求时，才**先加载 `mcode-tools-master` skill**（凡跑 `mcode-tools` 命令前必须先加载），再执行 `mcode-tools upload_temp_url <图片路径>` 拿 `temp_url`（这一步会把图片临时外发到可访问 URL，用完即失效），然后 `mcode-tools connector call connector__matrix__describe_images --args-file <json>`（参数结构 `{"image_info":[{"url":"<temp_url>","prompt":"逐字核对标题/副标题/每张卡片名称与数字/价格是否有错别字，2.35:1 裁切后是否有文字被切"}]}`）核对。
+   - 主模型不能内联读图（`read` 提示不支持该模态）：**默认不上传，必须先取得用户明确同意**——先向用户说明下面的路径会把图片临时外发到可访问的外部 URL（用完即失效），并询问是否同意；**只有用户明确同意后**，才**先加载 `mcode-tools-master` skill**（凡跑 `mcode-tools` 命令前必须先加载），再执行 `mcode-tools upload_temp_url <图片路径>` 拿 `temp_url`，然后 `mcode-tools connector call connector__matrix__describe_images --args-file <json>`（参数结构 `{"image_info":[{"url":"<temp_url>","prompt":"逐字核对标题/副标题/每张卡片名称与数字/价格是否有错别字，2.35:1 裁切后是否有文字被切"}]}`）核对。若用户拒绝、未明确同意，或要求图片仅本地处理 / 明确不要外发（例如「不要上传」「本地隐私」「local only」），**必须跳过下面的临时上传外发路径**，改为请用户自己看图核对（或只用本地方式），绝不静默上传。
    - 核对不通过：优先用下面「局部改图」只改错的那处数字/文字，或改提示词重跑三段。
 2. **公众号封面写入 `article.md`（仅在写公众号文章且工作区有 `article.md` 时做）**：
    - 以第 3 段返回的 `result.files` 中**实际生成的封面大图 JPG**（即 `files` 里扩展名为 `.jpg` 且 `w` 为 `2400`（封面大图固定宽 2400，小图宽为 900）的那条记录，其 `file` 字段就是绝对路径）为准，计算它相对该 `article.md` 所在目录的相对路径 `relCover`（路径分隔符统一为正斜杠 `/`；可用 `python3 -c "import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))" <封面大图绝对路径> <article.md所在目录>` 得到相对路径）。建议第 3 段 `outDir` 直接传 `article.md` 同级目录下的 `images/`。
@@ -570,11 +660,12 @@ const setup = unwrap(await mb("evaluate")({
   expression: `(async () => {
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    window.__preSetupSrcs = new Set([...document.querySelectorAll('img')].map(i => i.src));
     window.__geminiBaseSrcs = new Set([...document.querySelectorAll('img')].map(i => i.src));
     window.__geminiCoverPng = null;
     window.__geminiGenId = ${JSON.stringify(GEN_ID)};
     const findBtn = (pred) => [...document.querySelectorAll('button, [role=button]')].find(b => vis(b) && pred(b));
-    const findSend = () => findBtn(b => { const a = ((b.getAttribute('aria-label') || '').trim() || (b.innerText || '').trim()); return a === '发送' || a.includes('发送') || /^Send(\\s+message\\b|$)/i.test(a); });
+    const findSend = () => findBtn(b => { const a = ((b.getAttribute('aria-label') || '').trim() || (b.innerText || '').trim()); if (/反馈|feedback/i.test(a)) return false; return a === '发送' || a === '发送消息' || /^Send(\\s+message\\b|$)/i.test(a); });
     const normP = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').trim();
     let sendBtn = findSend();
     for (let i = 0; i < 20 && (!sendBtn || sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true'); i++) { await sleep(200); sendBtn = findSend(); }
@@ -589,22 +680,40 @@ const setup = unwrap(await mb("evaluate")({
 
 let fallbackClicked = false;
 let fbBaselineSaved = false;
+let fallbackBlocked = null;
 if (!(setup && setup.promptReady === false) && (!setup || !setup.sent)) {
   fbBaselineSaved = await saveBaseline();
   if (fbBaselineSaved) {
-    const snap2 = await mb("snapshot")({ tabId, filter: "all", maxChars: 12000 });
-    const s2 = snap2.output || "";
-    const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"(?:发送|Send(?:\s+message)?)"/i.test(l) && !/\bdisabled\b/.test(l));
-    const sendRef = sendLine ? (sendLine.match(/\[(e\d+)\]/) || [])[1] : undefined;
-    if (sendRef) {
-      const fc = await mb("click")({ tabId, ref: sendRef });
-      fallbackClicked = !!(fc && !fc.isError);
+    const recheck = unwrap(await mb("evaluate")({
+      tabId, maxChars: 1000,
+      expression: `(() => {
+        const norm = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').trim();
+        const el = ${PICK_EDITOR_JS};
+        const raw = el ? (el.tagName === 'TEXTAREA' ? el.value : (el.innerText !== undefined && el.innerText !== null ? el.innerText : (el.textContent || ''))) : '';
+        const promptOk = !!el && norm(raw) === norm(${JSON.stringify(PROMPT)});
+        const generating = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+        const pre = window.__preSetupSrcs;
+        const newSincePre = pre ? [...document.querySelectorAll('img')].filter(i => i.src && !pre.has(i.src) && !/预览图|preview/i.test(i.alt || '')).length : -1;
+        return { promptOk, generating, newSincePre };
+      })()`,
+    }));
+    if (!(recheck && recheck.promptOk === true && recheck.generating === false && recheck.newSincePre === 0)) {
+      fallbackBlocked = (recheck && typeof recheck === "object") ? recheck : { promptOk: false, generating: null, newSincePre: -1 };
+    } else {
+      const snap2 = await mb("snapshot")({ tabId, filter: "all", maxChars: 12000 });
+      const s2 = snap2.output || "";
+      const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"(?:发送|Send(?:\s+message)?)"/i.test(l) && !/\bdisabled\b/.test(l) && !/反馈|feedback/i.test(l));
+      const sendRef = sendLine ? (sendLine.match(/\[(e\d+)\]/) || [])[1] : undefined;
+      if (sendRef) {
+        const fc = await mb("click")({ tabId, ref: sendRef });
+        fallbackClicked = !!(fc && !fc.isError);
+      }
     }
   }
 }
 const submitted = !!(setup && setup.sent) || fallbackClicked;
 const promptAbort = !submitted && !!(setup && setup.promptReady === false);
-return { ok: submitted, submitted, baselineReady: !!(setup && typeof setup.promptReady === "boolean") || fbBaselineSaved, ...(promptAbort ? { stage: "type" } : {}), promptReady: setup && typeof setup.promptReady === "boolean" ? setup.promptReady : undefined, genId: (setup && setup.genId) || GEN_ID, tabId };
+return { ok: submitted, submitted, baselineReady: !!(setup && typeof setup.promptReady === "boolean") || fbBaselineSaved, ...(promptAbort ? { stage: "type" } : {}), ...(fallbackBlocked ? { stage: "fallback_blocked", fallbackCheck: fallbackBlocked } : {}), promptReady: setup && typeof setup.promptReady === "boolean" ? setup.promptReady : undefined, genId: (setup && setup.genId) || GEN_ID, tabId };
 ```
 
 若返回 `ok: false`：先看 `stage`——`validate` 为 `inputs.tabId`/`refImagePath`/`prompt` 缺失或为空（未触碰任何页面），补齐参数后重跑；`origin` 或 `pre_attach_check` 表示目标标签当前不在 `https://gemini.google.com`（或挂载前来源/带标记文件控件丢失），**参考图未上传、提示词未发送**：不要盲目重跑，先确认该 `tabId` 是否仍是用户指定的工作台，必要时提示用户在浏览器里恢复 `https://gemini.google.com/image` 工作台后重试，或改用用户明确指定的正确 `tabId`。`unhide`/`attach`/`thumb` 尚未发送提示词，可在 `snapshot` 排查后处理；`type` 阶段参考图已挂但提示词读回不一致（setup 前读回失败或 setup 发送前复查 `promptReady` 失败，脚本已拦截、**发送按钮未点击**），先 `snapshot` 看输入框与页面状态再手动在页面补输正确改图指令并发送；**手动发送成功后，若报错返回 `baselineReady: true` 则直接跑第 2 段（传返回的 `tabId`）和第 3 段（传返回的 `genId`）**（此时脚本在 `type` 早退前或 setup 内已核验保存当前图片基线与 `genId`）；若返回 `baselineReady: false`，说明基线预置也未成功，先恢复页面/连接并核实是否已出图，勿按已预置基线续跑。两种情况都不要盲目重跑本改图脚本以免重复挂图或重复扣费。
