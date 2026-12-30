@@ -9,7 +9,7 @@ tab_open/goto/locate/type/snapshot/attach_files are mocked, timers sleep simulat
 Node harness timeouts are 120s.
 
 Checks:
-1. All 4 JS blocks in sibling SKILL.md pass `node --check`.
+1. All 3 JS blocks in sibling SKILL.md pass `node --check` (the local-edit flow is merged into the Stage 1 block).
 2. Stage 3 JS template is cross-platform: it never builds a shell command line from data. It writes a
    short-lived runner plus a JSON config into the workspace root and calls `python3`/`python` with a
    bare relative runner path and no shell syntax at all; every path and option travels through JSON
@@ -33,7 +33,7 @@ Checks:
    - every `stage: "..."` value emitted by Stage 1 code is documented in the SKILL stage guide.
 4. Stage 2 JS template: non-Gemini origin and missing `__geminiBaseSrcs` return fatal ok=false
    on first evaluate; normal new blob image is drawn and returned with genId.
-5. Local-edit JS template: refuses non-Gemini origin before DOM touch/upload; picks tagged
+5. Reference-image edit mode (merged into the Stage 1 block): refuses non-Gemini origin before DOM touch/upload; picks tagged
    file input over decoy ref; aborts without attach on pre-attach origin/token failure;
    restores aria-label/aria-hidden/css/token via real restoreUpload execution; enforces prompt
    read-back after attach: insertText false / type stale leaves OLD_EDIT_PROMPT → stage='type'
@@ -356,7 +356,9 @@ function makeTools(opts = {}) {
       rec('group_status', null, { browser: a.browser, task: a.task, autoCreate: a.autoCreate });
       await sleepNode(4);
       if (opts.groupStatusFails) {
-        return { isError: true, output: 'NEEDS_HUMAN: the MiniMax Code browser extension is not connected to this Chrome profile; ask the user to install or enable it.' };
+        return { isError: true, output: opts.groupStatusNeedsHuman
+          ? 'NEEDS_HUMAN (enable_extension) 用户的 Chrome 装了 MiniMax Code 扩展，但它被关掉了。请让用户启用扩展后重试。'
+          : 'MiniMax Code error: Browser not connected (ENOENT). MiniMax Code 扩展已安装，但还没连上本机程序。请让用户确认：Chrome 已打开，chrome://extensions 里 MiniMax Code 处于开启状态，工具栏图标显示 ON。刚安装或刚开启扩展时，等 30 秒再调用一次 group_status。' };
       }
       if (opts.groupStatusUnparsable) {
         return { isError: false, output: 'Group 555 is not available any more: it was closed, or the user renamed it and took it over.' };
@@ -385,6 +387,7 @@ function makeTools(opts = {}) {
       ];
       if (opts.blankTabInGroup) tabLines.push('  • tabId ' + opts.blankTabInGroup + ': "about:blank" (about:blank)');
       if (opts.unreadableUrlTab) tabLines.push('  • tabId ' + opts.unreadableUrlTab + ': [unapproved website — call snapshot or goto on this tabId to request access]');
+      if (opts.unreadableUrlParenTab) tabLines.push('  • tabId ' + opts.unreadableUrlParenTab + ': "Gemini" (unapproved website — call snapshot or goto on this tabId to request access)');
       if (opts.urlWithParensTab) tabLines.push('  • tabId ' + opts.urlWithParensTab + ': "Foo (bar) - Wikipedia" (https://en.wikipedia.org/wiki/Foo_(bar))');
       if (opts.blankTabTitleWithParens) tabLines.push('  • tabId ' + opts.blankTabTitleWithParens + ': "(untitled)" (about:blank)');
       let out = 'Your MiniMax Code tab group "Shared" (groupId 555, ' + tabLines.length + ' tab(s), last used just now) — in the user\'s Chrome window:\n' + tabLines.join('\n') + '\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page). When the browser part of the task is done, call group_done (keep=true only if the user should look at the result).';
@@ -507,6 +510,7 @@ const CONF = { sendConfirmed: true };
   out.openFail = await s({ tabOpenFails: true }, { prompt: 'PROMPT_D', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rf: x.r, state: x.state }));
   out.reusedBlankTab = await s({ tabOpenReusesExisting: true }, { prompt: 'PROMPT_REUSE', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rr: x.r, state: x.state }));
   out.groupError = await s({ groupStatusFails: true }, { prompt: 'PROMPT_GROUP', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rg: x.r, state: x.state }));
+  out.groupErrorNeedsHuman = await s({ groupStatusFails: true, groupStatusNeedsHuman: true }, { prompt: 'PROMPT_GROUP_NH', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rg: x.r, state: x.state }));
   out.invalidTabZero = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 0, ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
   out.invalidTabText = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 'abc', ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
   out.invalidTabFloat = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 12.5, ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
@@ -568,6 +572,7 @@ const CONF = { sendConfirmed: true };
   out.blankTabWithNoGroupTitleDecoy = await s({ noGroupTitleDecoy: true, blankTabInGroup: 903 }, { prompt: 'PROMPT_DECOY_BLANK', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.contradictoryProbeHeader = await s({ contradictoryProbe: true, blankTabInGroup: 903 }, { prompt: 'PROMPT_CONTRADICT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.unreadableUrlTab = await s({ unreadableUrlTab: 904 }, { prompt: 'PROMPT_UNREADABLE', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.unreadableUrlParenTab = await s({ unreadableUrlParenTab: 907 }, { prompt: 'PROMPT_UNREADABLE_PAREN', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.urlWithParensTab = await s({ urlWithParensTab: 905 }, { prompt: 'PROMPT_PARENS', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.blankTabTitleWithParens = await s({ blankTabTitleWithParens: 906 }, { prompt: 'PROMPT_BLANK_PARENS', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.groupStatusUnparsable = await s({ groupStatusUnparsable: true }, { prompt: 'PROMPT_UNPARSED', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
@@ -759,9 +764,10 @@ async function scenario(kind) {
     const M = {
       toolErrTabClosed: 'Tab 1300766627 no longer exists (closed by the user, or auto-closed after 30 minutes idle). Call group_status for the current tabs, or tab_open(url) to reopen the page.',
       toolErrNeedsHuman: 'NEEDS_HUMAN (enable_extension) 用户的 Chrome 装了 MiniMax Code 扩展，但它被关掉了。请让用户启用扩展后重试。',
+      toolErrNotConnected: 'MiniMax Code error: Browser not connected (ENOENT). MiniMax Code 扩展已安装，但还没连上本机程序。请让用户确认：Chrome 已打开，chrome://extensions 里 MiniMax Code 处于开启状态，工具栏图标显示 ON。刚安装或刚开启扩展时，等 30 秒再调用一次 group_status。',
       toolErrRetryRefused: '(3) ask the user to disable that extension for this site. Do not retry the same call on this tab.',
       toolErrDeclined: 'The user declined browser action "evaluate" on gemini.google.com. Do NOT call need_human; report this directly in chat.',
-      toolErrTransient: 'Browser not connected (ECONNRESET). MiniMax Code 扩展已安装，但还没连上本机程序。',
+      toolErrTransient: 'bridge socket ECONNRESET while reading the evaluate response; temporary connection error',
       toolErrUnknown: 'something odd happened',
     };
     toolErr = M[kind] || 'odd';
@@ -792,7 +798,7 @@ async function scenario(kind) {
 }
 (async () => {
   const out = {};
-  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrTransient', 'toolErrUnknown']) {
+  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrTransient', 'toolErrUnknown']) {
     out[k] = await scenario(k);
   }
   console.log(JSON.stringify(out));
@@ -2125,7 +2131,7 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     if any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot") for c in fge["state"]["calls"]):
         raise AssertionError(f"freshGroupExplicitTab must not touch any page: {fge['state']['calls']}")
 
-    for key in ("blankTabInGroup", "unreadableUrlTab", "groupStatusUnparsable", "blankTabTitleWithParens"):
+    for key in ("blankTabInGroup", "unreadableUrlTab", "unreadableUrlParenTab", "groupStatusUnparsable", "blankTabTitleWithParens"):
         item = out[key]
         if item["res"].get("ok") is not False or item["res"].get("stage") != "open_blank_tab_in_group":
             raise AssertionError(f"{key} must stop at open_blank_tab_in_group: {item['res']}")
@@ -2133,8 +2139,11 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             raise AssertionError(f"{key} must not open, navigate or touch any page: {item['state']['calls']}")
 
     ge = out["groupError"]
-    if ge["rg"].get("stage") != "group" or ge["rg"].get("needsHuman") is not True or "NEEDS_HUMAN" not in str(ge["rg"].get("detail", "")):
-        raise AssertionError(f"group failure must preserve the tool message and the NEEDS_HUMAN reason: {ge['rg']}")
+    if ge["rg"].get("stage") != "group" or ge["rg"].get("needsHuman") is not True or "not connected" not in str(ge["rg"].get("detail", "")):
+        raise AssertionError(f"group failure must preserve the tool message and classify the real Browser not connected (ENOENT) text as needsHuman: {ge['rg']}")
+    genh = out["groupErrorNeedsHuman"]
+    if genh["rg"].get("stage") != "group" or genh["rg"].get("needsHuman") is not True or "NEEDS_HUMAN" not in str(genh["rg"].get("detail", "")):
+        raise AssertionError(f"group failure must still classify NEEDS_HUMAN text as needsHuman: {genh['rg']}")
 
     for key in ("invalidTabZero", "invalidTabText", "invalidTabFloat", "invalidBrowser"):
         item = out[key]
@@ -2466,6 +2475,7 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     for key, stage, code, nh, needle in [
         ("toolErrTabClosed", "tab_missing", "tab_missing", False, "no longer exists"),
         ("toolErrNeedsHuman", "needs_human", "needs_human", True, "NEEDS_HUMAN"),
+        ("toolErrNotConnected", "needs_human", "needs_human", True, "not connected"),
         ("toolErrRetryRefused", "retry_refused", "retry_refused", False, "Do not retry"),
         ("toolErrDeclined", "retry_refused", "retry_refused", False, "declined"),
     ]:
@@ -3583,6 +3593,33 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
         if not calls or any("browser" not in c for c in calls):
             raise AssertionError(f"{name}: every tab_close / group_done example must carry browser (#19): {calls}")
         readme[name] = len(calls)
+    # Full-review guards (2026-12-30): pin the README / SKILL / plugin wording that had drifted from the code.
+    pj_text = (repo / ".minimax-plugin/plugin.json").read_text(encoding="utf-8")
+    pj_obj = json.loads(pj_text)
+    current_version = pj_obj["version"]
+    for name in ("README.md", "README.en.md"):
+        rd = (repo / name).read_text(encoding="utf-8")
+        if "clone -b us" not in rd or "/tree/us" not in rd:
+            raise AssertionError(f"{name}: install steps must point at the us branch (the default main branch is the old v1.2.7 package)")
+        if "局部改图脚本" in rd or "local-edit script template" in rd:
+            raise AssertionError(f"{name}: must not claim a separate local-edit script template (local edit is merged into Stage 1)")
+        if "或位于模型回复容器内" in rd or "or sits inside a model-response container" in rd:
+            raise AssertionError(f"{name}: Stage 2 candidates must be inside a new model-response container; alt alone is never sufficient")
+        if (name == "README.md" and "默认不上传" not in rd) or (name == "README.en.md" and "does not upload by default" not in rd):
+            raise AssertionError(f"{name}: privacy section must state the temporary-upload path is off by default and needs explicit consent")
+        if (name == "README.md" and "装完核对分支" not in rd) or (name == "README.en.md" and "Verify the branch after installing" not in rd) or f"`{current_version}`" not in rd or "`1.2.7`" not in rd:
+            raise AssertionError(f"{name}: install steps must tell the reader how to verify the us branch after installing (README must name the current plugin.json version {current_version} and the old main version 1.2.7)")
+    if "直接跑第 2 段（传返回的 `tabId`）与第 3 段" in text or "再跑第 2 段（传返回的 `tabId`）" in text or "run Stage 2 with the returned `tabId` and Stage 3" in text:
+        raise AssertionError("the type-recovery instructions must say both Stage 2 and Stage 3 need tabId and genId")
+    if text.count("都传返回的 `tabId` 和 `genId`") < 2:
+        raise AssertionError("both Chinese type-recovery sentences must mention tabId and genId for Stages 2 and 3")
+    if "本改图脚本" in text:
+        raise AssertionError("stale 'separate edit script' wording remains in SKILL.md")
+    if "stage: \"validate\"` before any browser call" not in text or "缺少 `tabId`／`genId` 在任何浏览器调用之前返回" not in text:
+        raise AssertionError("Stage 2 validate/origin/baseline stage names must be documented in both languages")
+    pj = pj_text
+    if "reference-image edits" not in pj:
+        raise AssertionError("plugin.json description must mention reference-image edits")
     return {"visualCheckReadsResultFilesOnly": True, "editFreshWorkbenchReusesOwnershipProbe": True, "editStagesDocumentedInBothLanguages": stages, "editReferenceAttachedDocumented": True, "englishGuideHasNoChineseProse": True, "coverStepParityBothLanguages": True, "readmeSelfCheckUsesIsolatedEntry": True, "readmeCleanupExamplesCarryBrowser": readme}
 
 
