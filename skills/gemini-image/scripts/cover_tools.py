@@ -15,7 +15,8 @@ Output safety:
     as a file object, then moved into place with os.replace, which never follows a symlink at
     the destination.
   * Existing symlinks and non-regular files are never followed, replaced or overwritten.
-    Replacing an existing regular file requires the explicit --overwrite flag.
+    Replacing an existing regular file requires the explicit --overwrite flag; new files are written 0600 (private) and an
+    overwrite keeps the existing file's mode.
 """
 from __future__ import annotations
 
@@ -58,13 +59,20 @@ def to_rgb(im: Image.Image) -> Image.Image:
 
 
 def _reserve(path: Path) -> bool:
-    """Exclusively create an empty placeholder; False when the name is already taken."""
+    """Exclusively create an empty placeholder; False when the name is already taken.
+
+    Created with mode 0o600 (never world-readable by default); the final file's mode is settled in safe_save.
+    """
     try:
-        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         return False
     os.close(fd)
     return True
+
+
+class _NameTaken(Exception):
+    """Internal: a placeholder name already exists."""
 
 
 def _release(paths) -> None:
@@ -76,7 +84,12 @@ def _release(paths) -> None:
 
 
 def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bool):
-    """Return ([(path, kind, reserved)], suffix) for a name group that is free (or explicitly overwritten)."""
+    """Return ([(path, kind, reserved)], suffix) for a name group that is free (or explicitly overwritten).
+
+    Every target must be a direct child of the resolved out_dir: a prefix with path or drive semantics must never
+    escape the directory the caller chose. A group is reserved atomically: if any placeholder cannot be created, the
+    ones already created in this attempt are released before the next attempt (or before raising).
+    """
 
     def names(k: int):
         suffix = "" if k == 0 else f"-{k}"
@@ -86,10 +99,15 @@ def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bo
             out.append((f"{prefix}{suffix}.jpg", "jpgbig"))
         return out
 
+    def checked(p: Path) -> Path:
+        if p.parent != out_dir:
+            raise ValueError(f"target escapes the output directory: {p} (out_dir={out_dir})")
+        return p
+
     if overwrite:
         targets = []
         for name, kind in names(0):
-            p = out_dir / name
+            p = checked(out_dir / name)
             if os.path.lexists(p):
                 st = os.lstat(p)
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -99,28 +117,40 @@ def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bo
 
     for k in range(0, 10000):
         reserved = []
-        ok = True
-        for name, kind in names(k):
-            p = out_dir / name
-            if not _reserve(p):
-                ok = False
-                break
-            reserved.append((p, kind, True))
-        if ok:
+        try:
+            for name, kind in names(k):
+                p = checked(out_dir / name)
+                if not _reserve(p):
+                    raise _NameTaken()
+                reserved.append((p, kind, True))
             return reserved, ("" if k == 0 else f"-{k}")
-        _release([p for p, _k, _r in reserved])
+        except _NameTaken:
+            _release([p for p, _k, _r in reserved])
+        except BaseException:
+            # An unexpected failure (OSError, a target escaping out_dir, ...) must not leave placeholders behind.
+            _release([p for p, _k, _r in reserved])
+            raise
     raise ValueError(f"could not reserve free output names in {out_dir}")
 
 
-def safe_save(im: Image.Image, target: Path, fmt: str, **kw) -> None:
-    """Write through an exclusive temp file in the target directory, then atomically replace."""
+def safe_save(im: Image.Image, target: Path, fmt: str, keep_mode: bool = False, **kw) -> None:
+    """Write through an exclusive temp file in the target directory, then atomically replace.
+
+    Permissions: a NEW file (including one that replaces this run's own 0-byte placeholder) stays 0600 — private, and never
+    wider than any umask; only an explicit --overwrite of an existing file keeps that file's mode, so an overwrite can never
+    widen access.
+    """
     fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix="." + target.name + ".", suffix=".part")
     try:
         with os.fdopen(fd, "wb") as fh:
             im.save(fh, format=fmt, **kw)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
+        if keep_mode:
+            try:
+                os.chmod(tmp, stat.S_IMODE(os.lstat(target).st_mode))
+            except OSError:
+                pass
         os.replace(tmp, target)
     except BaseException:
         try:
@@ -147,8 +177,15 @@ def main() -> int:
         if not math.isfinite(args.aspect) or not (0.2 <= args.aspect <= 10):
             raise ValueError("--aspect must be a finite number between 0.2 and 10")
         prefix = args.prefix
-        if not prefix or prefix in (".", "..") or "/" in prefix or "\\" in prefix or "\x00" in prefix:
-            raise ValueError(f"--prefix must be a plain file name without path separators: {prefix!r}")
+        # A prefix must be a plain file name: no separators, no Windows drive/UNC semantics (also covers drive-relative
+        # `c:name` and NTFS alternate data streams `name:stream`), no parent reference, no empty name.
+        if (
+            not prefix
+            or prefix in (".", "..")
+            or any(ch in prefix for ch in ("/", "\\", "\x00"))
+            or ":" in prefix
+        ):
+            raise ValueError(f"--prefix must be a plain file name without path separators, drive letters or parent references: {prefix!r}")
         raw = load_bytes(args.b64, args.png)
         im = Image.open(io.BytesIO(raw))
         im.load()
@@ -182,20 +219,23 @@ def main() -> int:
         reserved_paths = [p for p, _kind, reserved in targets if reserved]
         written = []
         try:
+            pending = {str(p) for p, _k, _r in targets if _r}
             for path, kind, _reserved in targets:
                 if kind == "png":
-                    safe_save(im, path, "PNG")
+                    safe_save(im, path, "PNG", keep_mode=not _reserved)
                     written.append({"file": str(path), "w": w, "h": h})
                 elif kind == "jpg900":
-                    safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", quality=92)
+                    safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", keep_mode=not _reserved, quality=92)
                     written.append({"file": str(path), "w": 900, "h": h900})
                 else:
                     wbig = 2400
                     hbig = max(1, round(wbig / args.aspect))
-                    safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", quality=92)
+                    safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", keep_mode=not _reserved, quality=92)
                     written.append({"file": str(path), "w": wbig, "h": hbig})
+                # This file is complete: it is no longer a placeholder to release on a later failure.
+                pending.discard(str(path))
         except BaseException:
-            _release([p for p in reserved_paths if not any(str(p) == entry["file"] for entry in written)])
+            _release([p for p in reserved_paths if str(p) in pending])
             raise
 
         result = {
@@ -212,7 +252,8 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=True))
         return 0
     except Exception as e:
-        _release(reserved_paths)
+        # Only placeholders that were never filled are released here; completed files must survive a later failure.
+        _release([p for p in reserved_paths if os.path.exists(p) and os.path.getsize(p) == 0])
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=True))
         return 1
 

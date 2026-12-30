@@ -66,13 +66,15 @@ The official「浏览器扩展」plugin is the local bridge; the actual browser 
 
 Only used locally to decode images and optionally crop them; no npm packages needed. Check that the Python 3 interpreter visible to the agent (`python3`, or `python` on Windows) has Pillow:
 
+`-I` makes the interpreter ignore the current directory and `PYTHONPATH`, so a same-named `PIL.py` / `json.py` in the workspace cannot be mistaken for the dependency. If Pillow lives in the user site-packages, `-I` disables it too; in that case run the same check from the trusted directory (as above, `/tmp`) with `-E` instead of `-I` (`-E` still ignores `PYTHONPATH` but keeps the user site-packages; on Python 3.11+ add `-P`). Never drop the isolation flag and run from the workspace root.
+
 ```bash
-python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
+cd /tmp && python3 -I -c "import sys, PIL; print(sys.executable, PIL.__version__)"
 # If ModuleNotFoundError is raised, install into that same interpreter:
 python3 -m pip install Pillow
 ```
 
-On Windows, replace `python3` with `python` in both commands above.
+On Windows, replace `python3` with `python` in both commands above, and replace `cd /tmp` with `cd $env:TEMP` (PowerShell) or `cd %TEMP%` (cmd) — any trusted directory outside the workspace will do (`-I` already keeps the interpreter from loading modules from the current directory).
 
 - **If pip reports `externally-managed-environment`** (e.g., Homebrew Python protected by PEP 668): create a virtual environment with `python3 -m venv <dir>` and `pip install Pillow` inside it, then put that environment's `bin` directory (on Windows: `Scripts`) on the agent's `PATH`, or switch to a python.org installer build. Stage 3 tries `python3` first and falls back to `python` whenever `--init` fails (cannot start, no Pillow, and so on).
 - **Multiple Python interpreters**: macOS often has both `/usr/bin/python3` and Homebrew/python.org builds; Windows usually only has `python`. If Pillow imports in your terminal but fails inside MiniMax Code, the agent is resolving a different interpreter — tell the agent which interpreter path to use.
@@ -81,7 +83,7 @@ On Windows, replace `python3` with `python` in both commands above.
 
 Send this to the agent in a desktop conversation — it checks the MCode plugin, the Chrome connection, and Pillow without generating any image:
 
-> "Check that the official MiniMax Code plugin 「浏览器扩展」 (`mcode-browser`) is installed and enabled, that my Chrome MiniMax Code extension is connected, and that `python3 -c 'import PIL'` (on Windows: `python -c "import PIL"`) works. Only check readiness — do not generate any image."
+> "Check that the official MiniMax Code plugin 「浏览器扩展」 (`mcode-browser`) is installed and enabled, that my Chrome MiniMax Code extension is connected, and that `cd /tmp && python3 -I -c 'import PIL'` works (on Windows run it from `%TEMP%`: `python -I -c "import PIL"`). Only check readiness — do not generate any image."
 
 ## Install this plugin (Gemini image)
 
@@ -115,10 +117,10 @@ Only relevant if you publish on WeChat:
 - **Slow queue / `pending: true`**: Gemini generation can queue for several minutes at peak times. Stage 2 waits up to ~280s per run and returns `pending: true` when still running; the agent re-runs Stage 2 to continue. Do **not** manually re-run Stage 1 just because it is slow.
 - **Text or numbers drawn incorrectly in the image**: Send a local-edit prompt in the same conversation (e.g., "only change the date from June to July, keep everything else identical") — more reliable than regenerating from scratch.
 - **`baseline __geminiBaseSrcs missing` or `genId mismatch`**: The page was refreshed/navigated mid-run or reused by another task. Restart the flow cleanly with the agent based on the actual page state; the script will not pass off an old image from the page as the new one.
-- **`await_send_confirm` or `send_unknown` returned**: `await_send_confirm` means the prompt, ratio and baseline are prepared but **nothing was sent** — confirm the target and the quota cost, and the agent re-runs with `sendConfirmed: true`; `send_unknown` means it is **unknown** whether the click landed (timeout, disconnect or an unparsable result): the script preserves the pre-send baseline and `genId`, never clicks a second time and **never claims that no quota was spent** — check the page (is the prompt box empty, is there a stop button, is there a new image) before deciding, and if the prompt really was sent, continue Stage 2 with that `genId`.
+- **`await_send_confirm` or `send_unknown` returned**: `await_send_confirm` means the script stopped **before any browser call** — nothing was opened, typed, ratio-selected or baselined, so nothing was left behind — confirm the target and the quota cost, and the agent re-runs the submit stage from scratch with `sendConfirmed: true`; `send_unknown` means it is **unknown** whether the click landed (timeout, disconnect or an unparsable result): the script preserves the pre-send baseline and `genId`, never clicks a second time and **never claims that no quota was spent** — check the page (is the prompt box empty, is there a stop button, is there a new image) before deciding, and if the prompt really was sent, continue Stage 2 with that `genId`.
 - **Verification failed and you want a new image**: any new generation or reference-image upload sends content to Gemini and spends additional subscription quota, so the agent explains it and asks for your explicit confirmation instead of regenerating on its own.
 - **Rejected prompts or quota exhaustion**: The plugin follows Google's own quota and content moderation rules. If Gemini shows a refusal or quota notice in the page, adjust the prompt wording or check your Google account quota.
-- **Closing tabs and keeping result pages**: When you confirm you are done and want cleanup, the agent closes only the single tab recorded for this run via `tab_close({ tabId })` — never a whole group. When you **explicitly ask to keep the result page(s) open**, the agent calls `group_done({ groupId, keep: true })`: in the official extension this closes **0 tabs** and only collapses the group marked `✓` while excluding it from the ~30-minute idle auto-reaper (merely skipping `tab_close` does not survive idle reaping; for a shared group, the whole group is marked kept without closing any tab, and the agent tells you the group name). If `keep: true` is rejected because the group belongs to another conversation, the agent honestly reports where the tab is and that idle auto-cleanup may still close it.
+- **Closing tabs and keeping result pages**: When you confirm you are done and want cleanup, the agent closes only the single tab recorded for this run via `tab_close({ tabId, browser })` — never a whole group. When you **explicitly ask to keep the result page(s) open**, the agent calls `group_done({ groupId: Number(groupId), keep: true, browser })`: in the official extension this closes **0 tabs** and only collapses the group marked `✓` while excluding it from the ~30-minute idle auto-reaper (merely skipping `tab_close` does not survive idle reaping; for a shared group, the whole group is marked kept without closing any tab, and the agent tells you the group name). If `keep: true` is rejected because the group belongs to another conversation, the agent honestly reports where the tab is and that idle auto-cleanup may still close it.
 
 ## Privacy and network behavior
 

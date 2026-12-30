@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "gemini-image",
   "displayName": "Gemini Image Generator",
-  "version": "1.2.8",
+  "version": "1.2.9",
   "description": "Generate covers, posters and infographics with the Gemini web image workbench (Nano Banana 3) in your logged-in Chrome, using your Google subscription quota instead of an API key; supports 2.35:1 cover cropping and text verification. Works with both the English and the Chinese Gemini UI.",
   "author": "yujuntea",
   "icon": "icon.png",

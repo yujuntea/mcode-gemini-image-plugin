@@ -66,13 +66,15 @@
 
 仅用于本地图片解码和可选裁剪，无需安装任何 npm 包。请确认 Agent 可调用的 Python 3（`python3`，Windows 上通常是 `python`）带 Pillow：
 
+`-I` 让解释器忽略当前目录与 `PYTHONPATH`，避免工作区里的同名 `PIL.py`／`json.py` 被当成依赖；如果 Pillow 装在用户 site-packages 里，`-I` 会把它一起禁用，此时改在可信目录（如上例 `/tmp`）执行并把 `-I` 换成 `-E`（`-E` 仍然忽略 `PYTHONPATH`，但保留用户 site-packages；Python 3.11+ 可再加 `-P`）。不要去掉隔离参数后在工作区根目录执行。
+
 ```bash
-python3 -c "import sys, PIL; print(sys.executable, PIL.__version__)"
+cd /tmp && python3 -I -c "import sys, PIL; print(sys.executable, PIL.__version__)"
 # 若报 ModuleNotFoundError，用同一个 python3 安装：
 python3 -m pip install Pillow
 ```
 
-Windows 上把上面两条命令里的 `python3` 换成 `python`。
+Windows 上把上面两条命令里的 `python3` 换成 `python`，并把 `cd /tmp` 换成 `cd $env:TEMP`（PowerShell）或 `cd %TEMP%`（cmd）——只要是工作区之外的可信目录即可（`-I` 已让解释器不从当前目录找模块）。
 
 - **若 pip 报 `externally-managed-environment`**（如 Homebrew Python 受 PEP 668 保护）：用 `python3 -m venv <目录>` 建虚拟环境并在其中 `pip install Pillow`，然后把该虚拟环境的 `bin`（Windows 为 `Scripts`）目录加进 Agent 的 `PATH`，或改用 python.org 官方安装版。第 3 段会先试 `python3`，只要 `--init` 失败（起不来、没装 Pillow 等）就自动回退 `python`。
 - **多 Python 解释器问题**：macOS 常有 `/usr/bin/python3` 与 Homebrew/官网安装版等多个 `python3`；Windows 上通常只有 `python`。如果你在终端里能 import Pillow、插件里却报缺模块，多半是 Agent 进程解析到了另一个解释器，告诉 Agent 用哪个解释器路径即可。
@@ -81,7 +83,7 @@ Windows 上把上面两条命令里的 `python3` 换成 `python`。
 
 在桌面端对话里把下面这句发给 Agent，一次性检查官方插件、Chrome 连接和 Pillow（不会触发任何生图）：
 
-> 「帮我检查 MCode 官方「浏览器扩展」(`mcode-browser`) 插件是否启用、我的 Chrome 浏览器扩展能否连上，并用 `python3 -c 'import PIL'`（Windows 上用 `python -c "import PIL"`）检查 Pillow 是否可用，只检查不生图。」
+> 「帮我检查 MCode 官方「浏览器扩展」(`mcode-browser`) 插件是否启用、我的 Chrome 浏览器扩展能否连上，并在工作区之外的可信目录（如 `/tmp`；Windows 用 `%TEMP%`）用 `python3 -I -c 'import PIL'`（Windows 上用 `python -I -c "import PIL"`）检查 Pillow 是否可用，只检查不生图。」
 
 ## 安装本插件（Gemini 生图）
 
@@ -115,10 +117,10 @@ Windows 上把上面两条命令里的 `python3` 换成 `python`。
 - **排队久 / 返回 `pending: true`**：Gemini 高峰排队可能超过 4 分钟。第 2 段单次最多等约 280 秒，没等到会返回 `pending: true`，Agent 原样重跑第 2 段即可续等；不要因为慢就手动重跑第 1 段。
 - **图里的文字或数字写错了**：优先在**同一个对话**里发局部改图指令（如「只把右上角的 6 月改成 7 月，其它完全不变」），比整张重抽稳定。
 - **报 `baseline __geminiBaseSrcs missing` 或 `genId mismatch`**：多半是生成途中页面被刷新/跳转，或标签页被别的任务复用。让 Agent 按页面实际状态重新走流程即可，不会拿页面旧图充数。
-- **返回 `await_send_confirm` 或 `send_unknown`**：`await_send_confirm` 表示脚本已把提示词、比例与基线都准备好但**没有发送**，需要你确认目标与额度后由 Agent 带 `sendConfirmed: true` 重跑；`send_unknown` 表示点击是否生效**未知**（超时／断连／结果无法解析），脚本保留发送前基线与 `genId`、不会补点第二次，也**不会声称未扣额度**——此时应先看页面（输入框是否清空、是否出现停止按钮、是否已有新图）再决定，确认确实已发出就直接用该 `genId` 续跑第 2 段。
+- **返回 `await_send_confirm` 或 `send_unknown`**：`await_send_confirm` 表示脚本在**任何浏览器调用之前**就停下了——尚未开页、写入提示词、选比例或保存基线，什么都没留下；需要你确认目标与额度后由 Agent 带 `sendConfirmed: true` 从头重跑提交阶段；`send_unknown` 表示点击是否生效**未知**（超时／断连／结果无法解析），脚本保留发送前基线与 `genId`、不会补点第二次，也**不会声称未扣额度**——此时应先看页面（输入框是否清空、是否出现停止按钮、是否已有新图）再决定，确认确实已发出就直接用该 `genId` 续跑第 2 段。
 - **核对不通过想重抽**：任何新一轮生成或参考图上传都会向 Gemini 发送内容并额外消耗订阅额度，Agent 会先向你说明并取得明确确认，不会自行重抽。
 - **审核拒图或额度用尽**：插件遵守 Google 自身的额度与内容审核规则。若 Gemini 页面提示额度耗尽或拒绝生成，调整提示词措辞或查看 Google 账号额度状态。
-- **标签页收尾与保留结果页**：需要清理时（你确认看完、让 Agent 清理），Agent 只用 `tab_close({ tabId })` 关闭本轮记录的那一个标签，**不整组关闭**。你**明确要求保留结果页**时，Agent 会调用 `group_done({ groupId, keep: true })`——官方扩展中这个参数**关闭 0 个标签**，只把标签组折叠标 `✓` 并排除「闲置约 30 分钟整组自动清理」（仅「不关标签」防不住闲置回收；若组被多任务共享，整组会被标记保留，Agent 会向你说明组名）。若共享组归属其它会话导致 `keep: true` 调用被拒，Agent 会如实告诉你标签位置与可能的闲置回收时间，不会谎称已防回收。
+- **标签页收尾与保留结果页**：需要清理时（你确认看完、让 Agent 清理），Agent 只用 `tab_close({ tabId, browser })` 关闭本轮记录的那一个标签，**不整组关闭**。你**明确要求保留结果页**时，Agent 会调用 `group_done({ groupId: Number(groupId), keep: true, browser })`——官方扩展中这个参数**关闭 0 个标签**，只把标签组折叠标 `✓` 并排除「闲置约 30 分钟整组自动清理」（仅「不关标签」防不住闲置回收；若组被多任务共享，整组会被标记保留，Agent 会向你说明组名）。若共享组归属其它会话导致 `keep: true` 调用被拒，Agent 会如实告诉你标签位置与可能的闲置回收时间，不会谎称已防回收。
 
 ## 网络访问与数据处理说明（隐私）
 
