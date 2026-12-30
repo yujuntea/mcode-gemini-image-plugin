@@ -7,10 +7,21 @@ Usage:
 Prints one ASCII-only JSON object to stdout; exits 1 on failure (argument errors included).
 
 Output safety:
-  * Every planned output name is reserved exclusively (O_CREAT|O_EXCL) inside the target
-    directory before anything is written, so two runs in the same directory never overwrite
-    each other. When a name is already taken the whole group is renamed with a "-N" suffix
-    and the actual paths are returned in "files".
+  * Both the ordinary and the explicit-overwrite mode take the same exclusive lock on one
+    (output directory, prefix) output group for the whole run, so an overwrite run can never
+    take over a placeholder another run is still writing and no two runs of the same group
+    interleave. The lock is an OS file lock (released automatically if the process dies) kept
+    on a hidden 0600 file ".gemini-cover-<hash>.lock" in the target directory; the lock file
+    itself is never unlinked (unlinking a lock file another process already opened would let
+    two processes hold the same lock on different inodes). A second run of the same group in
+    the same directory fails with a JSON error (ok=false, code="locked") and writes nothing; only real lock
+     contention (EAGAIN/EWOULDBLOCK, or EACCES/EDEADLOCK on Windows) is reported as code="locked", any other
+     lock error (for example a filesystem that does not support flock) is reported as a plain failure.
+  * In the ordinary mode every planned output name is reserved exclusively (O_CREAT|O_EXCL)
+    inside the target directory before anything is written. When a name is already taken the
+    whole group is renamed with a "-N" suffix and the actual paths are returned in "files".
+    Each placeholder records its (st_dev, st_ino) from the open descriptor, and a release only
+    unlinks a placeholder whose inode is still this run's placeholder.
   * Bytes are written to an exclusive temp file inside the target directory, handed to Pillow
     as a file object, then moved into place with os.replace, which never follows a symlink at
     the destination.
@@ -22,6 +33,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
+import hashlib
 import io
 import json
 import math
@@ -30,6 +43,15 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
 
 from PIL import Image
 
@@ -58,17 +80,114 @@ def to_rgb(im: Image.Image) -> Image.Image:
     return im.convert("RGB")
 
 
-def _reserve(path: Path) -> bool:
-    """Exclusively create an empty placeholder; False when the name is already taken.
+def _reserve(path: Path):
+    """Exclusively create an empty placeholder; None when the name is already taken.
 
-    Created with mode 0o600 (never world-readable by default); the final file's mode is settled in safe_save.
+    Returns the placeholder's (st_dev, st_ino) ownership record, read from the open descriptor itself (never from a
+    later path lookup), so a release can verify the file at that path is still this run's placeholder. Created with
+    mode 0o600 (never world-readable by default); the final file's mode is settled in safe_save.
     """
     try:
         fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
-        return False
-    os.close(fd)
-    return True
+        return None
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return (st.st_dev, st.st_ino)
+
+
+def _lock_name(prefix: str) -> str:
+    digest = hashlib.sha256(prefix.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    return f".gemini-cover-{digest}.lock"
+
+
+class _GroupLock:
+    """Exclusive, non-blocking OS lock on one (output directory, prefix) output group.
+
+    Ordinary and explicit-overwrite runs take this same lock, so an overwrite run can never replace a placeholder
+    another run is still writing, and a plain run never races an overwrite. The OS releases the lock when the
+    process exits, so a crashed run leaves no stale lock. The lock file is deliberately never unlinked: another
+    process may already have opened it, and unlinking it would let two processes hold the "same" lock on different
+    inodes. The file is empty apart from a best-effort owner token and is excluded from all output-name planning.
+    """
+
+    def __init__(self, out_dir: Path, prefix: str, token: str):
+        self.path = out_dir / _lock_name(prefix)
+        self.prefix = prefix
+        self.token = token
+        self.fd = None
+
+    def _locked_error(self, cause: OSError) -> ValueError:
+        return ValueError(
+            "another cover_tools run is writing this output group (directory "
+            + str(self.path.parent) + ", prefix " + repr(self.prefix) + "); nothing was written — retry after it finishes"
+        )
+
+    def acquire(self) -> None:
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(self.path), flags, 0o600)
+        except OSError as e:
+            raise ValueError(f"cannot open the output-group lock {self.path}: {e}") from e
+        ok = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"refusing to use a non-regular output-group lock: {self.path}")
+            try:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as e:
+                        if getattr(e, "errno", None) in (errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+                            raise self._locked_error(e) from e
+                        raise ValueError(f"cannot lock the output-group lock {self.path}: {e}") from e
+                elif msvcrt is not None:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    except OSError as e:
+                        if getattr(e, "errno", None) in (errno.EACCES, getattr(errno, "EDEADLOCK", errno.EACCES)):
+                            raise self._locked_error(e) from e
+                        raise ValueError(f"cannot lock the output-group lock {self.path}: {e}") from e
+                else:
+                    raise ValueError("no file-locking primitive is available on this platform")
+            except OSError as e:
+                raise ValueError(f"cannot lock the output-group lock {self.path}: {e}") from e
+            self.fd = fd
+            ok = True
+            try:
+                os.ftruncate(fd, 0)
+                os.write(fd, json.dumps({"token": self.token, "pid": os.getpid()}).encode("ascii"))
+            except OSError:
+                pass
+        finally:
+            if not ok:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
+
+    def release(self) -> None:
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 class _NameTaken(Exception):
@@ -82,8 +201,17 @@ class _JsonArgumentParser(argparse.ArgumentParser):
         raise ValueError('argument error: ' + message)
 
 
-def _release(paths) -> None:
-    for p in paths:
+def _release(owned) -> None:
+    """Unlink only placeholders that are still this run's own placeholder (same device and inode)."""
+    for p, owner in owned:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if (st.st_dev, st.st_ino) != owner:
+            continue
         try:
             os.unlink(p)
         except OSError:
@@ -119,7 +247,7 @@ def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bo
                 st = os.lstat(p)
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     raise ValueError(f"refusing to overwrite a non-regular file: {p}")
-            targets.append((p, kind, False))
+            targets.append((p, kind, False, None))
         return targets, ""
 
     for k in range(0, 10000):
@@ -127,15 +255,16 @@ def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bo
         try:
             for name, kind in names(k):
                 p = checked(out_dir / name)
-                if not _reserve(p):
+                owner = _reserve(p)
+                if owner is None:
                     raise _NameTaken()
-                reserved.append((p, kind, True))
+                reserved.append((p, kind, True, owner))
             return reserved, ("" if k == 0 else f"-{k}")
         except _NameTaken:
-            _release([p for p, _k, _r in reserved])
+            _release([(p, owner) for p, _k, _r, owner in reserved if owner is not None])
         except BaseException:
             # An unexpected failure (OSError, a target escaping out_dir, ...) must not leave placeholders behind.
-            _release([p for p, _k, _r in reserved])
+            _release([(p, owner) for p, _k, _r, owner in reserved if owner is not None])
             raise
     raise ValueError(f"could not reserve free output names in {out_dir}")
 
@@ -186,8 +315,9 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=True))
         return 1
 
-    reserved_paths: list[Path] = []
+    reserved: list[tuple[Path, tuple]] = []
     pending: set[str] = set()
+    lock = None
     try:
         if not math.isfinite(args.aspect) or not (0.2 <= args.aspect <= 10):
             raise ValueError("--aspect must be a finite number between 0.2 and 10")
@@ -230,21 +360,24 @@ def main() -> int:
                 raise ValueError(f"crop dimensions invalid for --aspect {args.aspect}: {crop.size}, h900={h900}, hbig={hbig}")
 
         out_dir.mkdir(parents=True, exist_ok=True)
+        lock = _GroupLock(out_dir, prefix, os.urandom(8).hex())
+        lock.acquire()
         targets, suffix = plan_targets(out_dir, prefix, args.mode, h900, args.overwrite)
-        reserved_paths = [p for p, _kind, reserved in targets if reserved]
-        pending = {str(p) for p, _k, _r in targets if _r}
+        reserved = [(p, owner) for p, _kind, is_reserved, owner in targets if is_reserved and owner is not None]
+        pending = {str(p) for p, _k, is_reserved, _o in targets if is_reserved}
         written = []
-        for path, kind, _reserved in targets:
+        for path, kind, is_reserved, _owner in targets:
+            keep_mode = not is_reserved
             if kind == "png":
-                safe_save(im, path, "PNG", keep_mode=not _reserved)
+                safe_save(im, path, "PNG", keep_mode=keep_mode)
                 written.append({"file": str(path), "w": w, "h": h})
             elif kind == "jpg900":
-                safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", keep_mode=not _reserved, quality=92)
+                safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", keep_mode=keep_mode, quality=92)
                 written.append({"file": str(path), "w": 900, "h": h900})
             else:
                 wbig = 2400
                 hbig = max(1, round(wbig / args.aspect))
-                safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", keep_mode=not _reserved, quality=92)
+                safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", keep_mode=keep_mode, quality=92)
                 written.append({"file": str(path), "w": wbig, "h": hbig})
             # This file is complete: it is no longer a placeholder to release on a later failure.
             pending.discard(str(path))
@@ -263,15 +396,21 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=True))
         return 0
     except BaseException as e:
-        # The single release place: only placeholders still in this run's pending set are removed, and the ownership
-        # record is dropped as soon as they are released. Never infer ownership from file size: another run may have
-        # reserved the same name in the meantime.
-        _release([p for p in reserved_paths if str(p) in pending])
+        # The single release place: only placeholders still in this run's pending set AND still carrying this run's
+        # (st_dev, st_ino) ownership record are removed (a file another process put at that path in the meantime is
+        # never deleted). The ownership record is dropped as soon as they are released.
+        _release([(p, owner) for p, owner in reserved if str(p) in pending])
         pending.clear()
         if not isinstance(e, Exception):
             raise
-        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=True))
+        out = {"ok": False, "error": str(e)}
+        if "another cover_tools run is writing this output group" in str(e):
+            out["code"] = "locked"
+        print(json.dumps(out, ensure_ascii=True))
         return 1
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 if __name__ == "__main__":
