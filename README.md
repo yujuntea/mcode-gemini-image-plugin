@@ -66,15 +66,15 @@
 
 仅用于本地图片解码和可选裁剪，无需安装任何 npm 包。请确认 Agent 可调用的 Python 3（`python3`，Windows 上通常是 `python`）带 Pillow：
 
-`-I` 让解释器忽略当前目录与 `PYTHONPATH`，避免工作区里的同名 `PIL.py`／`json.py` 被当成依赖；如果 Pillow 装在用户 site-packages 里，`-I` 会把它一起禁用，此时改在可信目录（如上例 `/tmp`）执行并把 `-I` 换成 `-E`（`-E` 仍然忽略 `PYTHONPATH`，但保留用户 site-packages；Python 3.11+ 可再加 `-P`）。不要去掉隔离参数后在工作区根目录执行。
+`-I` 让解释器忽略当前目录、`PYTHONPATH` 与用户 site-packages，因此工作区里的同名 `PIL.py`／`json.py` 不会被当成依赖，也**不需要**把任何目录（包括共享的 `/tmp`）当作可信目录，直接在当前目录运行即可。若 Pillow 装在用户 site-packages 里（`-I` 会连它一起禁用），用下面这种显式追加用户 site 的写法（仍在 `-I` 下，当前目录依旧不参与导入）：`python3 -I -c "import site,sys; sys.path.append(site.getusersitepackages()); import PIL; print(sys.executable, PIL.__version__)"`。不要去掉 `-I` 之后在工作区根目录执行。
 
 ```bash
-cd /tmp && python3 -I -c "import sys, PIL; print(sys.executable, PIL.__version__)"
-# 若报 ModuleNotFoundError，用同一个 python3 安装：
-python3 -m pip install Pillow
+python3 -I -c "import sys, PIL; print(sys.executable, PIL.__version__)"
+# 若报 ModuleNotFoundError，用同一个 python3 安装（-I 同样排除当前目录，可在任意目录执行）：
+python3 -I -m pip install Pillow
 ```
 
-Windows 上把上面两条命令里的 `python3` 换成 `python`，并把 `cd /tmp` 换成 `cd $env:TEMP`（PowerShell）或 `cd %TEMP%`（cmd）——只要是工作区之外的可信目录即可（`-I` 已让解释器不从当前目录找模块）。
+Windows 上把上面两条命令里的 `python3` 换成 `python`；两条命令都带 `-I`，当前目录、`PYTHONPATH` 与用户 site-packages 都不参与导入，所以**不需要** `cd` 到 `/tmp`、`%TEMP%` 等任何目录——不要把共享临时目录当成可信目录。
 
 - **若 pip 报 `externally-managed-environment`**（如 Homebrew Python 受 PEP 668 保护）：用 `python3 -m venv <目录>` 建虚拟环境并在其中 `pip install Pillow`，然后把该虚拟环境的 `bin`（Windows 为 `Scripts`）目录加进 Agent 的 `PATH`，或改用 python.org 官方安装版。第 3 段会先试 `python3`，只要 `--init` 失败（起不来、没装 Pillow 等）就自动回退 `python`。
 - **多 Python 解释器问题**：macOS 常有 `/usr/bin/python3` 与 Homebrew/官网安装版等多个 `python3`；Windows 上通常只有 `python`。如果你在终端里能 import Pillow、插件里却报缺模块，多半是 Agent 进程解析到了另一个解释器，告诉 Agent 用哪个解释器路径即可。
@@ -83,7 +83,7 @@ Windows 上把上面两条命令里的 `python3` 换成 `python`，并把 `cd /t
 
 在桌面端对话里把下面这句发给 Agent，一次性检查官方插件、Chrome 连接和 Pillow（不会触发任何生图）：
 
-> 「帮我检查 MCode 官方「浏览器扩展」(`mcode-browser`) 插件是否启用、我的 Chrome 浏览器扩展能否连上，并在工作区之外的可信目录（如 `/tmp`；Windows 用 `%TEMP%`）用 `python3 -I -c 'import PIL'`（Windows 上用 `python -I -c "import PIL"`）检查 Pillow 是否可用，只检查不生图。」
+> 「帮我检查 MCode 官方「浏览器扩展」(`mcode-browser`) 插件是否启用、我的 Chrome 浏览器扩展能否连上，并用 `python3 -I -c 'import PIL'`（Windows 上用 `python -I -c "import PIL"`；任意目录执行即可，`-I` 下当前目录不参与导入）检查 Pillow 是否可用，只检查不生图。」
 
 ## 安装本插件（Gemini 生图）
 

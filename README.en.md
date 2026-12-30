@@ -66,15 +66,15 @@ The official「浏览器扩展」plugin is the local bridge; the actual browser 
 
 Only used locally to decode images and optionally crop them; no npm packages needed. Check that the Python 3 interpreter visible to the agent (`python3`, or `python` on Windows) has Pillow:
 
-`-I` makes the interpreter ignore the current directory and `PYTHONPATH`, so a same-named `PIL.py` / `json.py` in the workspace cannot be mistaken for the dependency. If Pillow lives in the user site-packages, `-I` disables it too; in that case run the same check from the trusted directory (as above, `/tmp`) with `-E` instead of `-I` (`-E` still ignores `PYTHONPATH` but keeps the user site-packages; on Python 3.11+ add `-P`). Never drop the isolation flag and run from the workspace root.
+`-I` makes the interpreter ignore the current directory, `PYTHONPATH` and the user site-packages, so a same-named `PIL.py` / `json.py` in the workspace cannot be mistaken for the dependency — and no directory (not even a shared `/tmp`) has to be treated as trusted: run the commands from any directory. If Pillow lives in the user site-packages (so `-I` hides it too), append that path explicitly while staying isolated: `python3 -I -c "import site,sys; sys.path.append(site.getusersitepackages()); import PIL; print(sys.executable, PIL.__version__)"`. Never drop `-I` and run from the workspace root.
 
 ```bash
-cd /tmp && python3 -I -c "import sys, PIL; print(sys.executable, PIL.__version__)"
-# If ModuleNotFoundError is raised, install into that same interpreter:
-python3 -m pip install Pillow
+python3 -I -c "import sys, PIL; print(sys.executable, PIL.__version__)"
+# If ModuleNotFoundError is raised, install into that same interpreter (`-I` excludes the current directory here too; run it from any directory):
+python3 -I -m pip install Pillow
 ```
 
-On Windows, replace `python3` with `python` in both commands above, and replace `cd /tmp` with `cd $env:TEMP` (PowerShell) or `cd %TEMP%` (cmd) — any trusted directory outside the workspace will do (`-I` already keeps the interpreter from loading modules from the current directory).
+On Windows, replace `python3` with `python` in both commands above; both carry `-I`, so the current directory, `PYTHONPATH` and the user site-packages are never searched — there is no need to `cd` to `/tmp` or `%TEMP%` (do not treat a shared temp directory as a trusted directory).
 
 - **If pip reports `externally-managed-environment`** (e.g., Homebrew Python protected by PEP 668): create a virtual environment with `python3 -m venv <dir>` and `pip install Pillow` inside it, then put that environment's `bin` directory (on Windows: `Scripts`) on the agent's `PATH`, or switch to a python.org installer build. Stage 3 tries `python3` first and falls back to `python` whenever `--init` fails (cannot start, no Pillow, and so on).
 - **Multiple Python interpreters**: macOS often has both `/usr/bin/python3` and Homebrew/python.org builds; Windows usually only has `python`. If Pillow imports in your terminal but fails inside MiniMax Code, the agent is resolving a different interpreter — tell the agent which interpreter path to use.
@@ -83,7 +83,7 @@ On Windows, replace `python3` with `python` in both commands above, and replace 
 
 Send this to the agent in a desktop conversation — it checks the MCode plugin, the Chrome connection, and Pillow without generating any image:
 
-> "Check that the official MiniMax Code plugin 「浏览器扩展」 (`mcode-browser`) is installed and enabled, that my Chrome MiniMax Code extension is connected, and that `cd /tmp && python3 -I -c 'import PIL'` works (on Windows run it from `%TEMP%`: `python -I -c "import PIL"`). Only check readiness — do not generate any image."
+> "Check that the official MiniMax Code plugin 「浏览器扩展」 (`mcode-browser`) is installed and enabled, that my Chrome MiniMax Code extension is connected, and that `python3 -I -c 'import PIL'` works (on Windows: `python -I -c "import PIL"`; run it from any directory, `-I` keeps the current directory out of the import path). Only check readiness — do not generate any image."
 
 ## Install this plugin (Gemini image)
 

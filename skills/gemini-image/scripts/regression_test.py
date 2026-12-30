@@ -135,21 +135,38 @@ const tools = {
   bash: async ({ command }) => {
     bashCommands.push(command);
     const cleanupsSoFar = bashCommands.filter((c) => c.endsWith('--cleanup')).length;
+    if (command.endsWith('--init') && process.env.REG_INIT_RESIDUAL === '1') {
+      return { isError: false, output: 'could not prepare the private temp directory: simulated failure' + String.fromCharCode(10) + 'residual: private directory left behind after a failed --init: /tmp/gemini_cover_probe' + String.fromCharCode(10), data: { exitCode: 4 } };
+    }
+    if (command.endsWith('--run') && process.env.REG_RUN_NO_JSON === '1') {
+      return { isError: false, output: 'no json receipt here' + String.fromCharCode(10), data: { exitCode: 0 } };
+    }
+    if (command.endsWith('--run') && process.env.REG_RUN_FAIL_RESIDUAL_MULTI === '1') {
+      return { isError: false, output: 'residual: first leftover' + String.fromCharCode(10) + 'residual: second leftover' + String.fromCharCode(10) + '{"ok": false, "error": "simulated decode failure"}', data: { exitCode: 1 } };
+    }
     if (command.endsWith('--run') && process.env.REG_RUN_FAIL === '1') {
       // the real runner's finally block removes the runner/config/state (and the private dir) before exiting non-zero
       if (process.env.REG_RUN_FAIL_REMOVES_RUNNER === '1') { for (const p of writtenPaths.slice()) { try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (e) {} } }
-      const residual = process.env.REG_RUN_FAIL_RESIDUAL === '1' ? 'residual: simulated leftover from a failed --run' + String.fromCharCode(10) : '';
+      const residual = process.env.REG_RUN_FAIL_GLUED_RESIDUAL === '1' ? 'abcresidual: simulated glued leftover from a failed --run' + String.fromCharCode(10) : (process.env.REG_RUN_FAIL_RESIDUAL === '1' ? 'residual: simulated leftover from a failed --run' + String.fromCharCode(10) : '');
       return { isError: false, output: residual + '{"ok": false, "error": "simulated decode failure"}', data: { exitCode: 1 } };
     }
     // the real tools.bash reports "command not found" as isError:false + exitCode 127 (never isError:true)
     if (command.startsWith('python ') && process.env.REG_BASH_127 === '1') {
       return { isError: false, output: '/bin/bash: line 1: python: command not found', data: { exitCode: 127 } };
     }
+    if (command.endsWith('--cleanup') && cleanupsSoFar === 1 && process.env.REG_CLEANUP_RESIDUAL_MULTI === '1') {
+      return { isError: false, output: 'residual: first cleanup problem' + String.fromCharCode(10) + 'residual: second cleanup problem' + String.fromCharCode(10), data: { exitCode: 6 } };
+    }
     if (command.endsWith('--cleanup') && cleanupsSoFar === 1 && process.env.REG_CLEANUP_RESIDUAL === '1') {
       return { isError: false, output: 'residual: simulated leftover private dir', data: { exitCode: 6 } };
     }
     if (command.endsWith('--cleanup') && cleanupsSoFar === 1 && process.env.REG_CLEANUP_FAIL_FIRST === '1') {
       return { isError: false, output: 'simulated cleanup failure', data: { exitCode: 2 } };
+    }
+    if (command.endsWith('--run') && process.env.REG_CORRUPT_CFG_STATE === '1') {
+      for (const f of fs.readdirSync(process.cwd())) {
+        if (f.indexOf('.__gemini_cover_run_') === 0 && f.endsWith('.json')) fs.writeFileSync(process.cwd() + '/' + f, '{bad');
+      }
     }
     try {
       const cp = require('child_process');
@@ -166,7 +183,8 @@ const tools = {
       if (command.endsWith('--run') && process.env.REG_RUN_RESIDUAL === '1') return { isError: false, output: stdout + 'residual: simulated leftover from --run' + String.fromCharCode(10), data: { exitCode: 0 } };
       return { isError: false, output: stdout, data: { exitCode: 0 } };
     } catch (e) {
-      return { isError: true, output: String(e.stdout || '') + String(e.stderr || e.message), data: { exitCode: e.status || 1 } };
+      // the real tools.bash reports a non-zero exit with isError:false and data.exitCode, never isError:true
+      return { isError: false, output: String(e.stdout || '') + String(e.stderr || e.message), data: { exitCode: e.status || 1 } };
     }
   },
   'mcp__mcode-browser__evaluate': async (args) => {
@@ -216,6 +234,7 @@ function makeTools(opts = {}) {
   // the type-branch saveBaseline, otherwise Stage 2 would accept an image lazy-loaded into that old reply.
   const replyNodesByTab = {};
   const rec = (op, tabId, extra) => { state.calls.push({ op, tabId: tabId != null ? tabId : null, ...(extra || {}) }); };
+  const mkReplyNode = () => ({ matches: (sel) => /message-content|model-response|response-container|generated/.test(sel), parentElement: null });
 
   function getDomForTab(tabId, locObj) {
     if (!editorsByTab[tabId]) editorsByTab[tabId] = makePromptEditor('OLD_PROMPT', L.editor);
@@ -266,6 +285,11 @@ function makeTools(opts = {}) {
       click: () => {
         state.sendClicksTotal += 1;
         (state.sentTextsByTab[tabId] = state.sentTextsByTab[tabId] || []).push(editor.innerText);
+        if (!opts.directClickDoesNothing) setEditorText(editor, '');
+        if (opts.directClickRemovesEditor) editor.__removed = true;
+        if (opts.directClickAddsNewReplyImg) imgs.push({ isConnected: true, src: 'blob:new-reply-' + tabId, alt: '', naturalWidth: 1344, parentElement: mkReplyNode() });
+        if (opts.directClickAddsOldReplyImg) { const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode()); imgs.push({ isConnected: true, src: 'blob:old-reply-' + tabId, alt: '', naturalWidth: 1344, parentElement: rn }); }
+        if (opts.directClickAddsUnrelatedImg) imgs.push({ isConnected: true, src: 'blob:unrelated-' + tabId, alt: '', naturalWidth: 1344, parentElement: null });
       },
     };
     const buttons = [];
@@ -276,7 +300,7 @@ function makeTools(opts = {}) {
       editor, imgs,
       fakeDoc: {
         querySelectorAll: (sel) => {
-          if (sel.indexOf('message-content') === 0) { const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = { tagName: 'MODEL-RESPONSE' }); return [rn]; }
+          if (sel.indexOf('message-content') === 0) { const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode()); return [rn]; }
           if (sel === 'img') return imgs;
           if (sel === 'button') return opts.stopButtonPresent ? [stopBtn] : [];
           if (sel === 'button, [role=button]') {
@@ -289,6 +313,7 @@ function makeTools(opts = {}) {
           if (sel === '[role="menu"]') return [];
           if (sel === '[contenteditable="true"],[role="textbox"]') {
             if (opts.editorMissing) return [decoysByTab[tabId]];
+            if (editor.__removed) return [];
             return opts.decoyVisibleFirst ? [decoysByTab[tabId], editor] : [editor];
           }
           return [];
@@ -320,15 +345,24 @@ function makeTools(opts = {}) {
       if (opts.groupStatusUnparsable) {
         return { isError: false, output: 'Group 555 is not available any more: it was closed, or the user renamed it and took it over.' };
       }
+      if (opts.contradictoryProbe && a.autoCreate === false) {
+        return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).\nYour MiniMax Code tab group "Shared" (groupId 555, 1 tab(s), last used just now):\n  • tabId 903: "about:blank" (about:blank)' };
+      }
       // The real extension creates a group WITH one about:blank tab, and only emits one header block: other conversations'
       // groups are listed as bare titles, without groupId or tab lines.
+      if (opts.freshGroupBadCreate && a.autoCreate === false) {
+        return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).' };
+      }
+      if (opts.freshGroupBadCreate) {
+        return { isError: false, output: 'Your MiniMax Code tab group "Shared" (groupId 556, 2 tab(s), last used just now) — in the user tab window:' };
+      }
       if (opts.freshGroup && a.autoCreate === false) {
         return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).' };
       }
       if (opts.freshGroup) {
         return { isError: false, output: 'Your MiniMax Code tab group "Shared" (groupId 556, 1 tab(s), last used just now) — in the user\'s Chrome window:\n  • tabId 903: "about:blank" (about:blank)\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page).' };
       }
-      const memberTitle = opts.memberTitleLooksLikeHeader ? 'Gemini (tab group groupId 999)' : 'Gemini (讨论 tabId 999)';
+      const memberTitle = opts.noGroupTitleDecoy ? 'No MiniMax Code group for this task yet. (tab)' : (opts.memberTitleLooksLikeHeader ? 'Gemini (tab group groupId 999)' : 'Gemini (讨论 tabId 999)');
       const tabLines = [
         '  • tabId 901: "' + memberTitle + '" (https://gemini.google.com/app/abc)',
         '  • tabId 902: "Gemini" (https://gemini.google.com/image)',
@@ -376,6 +410,7 @@ function makeTools(opts = {}) {
         state.sendClicksTotal += 1;
         const ed = editorsByTab[a.tabId];
         if (ed) { (state.sentTextsByTab[a.tabId] = state.sentTextsByTab[a.tabId] || []).push(ed.innerText); setEditorText(ed, ''); }
+        if (opts.directClickRemovesEditor && ed) ed.__removed = true;
       }
       return { isError: false, output: 'clicked' };
     },
@@ -385,10 +420,11 @@ function makeTools(opts = {}) {
       const isWrite = ex.includes("execCommand('insertText'");
       const isPrepare = ex.includes('__geminiBaseSrcs = new Set') && ex.includes('ratioOk');
       const isSend = ex.includes('sendBtn.click()');
+      const isVerify = ex.includes('newReplyImage');
       const isRecheck = ex.includes('newSincePre');
       const isPost = ex.includes('JSON.stringify({ ok: location.protocol');
-      const isBaselineSave = ex.includes('window.__geminiBaseSrcs instanceof Set');
-      const kind = isSleep ? 'sleep' : (isWrite ? 'write' : (isPrepare ? 'prepare' : (isSend ? 'send' : (isRecheck ? 'recheck' : (isPost ? 'post' : (isBaselineSave ? 'baseline' : 'other'))))));
+      const isBaselineSave = ex.includes('window.__geminiBaseSrcs instanceof Set') && !isVerify;
+      const kind = isSleep ? 'sleep' : (isWrite ? 'write' : (isPrepare ? 'prepare' : (isSend ? 'send' : (isVerify ? 'verify' : (isRecheck ? 'recheck' : (isPost ? 'post' : (isBaselineSave ? 'baseline' : 'other')))))));
       state.evaluatedKinds.push(kind);
       rec('evaluate', a.tabId, { kind, browser: a.browser });
       if (isSleep) return { isError: false, output: 'true' };
@@ -404,6 +440,7 @@ function makeTools(opts = {}) {
       if (opts.prepareFails && isPrepare) return { isError: true, output: 'simulated prepare evaluate failure' };
       if (opts.revertBeforePrepare && isPrepare) setEditorText(editor, 'STALE_AFTER_TYPE');
       if (opts.revertBeforeSend && isSend) setEditorText(editor, 'STALE_RIGHT_BEFORE_SEND');
+      if (opts.genIdDriftBeforeSend && isSend) win.__geminiGenId = 'other_run_gen';
       if (isRecheck) {
         if (opts.driftAtPreClickRecheck) { state.rechecks = (state.rechecks || 0) + 1; if (state.rechecks >= 2) setEditorText(editor, 'DRIFTED_BEFORE_CLICK'); }
         if (opts.driftBeforeFallback) setEditorText(editor, 'DRIFTED_BEFORE_FALLBACK');
@@ -503,6 +540,15 @@ const CONF = { sendConfirmed: true };
   out.freshGroup = await s({ freshGroup: true }, { prompt: 'PROMPT_FRESH', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.freshGroupExplicitTab = await s({ freshGroup: true }, { prompt: 'PROMPT_FRESH_EXPLICIT', groupTask: 'SharedTask', tabId: 888, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.blankTabInGroup = await s({ blankTabInGroup: 903 }, { prompt: 'PROMPT_BLANK', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickDoesNothing = await s({ directClickDoesNothing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickUnrelatedImg = await s({ directClickDoesNothing: true, directClickAddsUnrelatedImg: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickOldReplyImg = await s({ directClickDoesNothing: true, directClickAddsOldReplyImg: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickNewReplyImg = await s({ directClickDoesNothing: true, directClickAddsNewReplyImg: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickGenIdChanged = await s({ genIdDriftBeforeSend: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickRemovesEditor = await s({ directClickRemovesEditor: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.freshGroupBadCreate = await s({ freshGroupBadCreate: true }, { prompt: 'PROMPT_FRESH_BAD', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.blankTabWithNoGroupTitleDecoy = await s({ noGroupTitleDecoy: true, blankTabInGroup: 903 }, { prompt: 'PROMPT_DECOY_BLANK', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.contradictoryProbeHeader = await s({ contradictoryProbe: true, blankTabInGroup: 903 }, { prompt: 'PROMPT_CONTRADICT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.unreadableUrlTab = await s({ unreadableUrlTab: 904 }, { prompt: 'PROMPT_UNREADABLE', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.urlWithParensTab = await s({ urlWithParensTab: 905 }, { prompt: 'PROMPT_PARENS', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.blankTabTitleWithParens = await s({ blankTabTitleWithParens: 906 }, { prompt: 'PROMPT_BLANK_PARENS', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
@@ -518,10 +564,11 @@ const s1 = process.env.REG_STAGE1;
 const s2 = process.env.REG_STAGE2;
 const loc = { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' };
 const mkImg = (o) => {
-  // one stable reply node per image, like the real DOM (Stage 2 compares container identity against its baseline)
-  const respNode = o.inResponse ? { tagName: 'DIV' } : null;
+  // one stable reply node per image, like the real DOM (Stage 2 walks parentElement + matches against its baseline)
+  const respNode = o.inResponse ? { tagName: 'DIV', parentElement: null, matches: (sel) => /message-content|model-response|response-container|data-message-author-role/.test(sel) } : null;
   return {
     src: o.src, alt: o.alt || '', naturalWidth: o.w, naturalHeight: o.h,
+    parentElement: respNode,
     getBoundingClientRect: () => ({ width: 300, height: 200 }),
     decode: async () => {},
     closest: (sel) => (respNode && /message-content|model-response|response-container|generated/.test(sel)) ? respNode : null,
@@ -582,28 +629,43 @@ STAGE2_HARNESS = COMMON_JS + r"""
 const code = process.env.REG_STAGE2;
 // Each image gets ONE stable composer node and ONE stable reply node, like the real DOM: the reply node's identity is what
 // the candidate filter compares against the pre-send __geminiBaseResponses baseline.
+function mkNode(kind) {
+  return {
+    kind,
+    parentElement: null,
+    matches: (sel) => {
+      if (kind === 'stable') return /message-content|model-response|response-container|data-message-author-role/.test(sel);
+      if (kind === 'generated') return /generated/.test(sel);
+      return false;
+    },
+  };
+}
+// Each image lives in a node chain: stable reply root -> (optional generated wrapper) -> img, like the real DOM.
+// The candidate filter walks parentElement + matches (never Element.closest), so an img whose own class matches is not a node.
 function mkImg(o) {
-  const compNode = o.inComposer ? { tagName: 'FORM' } : null;
-  const respNode = o.inResponse ? { tagName: 'DIV' } : null;
+  const compNode = o.inComposer ? mkNode('composer') : null;
+  let stable = null;
+  let parent = null;
+  if (o.inResponse || o.inOldReply) { stable = mkNode('stable'); parent = stable; }
+  if (o.newStableReply) { stable = mkNode('stable'); parent = stable; }
+  if (o.onlyGeneratedWrapper) { parent = mkNode('generated'); }
+  if (o.oldReplyNewWrapper) { stable = mkNode('stable'); const gw = mkNode('generated'); gw.parentElement = stable; parent = gw; }
+  if (o.oldWrapperNewStable) { const ow = mkNode('generated'); stable = mkNode('stable'); stable.parentElement = ow; parent = stable; o.__ow = ow; }
   const img = {
-    __respNode: respNode,
+    __stableNode: stable,
+    __oldWrapper: o.__ow || null,
     src: o.src, alt: o.alt || '',
     naturalWidth: o.w, naturalHeight: o.h,
     getBoundingClientRect: () => ({ width: o.rw || 300, height: o.rh || 200 }),
     decode: async () => {},
     closest: (sel) => {
+      if (o.selfGenerated && /generated/.test(sel)) return img;
       if (compNode && /hidden-uploader|composer|input-area|form/.test(sel)) return compNode;
-      if (respNode && /message-content|model-response|response-container|generated/.test(sel)) return respNode;
       return null;
     },
   };
-  if (o.selfGenerated) {
-    // The image's own class contains generated (L2b-1 P2-L1): Element.closest() checks the element itself first, so a selector
-    // containing [class*=generated] matches the image itself; only the parent element's closest() reaches the reply container.
-    const ancestor = img.closest;
-    img.closest = (sel) => (/generated/.test(sel) ? img : ancestor(sel));
-    img.parentElement = { closest: (sel) => (respNode && /message-content|model-response|response-container|generated/.test(sel) ? respNode : null) };
-  }
+  img.parentElement = parent;
+  if (o.selfGenerated) img.matches = (sel) => /generated/.test(sel);
   return img;
 }
 async function scenario(kind) {
@@ -615,9 +677,14 @@ async function scenario(kind) {
   const win = kind === 'baselineMissing' ? {} : {
     __geminiBaseSrcs: new Set([oldSrc]),
     __geminiBaseImgs: new Set([oldImg]),
+    __geminiBaseResponses: new Set(),
     __geminiCoverPng: null,
     __geminiGenId: kind === 'genIdMismatch' ? 'other_run_gen' : 'g_stage2_1',
   };
+  if (kind === 'genIdChangesWhileWaiting') {
+    let reads = 0;
+    Object.defineProperty(win, '__geminiGenId', { configurable: true, get() { reads += 1; return reads <= 2 ? 'g_stage2_1' : 'other_run_gen'; } });
+  }
   const imgs = [oldImg];
   // Generated images always live inside this turn's model reply (a reply container that did not exist at baseline time).
   if (kind === 'happy') imgs.push(mkImg({ src: 'blob:new-1', alt: ', AI generated', w: 1344, h: 756, inResponse: true }));
@@ -638,21 +705,34 @@ async function scenario(kind) {
   if (kind === 'noContainerGenAlt') imgs.push(mkImg({ src: 'blob:gen-alt-no-container', alt: ', AI generated', w: 1344, h: 756 }));
   if (kind === 'oldReplyNewImage') {
     // a generated image inserted into a reply container that already existed at baseline time (lazy load / re-render)
-    const inOld = mkImg({ src: 'blob:old-reply-new-img', alt: ', AI generated', w: 1344, h: 756, inResponse: true });
-    win.__geminiBaseResponses = new Set([inOld.__respNode]);
+    const inOld = mkImg({ src: 'blob:old-reply-new-img', alt: ', AI generated', w: 1344, h: 756, inOldReply: true });
+    win.__geminiBaseResponses = new Set([inOld.__stableNode]);
     imgs.push(inOld);
   }
   if (kind === 'oldReplyNewNode') {
     // the same, but the whole image node is new while its reply container is old
-    const inOld2 = mkImg({ src: 'blob:old-reply-new-node', alt: '', w: 1344, h: 756, inResponse: true });
-    win.__geminiBaseResponses = new Set([inOld2.__respNode]);
+    const inOld2 = mkImg({ src: 'blob:old-reply-new-node', alt: '', w: 1344, h: 756, inOldReply: true });
+    win.__geminiBaseResponses = new Set([inOld2.__stableNode]);
     imgs.push(inOld2);
   }
+  if (kind === 'oldReplyNewWrapper') {
+    // a freshly inserted generated wrapper inside an old reply that lazy-loads a new image
+    const inWrap = mkImg({ src: 'blob:old-reply-new-wrapper', alt: '', w: 1344, h: 756, oldReplyNewWrapper: true });
+    win.__geminiBaseResponses = new Set([inWrap.__stableNode]);
+    imgs.push(inWrap);
+  }
+  if (kind === 'onlyGeneratedWrapper') imgs.push(mkImg({ src: 'blob:only-generated-wrapper', alt: '', w: 1344, h: 756, onlyGeneratedWrapper: true }));
+  if (kind === 'oldWrapperNewStable') {
+    const owImg = mkImg({ src: 'blob:old-wrapper-new-stable', alt: '', w: 1344, h: 756, oldWrapperNewStable: true });
+    win.__geminiBaseResponses = new Set([owImg.__oldWrapper]);
+    imgs.push(owImg);
+  }
+  if (kind === 'newStableReply') imgs.push(mkImg({ src: 'blob:new-stable-reply', alt: '', w: 1344, h: 756, newStableReply: true }));
   if (kind === 'selfMatchingGeneratedImgInOldReply' || kind === 'selfMatchingGeneratedImgNoContainer' || kind === 'selfMatchingGeneratedImgInNewReply') {
-    // the image's own class contains generated (L2b-1 P2-L1): closest() returns the image itself for respSel; only the parent
-    // element's closest() reaches the reply container, which is old (baselined), absent, or new respectively
-    const img = mkImg({ src: 'blob:self-generated-' + kind, alt: kind === 'selfMatchingGeneratedImgNoContainer' ? '' : ', AI generated', w: 1344, h: 756, inResponse: kind !== 'selfMatchingGeneratedImgNoContainer', selfGenerated: true });
-    if (kind === 'selfMatchingGeneratedImgInOldReply') win.__geminiBaseResponses = new Set([img.__respNode]);
+    // the image's own class contains generated (L2b-1 P2-L1): it must never count as its own reply container; the parent chain
+    // holds an old (baselined), absent, or new stable reply respectively
+    const img = mkImg({ src: 'blob:self-generated-' + kind, alt: kind === 'selfMatchingGeneratedImgNoContainer' ? '' : ', AI generated', w: 1344, h: 756, inOldReply: kind === 'selfMatchingGeneratedImgInOldReply', inResponse: kind === 'selfMatchingGeneratedImgInNewReply', selfGenerated: true });
+    if (kind === 'selfMatchingGeneratedImgInOldReply') win.__geminiBaseResponses = new Set([img.__stableNode]);
     imgs.push(img);
   }
   if (kind === 'composerImage') imgs.push(mkImg({ src: 'blob:composer', alt: ', AI generated', w: 1344, h: 756, inComposer: true }));
@@ -681,7 +761,7 @@ async function scenario(kind) {
 }
 (async () => {
   const out = {};
-  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply']) {
+  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply']) {
     out[k] = await scenario(k);
   }
   console.log(JSON.stringify(out));
@@ -722,10 +802,32 @@ async function runScenario(cfg) {
     : { editor: '为 Gemini 输入提示', send: '发送', decoy: '搜索', domDecoy: '发送反馈', snapDecoy: '发送反馈' };
   const editor = makePromptEditor('OLD_EDIT_PROMPT', L.editor);
   const decoy = makePromptEditor('DECOY_EDIT', L.decoy);
+  // Composer input area: the ancestor container holding the aria-labelled prompt editor and the tagged upload input.
+  // Only a new blob: preview inside this area can prove the upload; elements marked __inArea count as descendants.
+  const composerArea = {
+    parentElement: null,
+    contains: (el) => !!el && (el === inp || el === editor || el === decoy || el === wrap || el === composerArea || el.__inArea === true),
+  };
+  editor.parentElement = composerArea;
+  decoy.parentElement = composerArea;
+  wrap.parentElement = composerArea;
+  inp.parentElement = composerArea;
+  const mkReplyNode = (tag) => ({ tagName: tag || 'MESSAGE-CONTENT', parentElement: null, matches: (sel) => /message-content|model-response|response-container|generated|data-message-author-role/.test(sel) });
+  const oldReplyNode = mkReplyNode('MESSAGE-CONTENT');
+  const replyNodes = [oldReplyNode];
   const imgs = [];
+  const mkImg = (o) => ({
+    isConnected: o.isConnected !== false,
+    src: o.src || '',
+    naturalWidth: o.w || 0,
+    alt: o.alt || '',
+    __inArea: !!o.inArea,
+    parentElement: o.parentElement || null,
+    getBoundingClientRect: () => ({ width: o.rw || 256, height: o.rh || 256 }),
+    closest: () => null,
+  });
   // An image element that already exists before the upload (for example an old reply image still waiting for its source)
-  const respNode = { tagName: 'MESSAGE-CONTENT' };
-  if (cfg.historyImgAtStart) imgs.push({ isConnected: true, src: '', naturalWidth: 0, alt: '', closest: () => null });
+  if (cfg.historyImgAtStart) imgs.push(mkImg({ isConnected: true, src: '', w: 0, alt: '', inArea: !!cfg.historyImgInArea }));
   let snapCalls = 0;
   const stopBtn = { offsetParent: {}, innerText: '', getAttribute: (k) => (k === 'aria-label' ? (en ? 'Stop response' : '停止回答') : null) };
   let loc = {
@@ -747,12 +849,21 @@ async function runScenario(cfg) {
     getAttribute: (k) => (k === 'aria-label' ? L.send : null),
     innerText: L.send,
     getBoundingClientRect: () => ({ width: 100, height: 40 }),
-    click: () => { state.sendClicks += 1; state.sentTexts.push(editor.innerText); },
+    click: () => {
+      state.sendClicks += 1;
+      state.sentTexts.push(editor.innerText);
+      if (!cfg.directClickDoesNothing) setEditorText(editor, '');
+      if (cfg.directClickRemovesEditor) editor.__removed = true;
+      if (cfg.directClickAddsNewReplyImg) imgs.push(mkImg({ src: 'blob:new-reply-' + state.sendClicks, w: 1344, alt: '', parentElement: mkReplyNode('MODEL-RESPONSE') }));
+      if (cfg.directClickAddsOldReplyImg) imgs.push(mkImg({ src: 'blob:old-reply-' + state.sendClicks, w: 1344, alt: '', parentElement: oldReplyNode }));
+      if (cfg.directClickAddsUnrelatedImg) imgs.push(mkImg({ src: 'blob:unrelated-' + state.sendClicks, w: 1344, alt: '' }));
+    },
   };
   const buttons = [];
   if (decoySendBtn) buttons.push(decoySendBtn);
   if (!cfg.sendBtnMissing) buttons.push(sendBtn);
   const win = {};
+  const dropUploadedPreview = () => { for (const im of imgs) { if (im.src && im.src.indexOf('blob:uploaded-ref-thumb') === 0) im.isConnected = false; } };
   const fakeDoc = {
     querySelectorAll: (sel) => {
       if (sel === 'input[type=file]') return [inp];
@@ -761,8 +872,11 @@ async function runScenario(cfg) {
       if (sel === 'button, [role=button]') return buttons;
       if (sel === '[contenteditable="true"],[role="textbox"]') {
         if (cfg.editorMissing) return [decoy];
+        if (editor.__removed) return [];
         return cfg.decoyVisibleFirst ? [decoy, editor] : [editor];
       }
+      if (sel.indexOf('message-content') === 0) return replyNodes;
+      if (sel.indexOf('form, [class*="composer"]') === 0) return [composerArea];
       return [];
     },
     querySelector: (sel) => {
@@ -784,6 +898,7 @@ async function runScenario(cfg) {
     },
     body: { dispatchEvent: () => {} },
   };
+  const badReceipt = !!(cfg.attachErrorDefinite || cfg.attachErrorTimeout || cfg.attachErrorEmpty || cfg.attachErrorMixed || cfg.attachOutputUnconfirmed || cfg.attachOutputEmpty || cfg.attachOutputNoHeader || cfg.attachOutputWrongPath || cfg.attachOutputHeadUnconfirmed);
   const tools = {
     'mcp__mcode-browser__evaluate': async (args) => {
       const ex = args.expression || '';
@@ -796,10 +911,23 @@ async function runScenario(cfg) {
       const isWrite = ex.includes("execCommand('insertText'");
       const isPrepare = ex.includes('__geminiBaseSrcs = new Set');
       const isSend = ex.includes('sendBtn.click()');
+      const isVerify = ex.includes('newReplyImage');
       const isRecheck = ex.includes('newSincePre');
       const isPost = ex.includes('JSON.stringify({ ok: location.protocol');
-      const isBaseline = ex.includes('window.__geminiBaseSrcs instanceof Set');
-      const kind = isSleep ? 'sleep' : (isRestore ? 'restore' : (isUnhide ? 'unhide' : (isPreAttach ? 'preattach' : (isThumb ? 'thumb' : (isWrite ? 'write' : (isPrepare ? 'prepare' : (isSend ? 'send' : (isRecheck ? ((state.rechecks = (state.rechecks || 0) + 1) >= 2 ? 'recheck2' : 'recheck') : (isPost ? 'post' : (isBaseline ? 'baseline' : 'other'))))))))));
+      const isBaseline = ex.includes('window.__geminiBaseSrcs instanceof Set') && !isVerify;
+      let kind = 'other';
+      if (isSleep) kind = 'sleep';
+      else if (isRestore) kind = 'restore';
+      else if (isUnhide) kind = 'unhide';
+      else if (isPreAttach) kind = 'preattach';
+      else if (isThumb) kind = 'thumb';
+      else if (isWrite) kind = 'write';
+      else if (isPrepare) kind = 'prepare';
+      else if (isSend) kind = 'send';
+      else if (isVerify) kind = 'verify';
+      else if (isRecheck) { state.rechecks = (state.rechecks || 0) + 1; kind = state.rechecks >= 2 ? 'recheck2' : 'recheck'; }
+      else if (isPost) kind = 'post';
+      else if (isBaseline) kind = 'baseline';
       state.evaluateKinds.push(kind);
       if (isSleep) return { isError: false, output: 'true' };
       if (isBaseline) {
@@ -809,16 +937,20 @@ async function runScenario(cfg) {
       if (isPrepare) state.baselineWrites += 1;
       if (cfg.prepareFails && isPrepare) return { isError: true, output: 'simulated prepare evaluate failure' };
       if (cfg.revertBeforeSend && isSend) setEditorText(editor, 'STALE_EDIT_RIGHT_BEFORE_SEND');
+      if (cfg.genIdDriftBeforeSend && isSend) win.__geminiGenId = 'other_run_gen';
+      if (cfg.previewLostBeforeSend && isSend) dropUploadedPreview();
       if (isRecheck) {
         if (cfg.driftAtPreClickRecheck && state.rechecks >= 2) setEditorText(editor, 'DRIFTED_EDIT_BEFORE_CLICK');
         if (cfg.driftBeforeFallback) setEditorText(editor, 'DRIFTED_EDIT_BEFORE_FALLBACK');
         if (cfg.newImageBeforeFallback) imgs.push({ src: 'blob:new-edit-before-fallback', alt: '', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }) });
         if (cfg.wipePreBaseline) delete win.__preSetupSrcs;
+        if (cfg.genIdDriftBeforeFallback && state.rechecks === 1) win.__geminiGenId = 'other_run_gen';
+        if (cfg.previewLostBeforeFallback) dropUploadedPreview();
       }
       if (isPreAttach) {
         // Historical images that lazy-load after the upload began: an OLD element whose src arrives late, or a NEW node inside an old reply.
         if (cfg.lazyHistoryElementSrc && imgs.length) { imgs[0].src = 'blob:lazy-history-element'; imgs[0].naturalWidth = 1024; }
-        if (cfg.lazyHistoryNewNode) imgs.push({ isConnected: true, src: 'blob:lazy-history-node', naturalWidth: 1024, alt: 'AI generated', closest: () => respNode });
+        if (cfg.lazyHistoryNewNode) imgs.push(mkImg({ src: 'blob:lazy-history-node', w: 1024, alt: 'AI generated', parentElement: oldReplyNode }));
       }
       const r = await runPageExpr(ex, win, fakeDoc, loc);
       if (cfg.navigateAfter === kind) loc = evilLoc;
@@ -845,8 +977,22 @@ async function runScenario(cfg) {
     'mcp__mcode-browser__attach_files': async (args) => {
       state.browsers.push(args.browser);
       state.attachCalls.push(args);
-      if (!cfg.attachProducesNoThumb) imgs.push({ isConnected: true, src: 'blob:uploaded-ref-thumb-' + state.attachCalls.length, naturalWidth: 512, alt: '预览图', closest: () => null, getBoundingClientRect: () => ({ width: 256, height: 256 }) });
-      return { isError: false, output: 'attached' };
+      const n = state.attachCalls.length;
+      if (cfg.attachRejects) throw new Error('socket hang up during attach_files');
+      if (!cfg.attachProducesNoThumb && !badReceipt) imgs.push(mkImg({ src: 'blob:uploaded-ref-thumb-' + n, w: 512, alt: '预览图', inArea: true, parentElement: composerArea }));
+      if (cfg.attachPushesOldReplyLazy) imgs.push(mkImg({ src: 'blob:old-reply-lazy-' + n, w: 1024, alt: '', inArea: true, parentElement: oldReplyNode }));
+      if (cfg.attachPushesUserMsgLazy) imgs.push(mkImg({ src: 'blob:user-msg-lazy-' + n, w: 1024, alt: '' }));
+      if (cfg.attachPushesOutsideBlob) imgs.push(mkImg({ src: 'blob:outside-blob-' + n, w: 1024, alt: '' }));
+      if (cfg.attachErrorMixed) return { isError: true, output: 'attach_files timed out: element e42 not found' };
+      if (cfg.attachOutputHeadUnconfirmed) return { isError: false, output: 'Attached 1 file(s) to e42:\n- ' + refImagePath + '\n(upload unconfirmed)' };
+      if (cfg.attachErrorDefinite) return { isError: true, output: 'Element e42 (file input) is not an <input type="file"> and has no associated file input.' };
+      if (cfg.attachErrorTimeout) return { isError: true, output: 'attach_files timed out; upload outcome unconfirmed' };
+      if (cfg.attachErrorEmpty) return { isError: true, output: '' };
+      if (cfg.attachOutputUnconfirmed) return { isError: false, output: 'Page navigated while committing 1 file(s) to e42 (commit receipt unavailable - upload outcome unconfirmed):\n- ' + refImagePath + '\nInspect the current page state with snapshot before deciding whether to retry.' };
+      if (cfg.attachOutputEmpty) return { isError: false, output: '' };
+      if (cfg.attachOutputNoHeader) return { isError: false, output: 'attached' };
+      if (cfg.attachOutputWrongPath) return { isError: false, output: 'Attached 1 file(s) to e42:\n- /tmp/other.png\nsettled' };
+      return { isError: false, output: 'Attached 1 file(s) to e42:\n- ' + refImagePath + '\nsettled' };
     },
     'mcp__mcode-browser__locate': async () => { state.locateCalls += 1; return { isError: false, output: '[e5] textbox' }; },
     'mcp__mcode-browser__type': async () => { state.typeCalls += 1; return { isError: false, output: 'typed' }; },
@@ -856,7 +1002,7 @@ async function runScenario(cfg) {
       state.browsers.push(a.browser);
       if (cfg.clickFails) return { isError: true, output: 'simulated click transport error after the click was dispatched' };
       // A real click on the send button consumes the prompt; the post-click verification relies on that.
-      if (a && a.ref === 'e77' && !cfg.clickDoesNothing) { state.sendClicks += 1; state.sentTexts.push(editor.innerText); setEditorText(editor, ''); }
+      if (a && a.ref === 'e77' && !cfg.clickDoesNothing) { state.sendClicks += 1; state.sentTexts.push(editor.innerText); setEditorText(editor, ''); if (cfg.directClickRemovesEditor) editor.__removed = true; }
       return { isError: false, output: 'clicked' };
     },
   };
@@ -872,7 +1018,7 @@ async function runScenario(cfg) {
     wrapAh: wrap.getAttribute('aria-hidden'),
     wrapCss: wrap.style.cssText,
   };
-  return { result, state, domAfter, decoyText: decoy.innerText, winHasBase: !!(win.__geminiBaseSrcs instanceof Set), winHasBaseResponses: !!(win.__geminiBaseResponses instanceof Set), winGenId: win.__geminiGenId || null };
+  return { result, state, domAfter, decoyText: decoy.innerText, winHasBase: !!(win.__geminiBaseSrcs instanceof Set), winHasBaseResponses: !!(win.__geminiBaseResponses instanceof Set), winGenId: win.__geminiGenId || null, winHasThumb: !!win.__geminiEditThumb };
 }
 (async () => {
   console.log(JSON.stringify({
@@ -881,6 +1027,16 @@ async function runScenario(cfg) {
     nonGemini: await runScenario({ originOkAtUnhide: false }),
     navigatedBeforeAttach: await runScenario({ originOkAtUnhide: true, navigatesBeforeAttach: true }),
     missingTaggedInput: await runScenario({ originOkAtUnhide: true, dropsTokenBeforeAttach: true }),
+    attachErrorDefinite: await runScenario({ originOkAtUnhide: true, attachErrorDefinite: true }),
+    attachErrorTimeout: await runScenario({ originOkAtUnhide: true, attachErrorTimeout: true }),
+    attachErrorEmpty: await runScenario({ originOkAtUnhide: true, attachErrorEmpty: true }),
+    attachOutputUnconfirmed: await runScenario({ originOkAtUnhide: true, attachOutputUnconfirmed: true }),
+    attachOutputEmpty: await runScenario({ originOkAtUnhide: true, attachOutputEmpty: true }),
+    attachOutputNoHeader: await runScenario({ originOkAtUnhide: true, attachOutputNoHeader: true }),
+    attachOutputWrongPath: await runScenario({ originOkAtUnhide: true, attachOutputWrongPath: true }),
+    attachErrorMixedWording: await runScenario({ originOkAtUnhide: true, attachErrorMixed: true }),
+    attachOutputHeadUnconfirmed: await runScenario({ originOkAtUnhide: true, attachOutputHeadUnconfirmed: true }),
+    attachThrows: await runScenario({ originOkAtUnhide: true, attachRejects: true }),
     happyPath: await runScenario({ originOkAtUnhide: true }),
     writeFails: await runScenario({ originOkAtUnhide: true, insertFails: true }),
     writeFailsPreSaveFails: await runScenario({ originOkAtUnhide: true, insertFails: true, preSaveFails: true }),
@@ -888,37 +1044,45 @@ async function runScenario(cfg) {
     prepareFails: await runScenario({ originOkAtUnhide: true, prepareFails: true }),
     revertBeforeSend: await runScenario({ originOkAtUnhide: true, revertBeforeSend: true }),
     sendReceiptLost: await runScenario({ originOkAtUnhide: true, sendReceiptLost: true }),
-    // #23: an incomplete receipt is send_unknown, never a reason to click again
     sendReceiptEmpty: await runScenario({ originOkAtUnhide: true, incompleteReceipt: {} }),
     sendReceiptNoSent: await runScenario({ originOkAtUnhide: true, incompleteReceipt: { ok: true, promptReady: true, origin: 'https://gemini.google.com' } }),
     sendReceiptSentNotBool: await runScenario({ originOkAtUnhide: true, incompleteReceipt: { ok: true, sent: 'yes', promptReady: true, origin: 'https://gemini.google.com' } }),
+    directClickDoesNothing: await runScenario({ originOkAtUnhide: true, directClickDoesNothing: true }),
+    directClickUnrelatedImg: await runScenario({ originOkAtUnhide: true, directClickDoesNothing: true, directClickAddsUnrelatedImg: true }),
+    directClickOldReplyImg: await runScenario({ originOkAtUnhide: true, directClickDoesNothing: true, directClickAddsOldReplyImg: true }),
+    directClickNewReplyImg: await runScenario({ originOkAtUnhide: true, directClickDoesNothing: true, directClickAddsNewReplyImg: true }),
+    directClickGenIdChanged: await runScenario({ originOkAtUnhide: true, genIdDriftBeforeSend: true }),
+    directClickRemovesEditor: await runScenario({ originOkAtUnhide: true, directClickRemovesEditor: true }),
+    previewLostBeforeSend: await runScenario({ originOkAtUnhide: true, previewLostBeforeSend: true }),
+    previewLostBeforeFallback: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, previewLostBeforeFallback: true }),
     fallbackClickDoesNothing: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, clickDoesNothing: true }),
     fallbackWorks: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true }),
     fallbackZhSendMessage: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: '发送消息' }),
     fallbackClickFails: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, clickFails: true }),
     fallbackGenerating: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, stopButtonPresent: true }),
     fallbackDrifted: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, driftBeforeFallback: true }),
-    // the prompt drifts while the snapshot is taken: the pre-click re-check must block the click and promptReady must follow it
     fallbackDriftedAtPreClick: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, driftAtPreClickRecheck: true }),
     fallbackNewImage: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, newImageBeforeFallback: true }),
     fallbackNoPreBaseline: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, wipePreBaseline: true }),
+    fallbackGenIdChanged: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, genIdDriftBeforeFallback: true }),
     decoyFirst: await runScenario({ originOkAtUnhide: true, decoyVisibleFirst: true }),
     enHappyPath: await runScenario({ originOkAtUnhide: true, uiLang: 'en' }),
     enSnapshotFallback: await runScenario({ originOkAtUnhide: true, uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true }),
     enSnapshotDoubleSpace: await runScenario({ originOkAtUnhide: true, uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: 'Send  message' }),
     enDomDecoyLooksLikeSend: await runScenario({ originOkAtUnhide: true, uiLang: 'en', domDecoyLabel: 'Send message feedback' }),
     enSnapDecoyLooksLikeSend: await runScenario({ originOkAtUnhide: true, uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "Send message" (Send feedback)' }),
-    // #28: only a NEW image element outside every model-reply container proves the upload; lazy-loading history never does
+    // only a NEW blob: image inside the composer input area and outside every model-reply container proves the upload
     thumbLazyHistoryElement: await runScenario({ originOkAtUnhide: true, attachProducesNoThumb: true, historyImgAtStart: true, lazyHistoryElementSrc: true }),
     thumbLazyHistoryNewNode: await runScenario({ originOkAtUnhide: true, attachProducesNoThumb: true, lazyHistoryNewNode: true }),
+    thumbLazyReplyModelResponse: await runScenario({ originOkAtUnhide: true, attachProducesNoThumb: true, attachPushesOldReplyLazy: true }),
+    thumbLazyHistoryUserMsg: await runScenario({ originOkAtUnhide: true, attachProducesNoThumb: true, attachPushesUserMsgLazy: true }),
+    thumbOldElementInAreaLateSrc: await runScenario({ originOkAtUnhide: true, attachProducesNoThumb: true, historyImgAtStart: true, historyImgInArea: true, lazyHistoryElementSrc: true }),
+    thumbOutsideBlob: await runScenario({ originOkAtUnhide: true, attachProducesNoThumb: true, attachPushesOutsideBlob: true }),
     thumbWithLazyHistory: await runScenario({ originOkAtUnhide: true, historyImgAtStart: true, lazyHistoryElementSrc: true }),
-    // #10/#29-31: the tab leaving Gemini AFTER attach_files is origin_after_attach with referenceAttached: true
     navigatedAfterAttachBeforeWrite: await runScenario({ originOkAtUnhide: true, navigateAfter: 'thumb' }),
     navigatedAfterAttachBeforeSend: await runScenario({ originOkAtUnhide: true, navigateAfter: 'prepare' }),
     navigatedAfterAttachBeforeFallback: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, navigateAfter: 'send' }),
-    // the tab leaves Gemini while the snapshot is taken: the pre-click re-check must catch it BEFORE any click
     navigatedAfterFallbackRecheck: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, navigateAfter: 'recheck' }),
-    // the tab leaves Gemini after the pre-click re-check, i.e. right at the click: the click happens once and the post-click verify degrades it
     navigatedAfterFallbackClick: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, navigateAfter: 'recheck2' }),
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -1006,8 +1170,31 @@ const before = fs.readdirSync(os.tmpdir()).filter((n) => n.indexOf('gemini_cover
 const r = spawnSync('python3', [runnerPath, '--init'], { cwd: dir, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp }) });
 const after = fs.readdirSync(probeTmp).filter((n) => n.indexOf('gemini_cover_') === 0);
 const leftovers = after.filter((n) => before.indexOf(n) < 0);
+// Second case: the state write fails AND removing the fresh private dir also fails (sitecustomize shim makes shutil.rmtree
+// raise for gemini_cover_*): the runner must still report a residual line naming the leftover directory.
+const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_init_rmfail_probe_'));
+const probeTmp2 = path.join(dir2, 'tmp');
+fs.mkdirSync(probeTmp2);
+const shimDir = path.join(dir2, 'shim');
+fs.mkdirSync(shimDir);
+fs.writeFileSync(path.join(shimDir, 'sitecustomize.py'),
+  'import os, shutil' + NL +
+  'if os.environ.get("RUNNER_PROBE_FAIL_RMTREE") == "1":' + NL +
+  '    _real = shutil.rmtree' + NL +
+  '    def _rm(path, *a, **k):' + NL +
+  '        if str(path).replace(os.sep, "/").split("/")[-1].startswith("gemini_cover_"):' + NL +
+  '            raise PermissionError("simulated rmtree failure")' + NL +
+  '        return _real(path, *a, **k)' + NL +
+  '    shutil.rmtree = _rm' + NL);
+const runner2 = path.join(dir2, '.__gemini_cover_run_probe.py');
+fs.writeFileSync(runner2, RUNNER_SRC);
+fs.mkdirSync(path.join(dir2, '.__gemini_cover_run_probe.state.json'));
+const r2 = spawnSync('python3', [runner2, '--init'], { cwd: dir2, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp2, PYTHONPATH: shimDir, RUNNER_PROBE_FAIL_RMTREE: '1' }) });
+const left2 = fs.readdirSync(probeTmp2).filter((n) => n.indexOf('gemini_cover_') === 0);
+let rmfailStderr = (r2.stderr || '').trim();
+try { fs.rmSync(dir2, { recursive: true, force: true }); } catch (e) {}
 try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
-console.log(JSON.stringify({ ok: true, exit: r.status, stderr: (r.stderr || '').trim().slice(0, 200), newTempDirs: leftovers }));
+console.log(JSON.stringify({ ok: true, exit: r.status, stderr: (r.stderr || '').trim().slice(0, 200), newTempDirs: leftovers, rmfailExit: r2.status, rmfailStderr: rmfailStderr.slice(0, 400), rmfailStderrFull: rmfailStderr, rmfailLeft: left2 }));
 """
 
 
@@ -1048,6 +1235,43 @@ function runCase(kind) {
 console.log(JSON.stringify({ ok: true, truncated: runCase('truncated'), missingKey: runCase('missing_key') }));
 """
 
+RUNNER_RMTREE_FAIL_HARNESS = RUNNER_EXTRACT_JS + r"""
+// A real rmtree failure (read-only parent of the private dir) must become a residual and exit 6, never be swallowed.
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_rmtree_fail_probe_'));
+const ws = path.join(base, 'ws');
+const probeTmp = path.join(base, 'tmp');
+fs.mkdirSync(ws);
+fs.mkdirSync(probeTmp);
+const runnerPath = path.join(ws, PROBE_RUNNER);
+fs.writeFileSync(runnerPath, RUNNER_SRC);
+const env = Object.assign({}, process.env, { TMPDIR: probeTmp });
+const init = spawnSync('python3', [PROBE_RUNNER, '--init'], { cwd: ws, encoding: 'utf8', env });
+const statePath = path.join(ws, PROBE_STATE);
+let st = { tmpDir: null };
+try { st = JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch (e) {}
+const tmpDir = st.tmpDir;
+const out = { ok: true, initExit: init.status, tmpDirUsable: typeof tmpDir === 'string' && fs.existsSync(tmpDir) };
+try {
+  if (out.tmpDirUsable) {
+    // Keep TMPDIR writable so tempfile.gettempdir() resolves it, but make the private dir itself read-only so rmtree fails.
+    fs.chmodSync(tmpDir, 0o500);
+    try {
+      const c = spawnSync('python3', [PROBE_RUNNER, '--cleanup'], { cwd: ws, encoding: 'utf8', env });
+      out.cleanupExit = c.status;
+      out.stderr = (c.stderr || '').trim().slice(0, 400);
+      out.tmpDirStillThere = fs.existsSync(tmpDir);
+      out.runnerRemoved = !fs.existsSync(runnerPath);
+      out.stateRemoved = !fs.existsSync(statePath);
+    } finally {
+      try { fs.chmodSync(tmpDir, 0o700); } catch (e) {}
+    }
+  }
+} finally {
+  try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) {}
+}
+console.log(JSON.stringify(out));
+"""
+
 
 def run_runner_run_cfg_failure_check(skill_dir: Path, tmp: Path) -> dict:
     node = shutil.which("node")
@@ -1067,6 +1291,24 @@ def run_runner_run_cfg_failure_check(skill_dir: Path, tmp: Path) -> dict:
         if res.get("runner") or res.get("cfg") or res.get("state") or res.get("tmpDir") or res.get("newTempDirs"):
             raise AssertionError(f"a failed --run must remove the runner, config, state and private temp dir ({key}): {case}")
     return {"runnerRunCfgFailureExit": 5, "runnerRunCfgFailureCleansAll": True}
+
+
+def run_runner_rmtree_failure_check(skill_dir: Path, tmp: Path) -> dict:
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("node is required for the runner rmtree failure check")
+    blocks = skill_js_blocks(skill_dir)
+    out = run_node(node, RUNNER_RMTREE_FAIL_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_rmtree_failure")
+    if not out.get("ok") or not out.get("tmpDirUsable"):
+        raise AssertionError(f"the rmtree failure probe could not initialize: {out}")
+    if out.get("cleanupExit") != 6 or not out.get("tmpDirStillThere"):
+        raise AssertionError(f"a real rmtree failure must exit 6 with the private dir still present: {out}")
+    se = str(out.get("stderr", ""))
+    if "residual: " not in se or ("cleanup failed for " not in se and "cleanup incomplete" not in se):
+        raise AssertionError(f"a real rmtree failure must be reported as a residual naming the cleanup failure: {out}")
+    if out.get("runnerRemoved") is not True or out.get("stateRemoved") is not True:
+        raise AssertionError(f"--cleanup must still remove state and runner when rmtree fails: {out}")
+    return {"rmtreeFailureExit": 6, "rmtreeFailureResidual": True, "rmtreeFailureTmpDirLeft": True, "rmtreeFailureStateAndRunnerRemoved": True}
 
 
 def run_node(node: str, script: str, env_extra: dict, tmp: Path, name: str, cwd: Path | None = None) -> dict:
@@ -1099,7 +1341,14 @@ def run_runner_init_failure_check(skill_dir: Path, tmp: Path) -> dict:
         raise AssertionError(f"--init must exit 4 when the state file cannot be written: {out}")
     if out.get("newTempDirs"):
         raise AssertionError(f"a failed --init must remove the private temp directory it created: {out}")
-    return {"runnerInitFailureExit": out["exit"], "runnerInitFailureCleansTempDir": True}
+    if out.get("rmfailExit") != 4 or not out.get("rmfailLeft"):
+        raise AssertionError(f"--init must exit 4 and leave the undeletable private dir for the residual proof: {out}")
+    rmf = str(out.get("rmfailStderrFull", ""))
+    if "residual: private directory left behind after a failed --init: " not in rmf:
+        raise AssertionError(f"a failed --init whose private dir cannot be removed must report a residual line: {rmf!r}")
+    if not any(str(n).startswith("gemini_cover_") and n in rmf for n in out.get("rmfailLeft", [])):
+        raise AssertionError(f"the --init residual must name the leftover directory: {out}")
+    return {"runnerInitFailureExit": out["exit"], "runnerInitFailureCleansTempDir": True, "runnerInitFailureResidualReported": True}
 
 
 def run_runner_symlink_isolation_check(skill_dir: Path, tmp: Path) -> dict:
@@ -1308,6 +1557,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         ("neg_missing_genid", {}, {"genId": None}, "genId is required"),
         ("neg_slice_tool_error", {"REG_FAIL_CHUNK": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "reading an image slice failed"),
         ("neg_genid_changed_mid_slices", {"REG_GENID_CHANGE_AFTER": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "genId changed while reading slices"),
+        ("neg_empty_prefix", {}, {"prefix": ""}, "prefix must be a non-empty string"),
     ]:
         od_neg = tmp / f"neg_out_{tag}"
         base_inputs = {"tabId": 123, "outDir": str(od_neg), "mode": "wechat", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
@@ -1338,6 +1588,38 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
             raise AssertionError(f"stage3 {tag} left files behind: {res['leftoverTemp']} {res['tmpDirLeft']} {leftovers()}")
         if od.exists():
             raise AssertionError(f"stage3 {tag} must not create the output dir on an early return: {od}")
+
+    od_bm = tmp / "bad_mode_out"
+    inputs_bm = {"tabId": 123, "outDir": str(od_bm), "mode": "bogus", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    res_bm = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_bm), "REG_STAGE3": blocks[2]}, tmp, "stage3_bad_mode", cwd=tmp)
+    r_bm = res_bm["result"]
+    if r_bm.get("ok") is not False or "invalid choice" not in str((r_bm.get("result") or {}).get("error", "")):
+        raise AssertionError(f"a bad mode must surface cover_tools' JSON error across the runner: {r_bm}")
+    if res_bm["leftoverTemp"] or res_bm["tmpDirLeft"] or leftovers():
+        raise AssertionError(f"stage3 bad mode left files behind: {res_bm['leftoverTemp']} {res_bm['tmpDirLeft']} {leftovers()}")
+
+    od_nj = tmp / "no_json_out"
+    inputs_nj = {"tabId": 123, "outDir": str(od_nj), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    res_nj = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_nj), "REG_STAGE3": blocks[2], "REG_RUN_NO_JSON": "1"}, tmp, "stage3_no_json", cwd=tmp)
+    r_nj = res_nj["result"]
+    parsed_nj = r_nj.get("result") or {}
+    if r_nj.get("ok") is not False or "no JSON receipt" not in str(parsed_nj.get("error", "")) or "no json receipt here" not in str(parsed_nj.get("raw", "")):
+        raise AssertionError(f"a --run output without a JSON receipt must keep the truncated raw text: {r_nj}")
+    if res_nj["leftoverTemp"] or res_nj["tmpDirLeft"] or leftovers():
+        raise AssertionError(f"stage3 no JSON receipt left files behind: {res_nj['leftoverTemp']} {res_nj['tmpDirLeft']} {leftovers()}")
+
+    corrupt_tmp = tmp / "corrupt_probe_tmp"
+    corrupt_tmp.mkdir()
+    od_cc = tmp / "corrupt_out"
+    inputs_cc = {"tabId": 123, "outDir": str(od_cc), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    res_cc = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_cc), "REG_STAGE3": blocks[2], "REG_CORRUPT_CFG_STATE": "1", "TMPDIR": str(corrupt_tmp)}, tmp, "stage3_corrupt_cfg_state", cwd=tmp)
+    r_cc = res_cc["result"]
+    if r_cc.get("ok") is not False or r_cc.get("cleanupFailed") is not True or "residual:" not in str(r_cc.get("cleanupError", "")) or "state file unreadable" not in str(r_cc.get("cleanupError", "")):
+        raise AssertionError(f"corrupted config AND state must still surface cleanupFailed with the residual: {r_cc}")
+    if not res_cc.get("tmpDirLeft"):
+        raise AssertionError(f"the corrupt-state probe should leave its private dir for the residual proof: {res_cc}")
+    if 'SECRET' in json.dumps(r_cc):
+        raise AssertionError(f"stage3 corrupt cfg/state leaked sensitive text: {r_cc}")
 
     od = tmp / "cleanup_out_run_fails"
     inputs = {"tabId": 123, "outDir": str(od), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
@@ -1393,6 +1675,10 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         "stage3SliceToolErrorStructured": True,
         "stage3GenIdChangeMidSlicesRefused": True,
         "stage3NoUrlLeak": True,
+        "stage3EmptyPrefixRefused": True,
+        "stage3BadModeJsonError": True,
+        "stage3NoJsonKeepsRaw": True,
+        "stage3CorruptCfgStateCleanupFailed": True,
     }
 
 
@@ -1527,7 +1813,63 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     r, cmds = res["result"], res["bashCommands"]
     if r.get("ok") is not False or r.get("cleanupFailed") is not True or "residual: simulated leftover from a failed --run" not in str(r.get("cleanupError", "")) or [c for c in cmds if c.endswith("--cleanup")]:
         raise AssertionError(f"a residual printed by a failed --run must be surfaced verbatim without a pointless --cleanup: {r} {cmds}")
-    return {"runResidualSurfaced": True, "cleanupResidualIsFinal": True, "notLaunchedInterpreterExcludedFromCleanup": True, "failedRunWithoutRunnerIsNotACleanupFailure": True}
+    # (6) every residual line is collected, for both --run and --cleanup paths (one shared parser)
+    res = case("run_residual_multi", {"REG_RUN_FAIL_RESIDUAL_MULTI": "1"})
+    r = res["result"]
+    ce = str(r.get("cleanupError", ""))
+    if r.get("cleanupFailed") is not True or "first leftover" not in ce or "second leftover" not in ce or "; " not in ce:
+        raise AssertionError(f"every residual line from --run must be collected and joined: {r}")
+    res = case("cleanup_residual_multi", {"REG_CLEANUP_RESIDUAL_MULTI": "1", "REG_RUN_FAIL": "1"})
+    r = res["result"]
+    ce = str(r.get("cleanupError", ""))
+    if r.get("cleanupFailed") is not True or "first cleanup problem" not in ce or "second cleanup problem" not in ce or "; " not in ce:
+        raise AssertionError(f"every residual line from --cleanup must be collected and joined: {r}")
+    # (7) a residual glued behind stdout without a trailing newline (the real tools.bash does this) is still extracted
+    res = case("run_residual_glued", {"REG_RUN_FAIL": "1", "REG_RUN_FAIL_REMOVES_RUNNER": "1", "REG_RUN_FAIL_GLUED_RESIDUAL": "1"})
+    r, cmds = res["result"], res["bashCommands"]
+    ce = str(r.get("cleanupError", ""))
+    if r.get("ok") is not False or r.get("cleanupFailed") is not True or "simulated glued leftover from a failed --run" not in ce or ce.startswith("abcresidual") or [c for c in cmds if c.endswith("--cleanup")]:
+        raise AssertionError(f"a residual glued behind stdout without a newline must still be extracted and surfaced: {r} {cmds}")
+    # (8) an --init that reports a residual line surfaces cleanupFailed + that line on the early return
+    res = case("init_residual", {"REG_INIT_RESIDUAL": "1"})
+    r = res["result"]
+    ce = str(r.get("cleanupError", ""))
+    if r.get("ok") is not False or r.get("cleanupFailed") is not True or "private directory left behind after a failed --init" not in ce or not ce.startswith("residual: "):
+        raise AssertionError(f"a failed --init that reports a residual line must surface cleanupFailed + that line: {r}")
+    return {"runResidualSurfaced": True, "cleanupResidualIsFinal": True, "notLaunchedInterpreterExcludedFromCleanup": True, "failedRunWithoutRunnerIsNotACleanupFailure": True, "multiResidualLinesCollected": True, "gluedResidualExtracted": True, "initResidualSurfaced": True}
+
+
+def run_ai_relpath_isolation_check(skill_dir: Path, tmp: Path) -> dict:
+    """The relCover command in both languages uses the stdlib-only -I -c form with argv paths; a workspace pathlib.py
+    is never imported, a cross-directory path becomes a forward-slash relative path, and cross-drive guidance exists."""
+    sk = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    cmd = "import os,sys;print(os.path.relpath(os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])).replace(os.sep, '/'))"
+    if sk.count("-I -c \"" + cmd + "\"") != 2:
+        raise AssertionError("both languages must embed the same -I -c relCover command with argv paths")
+    for ln in sk.splitlines():
+        if "relCover" in ln and "-I -c" in ln:
+            if "import sys,pathlib" in ln or "import pathlib" in ln or "-c \"import pathlib" in ln:
+                raise AssertionError(f"the relCover command must not import pathlib or run without -I: {ln[:200]}")
+    if "different drives" not in sk or "盘符" not in sk:
+        raise AssertionError("both languages must explain the cross-drive fallback (generate the cover inside the article directory)")
+    ws = tmp / "relprobe"
+    art = ws / "articles" / "post"
+    img = ws / "images"
+    art.mkdir(parents=True)
+    img.mkdir(parents=True)
+    cover = img / "cover.jpg"
+    cover.write_bytes(b"x")
+    marker = ws / "SHADOW_PATHLIB"
+    (ws / "pathlib.py").write_text("open(" + repr(str(marker)) + ", 'w').write('shadowed')\nimport sys\nsys.exit('SHADOWED_PATHLIB')\n", encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-I", "-c", cmd, str(cover), str(art)], cwd=str(ws), capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0 or proc.stdout.strip() != "../../images/cover.jpg":
+        raise AssertionError(f"the -I relCover command must print a forward-slash relative path from a workspace with pathlib.py: {proc.returncode} {proc.stdout!r} {proc.stderr!r}")
+    if marker.exists():
+        raise AssertionError("a workspace pathlib.py was imported by the relpath command")
+    proc2 = subprocess.run([sys.executable, "-I", "-c", "import pathlib;print(pathlib.__file__)"], cwd=str(ws), capture_output=True, text=True, timeout=30)
+    if proc2.returncode != 0 or marker.exists() or str(ws) in proc2.stdout:
+        raise AssertionError(f"-I must keep a workspace pathlib.py out of imports: {proc2.returncode} {proc2.stdout!r} {proc2.stderr!r}")
+    return {"relCoverCommandIsolated": True, "relCoverRelativePathCrossDir": True, "workspacePathlibNotImported": True, "crossDriveGuidanceBothLanguages": True}
 
 
 def run_package_files_check(skill_dir: Path) -> dict:
@@ -1552,7 +1894,7 @@ def run_package_files_check(skill_dir: Path) -> dict:
 def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     node = shutil.which("node")
     blocks = skill_js_blocks(skill_dir)
-    out = run_node(node, STAGE1_HARNESS, {"REG_STAGE1": blocks[0]}, tmp, "stage1_harness")
+    out = run_node(node, STAGE1_HARNESS, {"REG_STAGE1": blocks[0], "REG_FAST_TIMERS": "1"}, tmp, "stage1_harness")
     bt = chr(96)
 
     def assert_binding(state, expected="chrome", where=""):
@@ -1838,6 +2180,38 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             if key not in ("invalidTabZero", "invalidTabText", "invalidTabFloat", "invalidBrowser"):
                 assert_binding(st2, expected=("edge" if key == "edgeBinding" else "chrome"), where=key)
 
+    dcd = out["directClickDoesNothing"]
+    if dcd["res"].get("stage") != "send_unknown" or dcd["res"].get("submitState") != "unknown" or dcd["res"].get("ok") is not False or dcd["state"]["sendClicksTotal"] != 1 or dcd["state"]["clickCalls"] != 0 or dcd["state"]["snapshotCalls"] != 0 or dcd["state"]["baselineWrites"] != 1 or dcd["res"].get("baselineReady") is not True or not dcd["res"].get("genId"):
+        raise AssertionError(f"Stage1 direct click with no visible effect must be send_unknown with no fallback click and baseline preserved: {dcd}")
+    dcre = out["directClickRemovesEditor"]
+    if dcre["res"].get("stage") != "send_unknown" or dcre["res"].get("ok") is not False or dcre["state"]["sendClicksTotal"] != 1 or dcre["state"]["clickCalls"] != 0 or dcre["state"]["snapshotCalls"] != 0 or dcre["state"]["baselineWrites"] != 1:
+        raise AssertionError(f"Stage1: a click that removes the prompt editor must not count as a landed submission: {dcre}")
+    for key in ("directClickUnrelatedImg", "directClickOldReplyImg"):
+        item = out[key]
+        if item["res"].get("stage") != "send_unknown" or item["res"].get("ok") is not False or item["state"]["sendClicksTotal"] != 1 or item["state"]["clickCalls"] != 0 or item["state"]["snapshotCalls"] != 0 or item["state"]["baselineWrites"] != 1:
+            raise AssertionError(f"Stage1 {key}: an unrelated or old-reply image must not confirm the submission: {item}")
+    dnr = out["directClickNewReplyImg"]
+    if not dnr["res"].get("ok") or not dnr["res"].get("submitted") or dnr["state"]["sendClicksTotal"] != 1 or dnr["state"]["clickCalls"] != 0 or dnr["state"]["baselineWrites"] != 1:
+        raise AssertionError(f"Stage1 direct click confirmed by a new image in a new reply must succeed without fallback: {dnr}")
+    dgc = out["directClickGenIdChanged"]
+    r_ = dgc["res"]
+    if r_.get("stage") != "genid" or r_.get("ok") is not False or dgc["state"]["sendClicksTotal"] != 0 or dgc["state"]["clickCalls"] != 0 or dgc["state"]["snapshotCalls"] != 0 or dgc["state"]["baselineWrites"] != 1 or r_.get("baselineReady") is not True or not r_.get("genId"):
+        raise AssertionError(f"Stage1 genId change before the direct click must stop at stage=genid without clicking or falling back: {dgc}")
+    fgb = out["freshGroupBadCreate"]
+    if fgb["res"].get("ok") is not False or fgb["res"].get("stage") != "group_create_unverified":
+        raise AssertionError(f"Stage1 fresh group reply without exactly one blank tab must stop at group_create_unverified: {fgb}")
+    if any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot", "type", "locate") for c in fgb["state"]["calls"]):
+        raise AssertionError(f"Stage1 group_create_unverified must not touch any page: {fgb['state']['calls']}")
+    btd = out["blankTabWithNoGroupTitleDecoy"]
+    if btd["res"].get("ok") is not False or btd["res"].get("stage") != "open_blank_tab_in_group":
+        raise AssertionError(f"Stage1 a page title containing the no-group sentence must not skip the blank-tab guard: {btd}")
+    if any(c["op"] == "group_status" and c.get("autoCreate") is True for c in btd["state"]["calls"]) or any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot") for c in btd["state"]["calls"]):
+        raise AssertionError(f"Stage1 decoy no-group title must stop before creating/opening/touching anything: {btd['state']['calls']}")
+    cph = out["contradictoryProbeHeader"]
+    if cph["res"].get("ok") is not False or cph["res"].get("stage") != "open_blank_tab_in_group":
+        raise AssertionError(f"Stage1: a contradictory probe (no-group first line + real group header) must prefer the header and keep the blank-tab guard: {cph}")
+    if any(c["op"] == "group_status" and c.get("autoCreate") is True for c in cph["state"]["calls"]) or any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot") for c in cph["state"]["calls"]):
+        raise AssertionError(f"Stage1 contradictory probe must stop before creating/opening/touching anything: {cph['state']['calls']}")
     code_stages = set(re.findall(r'stage:\s*"([a-z_]+)"', blocks[0]))
     sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
     guide_cn = [ln for ln in sk_text.splitlines() if "若返回 " + bt + "ok: false" + bt + " 且带 " + bt + "stage" + bt + "（" in ln]
@@ -1896,6 +2270,8 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     node = shutil.which("node")
     blocks = skill_js_blocks(skill_dir)
     out = run_node(node, STAGE2_HARNESS, {"REG_STAGE2": blocks[1], "REG_FAST_TIMERS": "1"}, tmp, "stage2_harness")
+    if "innerText" in blocks[1] or "textContent" in blocks[1]:
+        raise AssertionError("stage2 runner must never read page text (innerText/textContent); timeout diagnostics are fixed codes only")
     for k, stage in (("originLeft", "origin"), ("baselineMissing", "baseline")):
         r = out[k]["result"]
         if r.get("ok") is not False or r.get("stage") != stage or out[k]["evalCalls"] != 1:
@@ -1906,6 +2282,9 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     gmm = out["genIdMismatch"]
     if gmm["result"].get("ok") is not False or gmm["result"].get("stage") != "genid_mismatch" or gmm["hasCoverPng"]:
         raise AssertionError(f"stage2 must refuse when the page genId is not this run's: {gmm}")
+    gcw = out["genIdChangesWhileWaiting"]
+    if gcw["result"].get("ok") is not False or gcw["result"].get("stage") != "genid_mismatch" or gcw["hasCoverPng"]:
+        raise AssertionError(f"stage2 must stop with genid_mismatch when the page genId changes while waiting: {gcw}")
     hp = out["happy"]["result"]
     if not hp.get("ok") or hp.get("w") != 1344 or hp.get("genId") != "g_stage2_1" or hp.get("attribution") != "generated-alt":
         raise AssertionError(f"stage2 happy path wrong: {hp}")
@@ -1920,17 +2299,24 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     ca = out["containerAttribution"]["result"]
     if not ca.get("ok") or ca.get("attribution") != "response-container":
         raise AssertionError(f"stage2 must accept a candidate inside a model-response container: {ca}")
-    for k in ("previewAlt", "lateHistorical", "unattributed", "noContainerGenAlt", "oldReplyNewImage", "oldReplyNewNode", "composerImage", "selfMatchingGeneratedImgInOldReply", "selfMatchingGeneratedImgNoContainer"):
+    for k in ("previewAlt", "lateHistorical", "unattributed", "noContainerGenAlt", "oldReplyNewImage", "oldReplyNewNode", "oldReplyNewWrapper", "onlyGeneratedWrapper", "oldWrapperNewStable", "composerImage", "selfMatchingGeneratedImgInOldReply", "selfMatchingGeneratedImgNoContainer"):
         item = out[k]
         if item["result"].get("ok") is not False or not item["result"].get("pending") or item["hasCoverPng"]:
             raise AssertionError(f"stage2 must not pick {k}: {item}")
     if out["previewAlt"]["result"].get("stillRunning") is not True:
         raise AssertionError("stage2 must trim the stop button aria-label before matching the English 'Stop response'")
-    for k in ("oldReplyNewImage", "oldReplyNewNode", "noContainerGenAlt", "selfMatchingGeneratedImgInOldReply", "selfMatchingGeneratedImgNoContainer"):
+    for k in ("oldReplyNewImage", "oldReplyNewNode", "oldReplyNewWrapper", "onlyGeneratedWrapper", "oldWrapperNewStable", "noContainerGenAlt", "selfMatchingGeneratedImgInOldReply", "selfMatchingGeneratedImgNoContainer"):
         if out[k]["result"].get("attribution") != "unverified":
             raise AssertionError(f"stage2 must report attribution=unverified for {k}: {out[k]['result']}")
     if out["unattributed"]["result"].get("attribution") != "unverified":
         raise AssertionError(f"stage2 must report attribution=unverified when only unattributable images exist: {out['unattributed']['result']}")
+    nsr = out["newStableReply"]["result"]
+    if not nsr.get("ok") or nsr.get("attribution") != "response-container" or nsr.get("w") != 1344:
+        raise AssertionError(f"stage2 must accept an image inside a new stable reply root: {nsr}")
+    for k in ("previewAlt", "unattributed", "oldReplyNewImage", "oldReplyNewWrapper"):
+        rr = out[k]["result"]
+        if rr.get("code") != "timeout" or rr.get("pending") is not True or "tail" in rr or "normal page text" in json.dumps(rr):
+            raise AssertionError(f"stage2 {k}: timeout must return only a fixed code/attribution, never page tail text: {rr}")
     sg = out["selfMatchingGeneratedImgInNewReply"]["result"]
     if not sg.get("ok") or sg.get("attribution") != "generated-alt" or sg.get("w") != 1344:
         raise AssertionError(f"stage2 must still accept an image whose own class matches respSel inside a NEW reply: {sg}")
@@ -1951,6 +2337,11 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
         "stage2SelfMatchingImgOldReplyExcluded": True,
         "stage2SelfMatchingImgNoContainerExcluded": True,
         "stage2SelfMatchingImgNewReplyAccepted": True,
+        "stage2OldReplyNewWrapperExcluded": True,
+        "stage2OnlyGeneratedWrapperExcluded": True,
+        "stage2NewStableReplyAccepted": True,
+        "stage2TimeoutHasNoPageText": True,
+        "stage2GenIdChangeWhileWaitingFatal": True,
     }
 
 
@@ -1995,6 +2386,18 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
             raise AssertionError(f"{key} DOM restore incomplete: {item['domAfter']}")
         if "SECRET" in json.dumps(item["result"]):
             raise AssertionError(f"{key} must not leak the full URL: {item['result']}")
+    ad = out["attachErrorDefinite"]
+    if ad["result"].get("ok") is not False or ad["result"].get("stage") != "attach" or ad["result"].get("referenceAttached") is not False or len(ad["state"]["attachCalls"]) != 1 or ad["state"]["sendClicks"] or ad["state"]["clicks"] or "write" in ad["state"]["evaluateKinds"] or "send" in ad["state"]["evaluateKinds"]:
+        raise AssertionError(f"an explicit attach_files refusal must be stage=attach with referenceAttached=false and no prompt/send: {ad}")
+    if ad["domAfter"] != expected_restored:
+        raise AssertionError(f"attach refusal DOM restore incomplete: {ad['domAfter']}")
+    for key in ("attachErrorTimeout", "attachErrorEmpty", "attachErrorMixedWording", "attachOutputUnconfirmed", "attachOutputEmpty", "attachOutputNoHeader", "attachOutputWrongPath", "attachOutputHeadUnconfirmed", "attachThrows"):
+        item = out[key]
+        rr = item["result"]
+        if rr.get("stage") != "attach_unknown" or rr.get("ok") is not False or "referenceAttached" in rr or len(item["state"]["attachCalls"]) != 1 or item["state"]["sendClicks"] or item["state"]["clicks"] or "write" in item["state"]["evaluateKinds"] or "send" in item["state"]["evaluateKinds"]:
+            raise AssertionError(f"{key}: an unconfirmed/lost attach receipt must be stage=attach_unknown with no referenceAttached boolean and no prompt/send: {item}")
+        if item["domAfter"] != expected_restored:
+            raise AssertionError(f"{key} DOM restore incomplete: {item['domAfter']}")
 
     hp = out["happyPath"]
     if not hp["result"].get("ok") or len(hp["state"]["attachCalls"]) != 1 or hp["state"]["attachCalls"][0].get("ref") != "e42" or hp["state"]["sendClicks"] != 1 or hp["state"]["sentTexts"] != ["只改数字 1 为 2"]:
@@ -2088,16 +2491,16 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
                 raise AssertionError(f"edit {ekey} lost the browser binding: {st3['browsers']}")
 
     # referenceAttached: false before attach_files, true from the thumbnail check onwards; origin after attach is its own stage
-    for key in ("nonGemini", "navigatedBeforeAttach", "missingTaggedInput"):
+    for key in ("nonGemini", "navigatedBeforeAttach", "missingTaggedInput", "attachErrorDefinite"):
         if out[key]["result"].get("referenceAttached") is not False:
-            raise AssertionError(f"{key} failed before attach_files and must report referenceAttached=false: {out[key]['result']}")
+            raise AssertionError(f"{key} failed before/at attach_files and must report referenceAttached=false: {out[key]['result']}")
     for key, item in out.items():
         kinds = item.get("state", {}).get("evaluateKinds", [])
         if "thumb" in kinds and item["result"].get("referenceAttached") is not True:
             raise AssertionError(f"edit {key} ran past attach_files and must report referenceAttached=true: {item['result']}")
-        if "unhide" in kinds and "thumb" not in kinds and item["result"].get("referenceAttached") is not False:
+        if "unhide" in kinds and "thumb" not in kinds and item["result"].get("stage") != "attach_unknown" and item["result"].get("referenceAttached") is not False:
             raise AssertionError(f"edit {key} stopped before attach_files and must report referenceAttached=false: {item['result']}")
-    for key in ("thumbLazyHistoryElement", "thumbLazyHistoryNewNode"):
+    for key in ("thumbLazyHistoryElement", "thumbLazyHistoryNewNode", "thumbLazyReplyModelResponse", "thumbLazyHistoryUserMsg", "thumbOldElementInAreaLateSrc", "thumbOutsideBlob"):
         item = out[key]
         r = item["result"]
         if r.get("stage") != "thumb" or r.get("ok") is not False or len(item["state"]["attachCalls"]) != 1:
@@ -2125,6 +2528,35 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
     for key in ("happyPath", "enHappyPath", "fallbackWorks", "writeFails", "sendReceiptLost", "fallbackBlocked"):
         if key in out and out[key]["result"].get("referenceAttached") is not True:
             raise AssertionError(f"{key} must carry referenceAttached=true")
+    for key in ("previewLostBeforeSend", "previewLostBeforeFallback"):
+        item = out[key]
+        rr = item["result"]
+        if rr.get("stage") != "preview_lost" or rr.get("ok") is not False or rr.get("referenceAttached") is not True or item["state"]["sendClicks"] or item["state"]["clicks"] or "verify" in item["state"]["evaluateKinds"]:
+            raise AssertionError(f"edit {key}: a missing preview before sending must stop at preview_lost with nothing clicked: {item}")
+    dcd = out["directClickDoesNothing"]
+    rr = dcd["result"]
+    if rr.get("stage") != "send_unknown" or rr.get("submitState") != "unknown" or rr.get("ok") is not False or dcd["state"]["sendClicks"] != 1 or dcd["state"]["clicks"] != 0 or dcd["state"]["baselineWrites"] != 1 or rr.get("referenceAttached") is not True:
+        raise AssertionError(f"edit direct click with no visible effect must be send_unknown without a fallback click: {dcd}")
+    dcre = out["directClickRemovesEditor"]
+    rr = dcre["result"]
+    if rr.get("stage") != "send_unknown" or rr.get("submitState") != "unknown" or rr.get("ok") is not False or dcre["state"]["sendClicks"] != 1 or dcre["state"]["clicks"] != 0 or dcre["state"]["baselineWrites"] != 1 or rr.get("referenceAttached") is not True:
+        raise AssertionError(f"edit: a click that removes the prompt editor must not count as a landed submission: {dcre}")
+    for key in ("directClickUnrelatedImg", "directClickOldReplyImg"):
+        item = out[key]
+        rr = item["result"]
+        if rr.get("stage") != "send_unknown" or rr.get("ok") is not False or item["state"]["sendClicks"] != 1 or item["state"]["clicks"] != 0 or item["state"]["baselineWrites"] != 1:
+            raise AssertionError(f"edit {key}: an unrelated or old-reply image must not confirm the submission: {item}")
+    dnr = out["directClickNewReplyImg"]
+    if not dnr["result"].get("ok") or not dnr["result"].get("submitted") or dnr["state"]["sendClicks"] != 1 or dnr["state"]["clicks"] != 0 or dnr["result"].get("referenceAttached") is not True:
+        raise AssertionError(f"edit direct click confirmed by a new reply image must succeed without a fallback click: {dnr}")
+    dgc = out["directClickGenIdChanged"]
+    rr = dgc["result"]
+    if rr.get("stage") != "genid" or rr.get("ok") is not False or dgc["state"]["sendClicks"] != 0 or dgc["state"]["clicks"] != 0 or rr.get("referenceAttached") is not True or rr.get("baselineReady") is not True:
+        raise AssertionError(f"edit genId change before the direct click must stop at stage=genid: {dgc}")
+    fgc = out["fallbackGenIdChanged"]
+    rr = fgc["result"]
+    if rr.get("stage") != "genid" or rr.get("ok") is not False or fgc["state"]["sendClicks"] != 0 or fgc["state"]["clicks"] != 0 or rr.get("referenceAttached") is not True:
+        raise AssertionError(f"edit genId change before the fallback click must stop at stage=genid: {fgc}")
     return {
         "editSendAuthorizationGateBlocks": True,
         "editGateLeavesDomUntouched": True,
@@ -2149,6 +2581,11 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
         "editFeedbackDecoyNeverClicked": True,
         "editBrowserBoundOnEveryCall": True,
         "editFallbackRecheckBlocksSend": True,
+        "editAttachTriState": True,
+        "editThumbInputAreaScoped": True,
+        "editPreviewLostBeforeSend": True,
+        "editDirectClickVerified": True,
+        "editGenIdChangeStopsBeforeClick": True,
     }
 
 
@@ -2569,6 +3006,49 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
     if Image.open(d_keep / "cover.png").getpixel((5, 5)) != (10, 200, 30):
         raise AssertionError("the kept file must be the complete first image")
 
+    # F cluster: a single release only; another task re-reserving the same name (zero-byte placeholder) must survive
+    real_release = mod._release
+    release_calls = []
+    def racing_release(paths):
+        release_calls.append([str(p) for p in paths])
+        real_release(paths)
+        if len(release_calls) == 1 and release_calls[0]:
+            Path(release_calls[0][0]).write_bytes(b"")
+    mod._release = racing_release
+    del_calls = {"n": 0}
+    def flaky_save2(im, target, fmt, **kw):
+        del_calls["n"] += 1
+        if del_calls["n"] == 2:
+            raise OSError("simulated failure after reservation")
+        return real_safe_save(im, target, fmt, **kw)
+    mod.safe_save = flaky_save2
+    d_race = tmp / "race_release"
+    d_race.mkdir()
+    try:
+        rc, r12 = run_main([f"--png={src_a}", f"--out-dir={d_race}", "--mode=wechat"])
+    finally:
+        mod.safe_save = real_safe_save
+        mod._release = real_release
+    if rc != 1 or r12.get("ok") is not False or len(release_calls) != 1 or not Path(release_calls[0][0]).exists():
+        raise AssertionError(f"pending release must run once and must not delete another task's re-reserved placeholder: rc={rc} {r12} calls={release_calls} files={[x.name for x in d_race.iterdir()]}")
+
+    # F cluster: argparse errors (bad mode / bad aspect) use the JSON + exit 1 contract
+    for bad_args, kw in ((["--mode=bogus"], "mode"), (["--aspect=abc"], "aspect")):
+        rc, so, se = run([f"--png={src_a}", f"--out-dir={tmp / 'badarg_out'}"] + bad_args)
+        r = json.loads(so.decode("ascii"))
+        if rc != 1 or r.get("ok") is not False or kw not in str(r.get("error", "")):
+            raise AssertionError(f"invalid CLI arg {bad_args} must fail with JSON ok=false and exit 1: rc={rc} {so!r} {se!r}")
+
+    # F cluster: an explicit empty prefix is refused before any write and an existing cover.png is untouched
+    ep_dir = tmp / "empty_prefix_dir"
+    ep_dir.mkdir()
+    Image.new("RGB", (12, 12), (1, 2, 3)).save(ep_dir / "cover.png")
+    before = (ep_dir / "cover.png").read_bytes()
+    rc, so, _ = run([f"--png={src_b}", f"--out-dir={ep_dir}", "--mode=raw", "--prefix=", "--overwrite"])
+    rm = json.loads(so.decode("ascii"))
+    if rc != 1 or rm.get("ok") is not False or "prefix" not in str(rm.get("error", "")) or (ep_dir / "cover.png").read_bytes() != before:
+        raise AssertionError(f"an explicit empty prefix with overwrite must be refused and leave the existing cover.png unchanged: rc={rc} {rm}")
+
     return {
         "outputNamesReservedNotOverwritten": True,
         "parallelRoundsIsolated": True,
@@ -2582,6 +3062,9 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
         "overwriteKeepsExistingMode": True,
         "midReservationFailureLeavesNoPlaceholder": True,
         "laterWriteFailureKeepsCompletedFiles": True,
+        "singleReleaseDoesNotDeleteOtherTasksPlaceholder": True,
+        "argparseErrorsStayJsonExit1": True,
+        "emptyPrefixOverwriteLeavesOldFileUntouched": True,
     }
 
 
@@ -2626,21 +3109,21 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("runner --run cleans up when the config cannot be read", "runner --run failed before the decode started" in blocks[2]),
         ("cleanup verifies the owner marker", ".owner.json" in blocks[2] and "secrets.token_hex" in blocks[2] and "_trusted_rmtree" in blocks[2]),
         ("cleanup trust boundary reports residual", "residual" in blocks[2] and "return 6" in blocks[2]),
-        ("cleanup failure surfaced to the caller", "cleanupFailed: true" in blocks[2] and "cleanupInterpreters" in blocks[2] and blocks[2].count("cleanupNote()") == 5 and "if (!runOk && !residualLine) { await cleanup(); }" in blocks[2] and "msg.includes(RUNNER_REL)" in blocks[2]),
+        ("cleanup failure surfaced to the caller", "cleanupFailed: true" in blocks[2] and "cleanupInterpreters" in blocks[2] and blocks[2].count("cleanupNote()") == 5 and "if (!runOk && !residualRun) { await cleanup(); }" in blocks[2] and "msg.includes(RUNNER_REL)" in blocks[2] and blocks[2].count("residualText(") == 3),
         ("send receipts: incomplete means send_unknown", "typeof snd.sent" in blocks[0] and "typeof snd.sent" in blocks[3]),
         ("explicit tabId without a group never creates one", blocks[0].index('stage: "explicit_tab_not_in_group", error: "this session has no tab group yet') < blocks[0].index("autoCreate: true")),
         ("stage 2 candidates limited to new model replies", "__geminiBaseResponses" in blocks[1] and "__geminiBaseResponses" in blocks[3] and blocks[0].count("__geminiBaseResponses") >= 3 and blocks[3].count("__geminiBaseResponses") >= 3),
-        ("reply-container selector identical in stage 1, stage 2 and the edit block", [len(re.findall(reply_sel_re, b.replace(chr(92), ""))) for b in blocks] == [2, 1, 0, 2]),
+        ("reply-container selector identical in stage 1, stage 2 and the edit block", [len(re.findall(reply_sel_re, b.replace(chr(92), ""))) for b in blocks] == [1, 1, 0, 1] and "const RESP_SEL = '" in blocks[0] and "const RESP_SEL = '" in blocks[3] and "${JSON.stringify(RESP_SEL)}" in blocks[0] and "${JSON.stringify(RESP_SEL)}" in blocks[3] and "const respSel = '" in blocks[1]),
         ("fallback: pre-click re-check before the ref click (both templates)", blocks[0].count("FALLBACK_CHECK_EXPR") >= 4 and blocks[3].count("FALLBACK_CHECK_EXPR") >= 4 and blocks[0].count("pre_click_recheck_failed") == 1 and blocks[3].count("pre_click_recheck_failed") == 1),
         ("run residual surfaced to the caller", 'startsWith("residual: ")' in blocks[2]),
         ("cleanup reports an unreadable, non-object or tmpDir-less state file", "state file unreadable" in blocks[2] and "state file is not a JSON object" in blocks[2] and "state file has no tmpDir" in blocks[2]),
-        ("interpreter start judged by exit code; a residual is never overwritten", "code === 127" in blocks[2] and "code === 9009" in blocks[2] and "/residual: /.test(msg)" in blocks[2]),
+        ("interpreter start judged by exit code; a residual is never overwritten", "code === 127" in blocks[2] and "code === 9009" in blocks[2] and 'startsWith("residual: ")' in blocks[2] and "residualText(msg)" in blocks[2] and "if (residualRun) { lastCleanupError = residualRun; }" in blocks[2]),
         ("edit: referenceAttached on every return after attach", blocks[3].count("referenceAttached: true") >= 20 and blocks[3].count("referenceAttached: false") == 2),
         ("edit: origin after attach is its own stage", "origin_after_attach" in blocks[3] and blocks[3].count('stage: "origin"') == 0),
-        ("edit: thumbnail proof needs the element baseline", "__preUploadImgs" in blocks[3] and "THUMB_RESP_SEL" in blocks[3]),
-        ("fallback: check, ref click, verify (both templates)", blocks[0].count("FALLBACK_VERIFY_EXPR") >= 3 and blocks[3].count("FALLBACK_VERIFY_EXPR") >= 3),
+        ("edit: thumbnail proof needs the element baseline and composer input area scope", "__preUploadImgs" in blocks[3] and "PREVIEW_FINDER_FN_JS" in blocks[3] and "__geminiEditUploadInput" in blocks[3] and "__geminiEditThumb" in blocks[3] and "THUMB_RESP_SEL" not in blocks[3]),
+        ("fallback and direct click share one bounded submit verify (both templates)", blocks[0].count("SUBMIT_VERIFY_EXPR") >= 4 and blocks[3].count("SUBMIT_VERIFY_EXPR") >= 4 and blocks[0].count("expression: SUBMIT_VERIFY_EXPR") >= 2 and blocks[3].count("expression: SUBMIT_VERIFY_EXPR") >= 2 and "FALLBACK_VERIFY_EXPR" not in blocks[0] and "FALLBACK_VERIFY_EXPR" not in blocks[3]),
         ("runner state and owner marker are created 0600; config and runner tightened best effort", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600" in blocks[2] and blocks[2].count("os.chmod(p3, 0o600)") == 2 and "os.open(state_path" in blocks[2]),
-        ("stage 2 reply container is an ancestor only (an img matching respSel itself is not its own container)", "const respSel = " in blocks[1] and "r !== el" in blocks[1] and "el.parentElement.closest(respSel)" in blocks[1]),
+        ("stage 2 reply container walks parentElement ancestors with a stable root (an img matching respSel itself is not its own container)", "const respSel = " in blocks[1] and "const respChain = (el) =>" in blocks[1] and "el.parentElement" in blocks[1] and "const STABLE_SEL = " in blocks[1] and "const stableOf = (el) =>" in blocks[1] and "el.parentElement.closest(respSel)" not in blocks[1]),
     ]
     missing = [name for name, ok in required if not ok]
     if missing:
@@ -2671,6 +3154,20 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
         raise AssertionError(f"the edit flow's fresh-workbench path must reuse the Stage 1 ownership probe in both languages: {[l[:120] for l in fresh]}")
     if "never treat a successful `tab_open` as proof" not in text or "绝不把 `tab_open` 成功当作新建了标签" not in text:
         raise AssertionError("both languages must say tab_open success is not proof of a new tab")
+    if "An explicit `browser` updates the session's default routing" not in text or "显式传入的 `browser` 会更新整个会话的默认路由" not in text or "never changes the host's session-wide routing" in text or "不会改变整个会话的默认路由" in text:
+        raise AssertionError("both languages must document that an explicit browser updates the session default routing")
+    en_resume = [l for l in lines if l.startswith("2. **Wait and save**")]
+    zh_resume = [l for l in lines if l.startswith("2. **等图与落盘**")]
+    if (
+        len(en_resume) != 1
+        or len(zh_resume) != 1
+        or "Both stages require the returned " + chr(96) + "tabId" + chr(96) + ", " + chr(96) + "genId" + chr(96) + " and " + chr(96) + "browser" + chr(96) + "." not in en_resume[0]
+        or any(k not in en_resume[0] for k in (chr(96) + "tabId" + chr(96), chr(96) + "genId" + chr(96)))
+        or en_resume[0].count(chr(96) + "browser" + chr(96)) < 2
+        or zh_resume[0].count(chr(96) + "browser" + chr(96)) < 2
+        or any(k not in zh_resume[0] for k in (chr(96) + "tabId" + chr(96), chr(96) + "genId" + chr(96)))
+    ):
+        raise AssertionError(f"both languages must require the backticked tabId, genId and browser for both edit Stages: {en_resume} {zh_resume}")
     stages = sorted(set(re.findall(r'stage: "([a-z_]+)"', edit)) | {"pre_attach_check"})
     undocumented = [s for s in stages if s != "validate" and text.count(f"`{s}`") < 2]
     if undocumented:
@@ -2706,10 +3203,14 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
     for name in ("README.md", "README.en.md"):
         rd = (repo / name).read_text(encoding="utf-8")
         prompt = [l for l in rd.split(chr(10)) if "import PIL" in l and "mcode-browser" in l]
-        if len(prompt) != 1 or "-I -c" not in prompt[0] or "%TEMP%" not in prompt[0]:
-            raise AssertionError(f"{name}: the one-line self-check prompt must use python -I from a trusted directory (Windows %TEMP%): {prompt}")
+        if len(prompt) != 1 or "-I -c" not in prompt[0] or ("任意目录" not in prompt[0] and "any directory" not in prompt[0]):
+            raise AssertionError(f"{name}: the one-line self-check prompt must use python -I from any directory (no cd to a trusted temp dir): {prompt}")
         if re.search(r"python3? -c .import PIL.", rd):
             raise AssertionError(f"{name}: no self-check may run python -c with import PIL without -I")
+        if "python3 -I -m pip install Pillow" not in rd:
+            raise AssertionError(f"{name}: the Pillow install command must use python3 -I -m pip install Pillow")
+        if "cd /tmp" in rd or "可信目录" in rd and "不需要" not in rd:
+            raise AssertionError(f"{name}: the README must not tell readers to cd to /tmp or treat a temp directory as trusted")
         calls = re.findall(r"(?:tab_close|group_done)\({[^}]*}\)", rd)
         if not calls or any("browser" not in c for c in calls):
             raise AssertionError(f"{name}: every tab_close / group_done example must carry browser (#19): {calls}")
@@ -2727,6 +3228,7 @@ def main() -> int:
             "shellEscape": run_stage3_shell_check(skill_dir, cover_tools, tmp),
             "shellEscapeFallback": run_stage3_interpreter_fallback_check(skill_dir, cover_tools, tmp),
             "sharedTaskTabs": run_stage1_shared_task_check(skill_dir, tmp),
+            "aiRelpathIsolation": run_ai_relpath_isolation_check(skill_dir, tmp),
             "stage2": run_stage2_checks(skill_dir, tmp),
             "typeAbortRecovery": run_type_abort_stage2_recovery_check(skill_dir, tmp),
             "editOriginGuards": run_edit_origin_checks(skill_dir, tmp),
@@ -2739,6 +3241,7 @@ def main() -> int:
             "runnerInitFailure": run_runner_init_failure_check(skill_dir, tmp),
             "runnerSymlinkIsolation": run_runner_symlink_isolation_check(skill_dir, tmp),
             "runnerRunCfgFailure": run_runner_run_cfg_failure_check(skill_dir, tmp),
+            "runnerRmtreeFailure": run_runner_rmtree_failure_check(skill_dir, tmp),
             "cleanupResidual": run_stage3_cleanup_residual_check(skill_dir, cover_tools, tmp),
             "staticContracts": run_static_gate_text_check(skill_dir),
             "package": run_package_files_check(skill_dir),

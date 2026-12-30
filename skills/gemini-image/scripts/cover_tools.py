@@ -4,7 +4,7 @@
 Usage:
   python3 cover_tools.py --b64 /tmp/cover.txt --out-dir /path/to/images --mode wechat
   python3 cover_tools.py --png /path/to/src.png --out-dir /path/to/images --mode raw
-Prints one ASCII-only JSON object to stdout; exits 1 on failure.
+Prints one ASCII-only JSON object to stdout; exits 1 on failure (argument errors included).
 
 Output safety:
   * Every planned output name is reserved exclusively (O_CREAT|O_EXCL) inside the target
@@ -73,6 +73,13 @@ def _reserve(path: Path) -> bool:
 
 class _NameTaken(Exception):
     """Internal: a placeholder name already exists."""
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """Argument errors use the same JSON + exit-code contract as runtime errors."""
+
+    def error(self, message):
+        raise ValueError('argument error: ' + message)
 
 
 def _release(paths) -> None:
@@ -161,7 +168,7 @@ def safe_save(im: Image.Image, target: Path, fmt: str, keep_mode: bool = False, 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = _JsonArgumentParser()
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--b64", help="text file holding data:image/...;base64,... or raw base64")
     src.add_argument("--png", help="existing image file path")
@@ -170,9 +177,17 @@ def main() -> int:
     ap.add_argument("--aspect", type=float, default=900.0 / 383.0, help="crop width/height ratio (default 900/383)")
     ap.add_argument("--prefix", default="cover", help="output file basename prefix")
     ap.add_argument("--overwrite", action="store_true", help="explicitly replace existing regular output files")
-    args = ap.parse_args()
+    try:
+        args = ap.parse_args()
+    except SystemExit as e:
+        # --help (and anything else that exits cleanly) keeps the standard behavior.
+        return int(e.code or 0)
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=True))
+        return 1
 
     reserved_paths: list[Path] = []
+    pending: set[str] = set()
     try:
         if not math.isfinite(args.aspect) or not (0.2 <= args.aspect <= 10):
             raise ValueError("--aspect must be a finite number between 0.2 and 10")
@@ -217,26 +232,22 @@ def main() -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         targets, suffix = plan_targets(out_dir, prefix, args.mode, h900, args.overwrite)
         reserved_paths = [p for p, _kind, reserved in targets if reserved]
+        pending = {str(p) for p, _k, _r in targets if _r}
         written = []
-        try:
-            pending = {str(p) for p, _k, _r in targets if _r}
-            for path, kind, _reserved in targets:
-                if kind == "png":
-                    safe_save(im, path, "PNG", keep_mode=not _reserved)
-                    written.append({"file": str(path), "w": w, "h": h})
-                elif kind == "jpg900":
-                    safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", keep_mode=not _reserved, quality=92)
-                    written.append({"file": str(path), "w": 900, "h": h900})
-                else:
-                    wbig = 2400
-                    hbig = max(1, round(wbig / args.aspect))
-                    safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", keep_mode=not _reserved, quality=92)
-                    written.append({"file": str(path), "w": wbig, "h": hbig})
-                # This file is complete: it is no longer a placeholder to release on a later failure.
-                pending.discard(str(path))
-        except BaseException:
-            _release([p for p in reserved_paths if str(p) in pending])
-            raise
+        for path, kind, _reserved in targets:
+            if kind == "png":
+                safe_save(im, path, "PNG", keep_mode=not _reserved)
+                written.append({"file": str(path), "w": w, "h": h})
+            elif kind == "jpg900":
+                safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", keep_mode=not _reserved, quality=92)
+                written.append({"file": str(path), "w": 900, "h": h900})
+            else:
+                wbig = 2400
+                hbig = max(1, round(wbig / args.aspect))
+                safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", keep_mode=not _reserved, quality=92)
+                written.append({"file": str(path), "w": wbig, "h": hbig})
+            # This file is complete: it is no longer a placeholder to release on a later failure.
+            pending.discard(str(path))
 
         result = {
             "ok": True,
@@ -251,9 +262,14 @@ def main() -> int:
 
         print(json.dumps(result, ensure_ascii=True))
         return 0
-    except Exception as e:
-        # Only placeholders that were never filled are released here; completed files must survive a later failure.
-        _release([p for p in reserved_paths if os.path.exists(p) and os.path.getsize(p) == 0])
+    except BaseException as e:
+        # The single release place: only placeholders still in this run's pending set are removed, and the ownership
+        # record is dropped as soon as they are released. Never infer ownership from file size: another run may have
+        # reserved the same name in the meantime.
+        _release([p for p in reserved_paths if str(p) in pending])
+        pending.clear()
+        if not isinstance(e, Exception):
+            raise
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=True))
         return 1
 
