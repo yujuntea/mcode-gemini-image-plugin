@@ -179,6 +179,9 @@ const tools = {
     if (command.startsWith('python ') && process.env.REG_BASH_127 === '1') {
       return { isError: false, output: '/bin/bash: line 1: python: command not found', data: { exitCode: 127 } };
     }
+    if (cmdMode(command) === 'cleanup' && process.env.REG_CLEANUP_NO_DATA === '1') {
+      return { isError: false, output: 'raw cleanup detail SECRET_CLEANUP', data: undefined };
+    }
     if (cmdMode(command) === 'cleanup' && cleanupsSoFar === 1 && process.env.REG_CLEANUP_RESIDUAL_MULTI === '1') {
       return { isError: false, output: 'residual: first cleanup problem' + String.fromCharCode(10) + 'residual: second cleanup problem' + String.fromCharCode(10), data: { exitCode: 6 } };
     }
@@ -232,6 +235,8 @@ const tools = {
     const isMeta = ex.startsWith('JSON.stringify({ hostOk:');
     const isSlice = ex.includes('window.__geminiCoverPng.slice(');
     if (!isMeta && !isSlice) return { isError: true, output: 'STAGE3_UNEXPECTED_EXPR: ' + ex.slice(0, 120) };
+    if (isMeta && process.env.REG_FAIL_META === '1') return { isError: true, output: 'meta failed https://gemini.google.com/app/private?token=SECRET_QUERY#SECRET_FRAGMENT Title: PRIVATE_TITLE' };
+    if (isSlice && process.env.REG_FAIL_CHUNK_SECRET === '1' && sliceCalls === 0) { sliceCalls += 1; return { isError: true, output: 'slice failed https://gemini.google.com/app/private?token=SECRET_QUERY#SECRET_FRAGMENT Title: PRIVATE_TITLE' }; }
     if (isSlice) {
       if (failChunk >= 0 && sliceCalls === failChunk) { sliceCalls += 1; return { isError: true, output: 'simulated slice evaluate failure' }; }
       if (genIdChangeAfter >= 0 && sliceCalls === genIdChangeAfter) fakeWindow.__geminiCoverGenId = 'other_run_gen';
@@ -293,14 +298,17 @@ function makeTools(opts = {}) {
     // The prompt editor lives inside an explicit prompt input area (never containing replies); draft checks only count
     // attachments inside that area.
     const fakeUploadInput = { accept: 'image/png', parentElement: null };
+    const pdfUploadInput = { accept: 'application/pdf', files: opts.draftFileInputHasPdf ? [{ name: 'USER_UNSENT.pdf', size: 12345 }] : [], parentElement: null };
     const editorArea = {
       nodeType: 1,
       parentElement: null,
       matches: (sel) => /form|composer|input-area|text-input-field|inputbox|input-container/.test(sel),
-      contains: (x) => x === editor || x === fakeUploadInput || !!(x && x.__inArea === true),
+      contains: (x) => x === editor || x === fakeUploadInput || x === pdfUploadInput || !!(x && x.__inArea === true),
       querySelector: () => null,
     };
     fakeUploadInput.parentElement = editorArea;
+    pdfUploadInput.parentElement = editorArea;
+    const attachButtonEl = { tagName: 'BUTTON', isConnected: true, __inArea: true, parentElement: editorArea, matches: (sel) => /button/.test(String(sel || '')), getAttribute: (k) => (k === 'class' ? 'attachment-button' : (k === 'role' ? 'button' : null)) };
     if (opts.draftNestedArea) {
       // The editor's nearest explicit-area ancestor is a small wrapper that does NOT hold the upload control or the
       // attachment preview; the real prompt input area is one level higher (like Gemini's composer wrapping an inputbox).
@@ -316,6 +324,7 @@ function makeTools(opts = {}) {
       editor.parentElement = editorArea;
     }
     if (opts.draftAreaDataAttachment) imgs.push({ isConnected: true, src: 'data:image/png;base64,AAAA', alt: '', naturalWidth: 1200, __inArea: true, parentElement: null });
+    if (opts.draftAreaSmallImage) imgs.push({ isConnected: true, src: 'blob:small-draft-image', alt: '', naturalWidth: 40, __inArea: true, parentElement: null });
     if (opts.draftReplyBlob) {
       const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode());
       imgs.push({ isConnected: true, src: 'blob:reply-in-history', alt: '', naturalWidth: 1200, parentElement: rn });
@@ -373,7 +382,8 @@ function makeTools(opts = {}) {
         querySelectorAll: (sel) => {
           if (sel.indexOf('message-content') === 0) { const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode()); return [rn]; }
           if (sel === 'img') return imgs;
-          if (sel === 'input[type=file]') return opts.draftAreaMissing ? [] : [fakeUploadInput];
+          if (sel === 'input[type=file]') return opts.draftAreaMissing ? [] : (opts.draftFileInputHasPdf ? [fakeUploadInput, pdfUploadInput] : [fakeUploadInput]);
+          if (String(sel).indexOf('data-test-id*="attachment"') !== -1) return opts.draftAreaAttachButton ? [attachButtonEl] : [];
           if (sel === 'button') return opts.stopButtonPresent ? [stopBtn] : [];
           if (sel === 'button, [role=button]') {
             if (opts.revertDuringSendPoll) { pollCalls += 1; if (pollCalls >= 2) { sendBtn.disabled = false; setEditorText(editor, 'CHANGED_DURING_POLL'); } }
@@ -656,6 +666,10 @@ const CONF = { sendConfirmed: true };
   out.tabOpenDecoyLine = await s({ tabOpenDecoy: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.explicitDraftOuterAttachment = await s({ draftNestedArea: true, draftAreaDataAttachment: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.explicitDraftAreaMissing = await s({ draftAreaMissing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftFileInputPdf = await s({ draftFileInputHasPdf: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftPersistentAttachButton = await s({ draftAreaAttachButton: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftSmallImage = await s({ draftAreaSmallImage: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitEditorMissingWithDraft = await s({ editorMissing: true, initialDraft: 'USER_UNSENT_DRAFT' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
   out.writeComposerNotEmpty = await s({ fillDraftBeforeWrite: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
   out.evalThrowsOnWrite = await s({ evalThrowsOnWrite: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.evalThrowsOnSend = await s({ evalThrowsOnSend: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
@@ -883,6 +897,7 @@ async function scenario(kind) {
       toolErrTransient: 'bridge socket ECONNRESET while reading the evaluate response; temporary connection error',
       toolErrUnknown: 'something odd happened',
       toolErrJsDialog: 'Error: JS_DIALOG: SECRET_DIALOG_TEXT blocked the page',
+      toolErrSecretUrl: 'Error: evaluate failed on https://gemini.google.com/app/private?token=SECRET_QUERY#SECRET_FRAGMENT Title: PRIVATE_TITLE',
     };
     toolErr = M[kind] || 'odd';
   }
@@ -912,7 +927,7 @@ async function scenario(kind) {
 }
 (async () => {
   const out = {};
-  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'ambiguousReplies', 'stampedPreferred', 'stampedSingle', 'twoStamped', 'priorOnlyStamped', 'missingPreClick', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrTransient', 'toolErrUnknown', 'toolErrJsDialog']) {
+  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'ambiguousReplies', 'stampedPreferred', 'stampedSingle', 'twoStamped', 'priorOnlyStamped', 'missingPreClick', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrTransient', 'toolErrUnknown', 'toolErrJsDialog', 'toolErrSecretUrl']) {
     out[k] = await scenario(k);
   }
   console.log(JSON.stringify(out));
@@ -948,6 +963,8 @@ async function runScenario(cfg) {
   const state = { attachCalls: [], sendClicks: 0, sentTexts: [], clicks: 0, clickRefs: [], decoySendClicks: 0, baselineWrites: 0, evaluateKinds: [], browsers: [], locateCalls: 0, typeCalls: 0 };
   const wrap = makeEl({ 'aria-hidden': 'true' }, 'display:none');
   const inp = makeEl({ type: 'file', accept: 'image/png', 'aria-label': '上传图片' }, 'opacity:0', () => wrap);
+  const pdfInp = makeEl({ type: 'file', accept: 'application/pdf', 'aria-label': '上传 PDF' }, '', () => wrap);
+  pdfInp.files = [{ name: 'USER_UNSENT.pdf', size: 12345 }];
   const en = cfg.uiLang === 'en';
   const L = en
     ? { editor: 'Enter a prompt for Gemini', send: 'Send message', decoy: 'Search', domDecoy: 'Send feedback', snapDecoy: 'Send feedback' }
@@ -966,8 +983,9 @@ async function runScenario(cfg) {
     matches: (sel) => areaNoSem ? false : String(sel || '').includes(areaClass),
     querySelector: () => (cfg.areaContainsReply ? { tagName: 'MESSAGE-CONTENT' } : null),
     dispatchEvent: () => {},
-    contains: (el) => !!el && (el === editor || el === decoy || (!uploadOutside && (el === inp || el === wrap)) || el === composerArea || el.__inArea === true),
+    contains: (el) => !!el && (el === editor || el === decoy || (!uploadOutside && (el === inp || el === wrap || el === pdfInp)) || el === composerArea || el.__inArea === true),
   };
+  pdfInp.parentElement = composerArea;
   editor.parentElement = composerArea;
   decoy.parentElement = composerArea;
   wrap.parentElement = composerArea;
@@ -1034,10 +1052,12 @@ async function runScenario(cfg) {
   if (decoySendBtn) buttons.push(decoySendBtn);
   if (!cfg.sendBtnMissing) buttons.push(sendBtn);
   const win = {};
+  const cards = [];
   const dropUploadedPreview = () => { for (const im of imgs) { if (im.src && im.src.indexOf('blob:uploaded-ref-thumb') === 0) im.isConnected = false; } };
   const fakeDoc = {
     querySelectorAll: (sel) => {
-      if (sel === 'input[type=file]') return [inp];
+      if (sel === 'input[type=file]') return [inp].concat(cfg.existingPdfAttachment ? [pdfInp] : []).concat(state.extraFileInputs || []);
+      if (String(sel).indexOf('data-test-id*="attachment"') !== -1) return cards;
       if (sel === 'img') return imgs;
       if (sel === 'button') return cfg.stopButtonPresent ? [stopBtn] : [];
       if (sel === 'button, [role=button]') return buttons;
@@ -1120,6 +1140,15 @@ async function runScenario(cfg) {
       if (cfg.extraAttachmentBeforePrepare && isPrepare) {
         imgs.push(mkImg({ src: 'blob:extra-before-prepare', w: 512, alt: '', inArea: true, parentElement: composerArea }));
       }
+      if (cfg.extraPdfBeforeSend && isPrepare) {
+        const p = makeEl({ type: 'file', accept: 'application/pdf' }, '', () => composerArea);
+        p.__inArea = true;
+        p.files = [{ name: 'ADDED_BEFORE_SEND.pdf', size: 4321 }];
+        state.extraFileInputs = [p];
+      }
+      if (cfg.smallExtraBeforeSend && isPrepare) {
+        imgs.push(mkImg({ src: 'blob:small-extra-before-send', w: 40, rh: 40, alt: '', inArea: true, parentElement: composerArea }));
+      }
       if (cfg.extraAttachmentBeforeSend && isSend) {
         imgs.push(mkImg({ src: 'blob:extra-before-send', w: 512, alt: '', inArea: true, parentElement: composerArea }));
       }
@@ -1164,7 +1193,25 @@ async function runScenario(cfg) {
       const n = state.attachCalls.length;
       if (cfg.attachRejects) throw new Error('socket hang up during attach_files');
       const willFail = cfg.attachRejects || cfg.attachErrorDefinite || cfg.attachErrorTimeout || cfg.attachErrorEmpty || cfg.attachErrorMixed || cfg.attachOutputUnconfirmed || cfg.attachOutputEmpty || cfg.attachOutputNoHeader || cfg.attachOutputWrongPath || cfg.attachOutputHeadUnconfirmed || cfg.attachOutputCustom || cfg.attachErrorPathWords || cfg.attachErrorDataLineWord || cfg.attachErrorDisabled;
-      if (!cfg.attachProducesNoThumb && !willFail) imgs.push(mkImg({ src: 'blob:uploaded-ref-thumb-' + n, w: 512, alt: '预览图', inArea: true, parentElement: composerArea }));
+      if (!cfg.attachProducesNoThumb && !willFail) {
+        const __pv = mkImg({ src: 'blob:uploaded-ref-thumb-' + n, w: 512, alt: '预览图', inArea: true, parentElement: composerArea });
+        imgs.push(__pv);
+        const mkCardEl = (cls, par, containsFn) => ({ isConnected: true, __inArea: true, parentElement: par, attrs: { class: cls }, getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }, setAttribute(k, v) { this.attrs[k] = String(v); }, hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }, removeAttribute(k) { delete this.attrs[k]; }, matches: () => false, contains: containsFn || (() => false), getBoundingClientRect: () => ({ width: 120, height: 40 }), closest: () => null });
+        if (cfg.previewCardShape) {
+          const card = mkCardEl('attachment-card', composerArea, (x) => x === __pv);
+          cards.push(card);
+          cards.push(mkCardEl('attachment-name', card));
+          if (cfg.previewCardShape === 'withRemove') cards.push(mkCardEl('file-chip-remove', card));
+        }
+        if (cfg.outerSiblingCard) {
+          const outer = mkCardEl('attachment-list', composerArea, null);
+          const innerCard = mkCardEl('attachment-card', outer, (x) => x === __pv);
+          const sib = mkCardEl('attachment-card', outer, () => false);
+          outer.contains = (x) => x === outer || x === innerCard || x === sib || x === __pv;
+          __pv.parentElement = innerCard;
+          cards.push(outer, innerCard, sib);
+        }
+      }
       if (cfg.attachPushesOldReplyLazy) imgs.push(mkImg({ src: 'blob:old-reply-lazy-' + n, w: 1024, alt: '', inArea: true, parentElement: oldReplyNode }));
       if (cfg.attachPushesUserMsgLazy) imgs.push(mkImg({ src: 'blob:user-msg-lazy-' + n, w: 1024, alt: '' }));
       if (cfg.attachPushesOutsideBlob) imgs.push(mkImg({ src: 'blob:outside-blob-' + n, w: 1024, alt: '' }));
@@ -1296,6 +1343,12 @@ async function runScenario(cfg) {
     previewReplacedBeforePrepare: await runScenario({ originOkAtUnhide: true, previewReplacedBeforePrepare: true }),
     extraAttachmentBeforePrepare: await runScenario({ originOkAtUnhide: true, extraAttachmentBeforePrepare: true }),
     extraAttachmentBeforeSend: await runScenario({ originOkAtUnhide: true, extraAttachmentBeforeSend: true }),
+    existingPdfAttachment: await runScenario({ originOkAtUnhide: true, existingPdfAttachment: true }),
+    extraPdfBeforeSend: await runScenario({ originOkAtUnhide: true, extraPdfBeforeSend: true }),
+    smallExtraBeforeSend: await runScenario({ originOkAtUnhide: true, smallExtraBeforeSend: true }),
+    previewCardNestedOnly: await runScenario({ originOkAtUnhide: true, previewCardShape: 'nestedOnly' }),
+    previewCardWithRemove: await runScenario({ originOkAtUnhide: true, previewCardShape: 'withRemove' }),
+    outerSiblingCard: await runScenario({ originOkAtUnhide: true, outerSiblingCard: true }),
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -1794,6 +1847,8 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         ("neg_genid", {"REG_PAGE_GEN_ID": "other_run_gen"}, {}, "genId mismatch"),
         ("neg_missing_genid", {}, {"genId": None}, "genId is required"),
         ("neg_slice_tool_error", {"REG_FAIL_CHUNK": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "reading an image slice failed"),
+        ("neg_meta_tool_error", {"REG_FAIL_META": "1"}, {}, "reading page metadata failed"),
+        ("neg_slice_tool_error_secret", {"REG_FAIL_CHUNK_SECRET": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "reading an image slice failed"),
         ("neg_genid_changed_mid_slices", {"REG_GENID_CHANGE_AFTER": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "genId changed while reading slices"),
         ("neg_empty_prefix", {}, {"prefix": ""}, "prefix must be a non-empty string"),
     ]:
@@ -1811,6 +1866,8 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
             raise AssertionError(f"stage3 {tag} touched disk/bash before the guard rejected: {res_neg['writtenPaths']} {res_neg['bashCommands']}")
         if "SECRET" in json.dumps(r):
             raise AssertionError(f"stage3 {tag} leaked the full URL / sensitive parameters: {r}")
+        if tag in ("neg_meta_tool_error", "neg_slice_tool_error_secret") and "raw tool text withheld" not in str(r.get("reason", "")):
+            raise AssertionError(f"P2-F1: stage3 {tag} must return a fixed withheld reason, never the raw tool text: {r}")
 
     for tag, kind in [("write_b64_fails", "b64"), ("write_cfg_fails", "cfg")]:
         od = tmp / f"cleanup_out_{tag}"
@@ -2070,10 +2127,18 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     res = case("cleanup_fail_first", {"PATH": str(bindir), "REG_BASH_127": "1", "REG_CLEANUP_FAIL_FIRST": "1"})
     r, cmds = res["result"], res["bashCommands"]
     err = str(r.get("cleanupError", ""))
-    if (r.get("cleanupFailed") is not True or "simulated cleanup failure" not in err or "not found" in err or len(cmds) != 4
+    if (r.get("cleanupFailed") is not True or "raw tool text withheld" not in err or "simulated cleanup failure" in err or "not found" in err or len(cmds) != 4
             or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ") or not cmds[2].startswith("python -I --version")
             or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", cmds[3])):
         raise AssertionError(f"only interpreters that actually launched may run --cleanup; a non-residual failure must not be overwritten: {r} {cmds}")
+    # (3b) cleanup receipt missing data/exitCode (an unknown host receipt) must fail closed with fixed withheld text;
+    #      raw tool output must never be echoed and it must never be treated as success.
+    res = case("cleanup_no_data", {"REG_WRITE_FAIL": "b64", "REG_CLEANUP_NO_DATA": "1"})
+    r = res["result"]
+    if (r.get("ok") is not False or r.get("error") != "write temp b64 failed" or r.get("cleanupFailed") is not True
+            or "raw tool text withheld" not in str(r.get("cleanupError", ""))
+            or "SECRET_CLEANUP" in json.dumps(r)):
+        raise AssertionError(f"P2-F2: a cleanup receipt with no exitCode data must surface cleanupFailed with fixed text: {r}")
     # (4) --run fails AFTER its finally block removed the runner/config/state (the real runner does): the belt-and-braces
     #     --cleanup finds no runner, which means "already cleaned" and must NOT be reported as cleanupFailed
     res = case("run_fail_runner_gone", {"REG_RUN_FAIL": "1", "REG_RUN_FAIL_REMOVES_RUNNER": "1"})
@@ -2576,6 +2641,27 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in dam["state"]["calls"])
             or dam["state"]["sendClicksTotal"] or dam["state"]["baselineWrites"]):
         raise AssertionError(f"a reused tab whose prompt input area cannot be located must stop at composer_check with an input-area detail (not a tool-error detail): {dam}")
+    dff = out["explicitDraftFileInputPdf"]
+    if (dff["res"].get("stage") != "composer_not_empty" or dff["res"].get("ok") is not False
+            or dff["res"].get("attachmentCount", 0) <= 0
+            or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in dff["state"]["calls"])
+            or dff["state"]["sendClicksTotal"] or dff["state"]["baselineWrites"]):
+        raise AssertionError(f"P1-F2: a non-image file attachment (PDF file input with files) on a reused explicit tab must stop at composer_not_empty before goto/write/send: {dff}")
+    dsm = out["explicitDraftSmallImage"]
+    if (dsm["res"].get("stage") != "composer_not_empty" or dsm["res"].get("ok") is not False
+            or dsm["res"].get("attachmentCount", 0) <= 0
+            or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in dsm["state"]["calls"])
+            or dsm["state"]["sendClicksTotal"] or dsm["state"]["baselineWrites"]):
+        raise AssertionError(f"P1-F2: a small (<100px) image attachment inside the prompt input area must still block reuse at composer_not_empty: {dsm}")
+    dpb = out["explicitDraftPersistentAttachButton"]
+    if (dpb["res"].get("ok") is not True or dpb["res"].get("stage") is not None or dpb["res"].get("submitted") is not True
+            or not any(c["op"] == "goto" for c in dpb["state"]["calls"]) or dpb["state"]["sendClicksTotal"] != 1):
+        raise AssertionError(f"P2-D1: a persistent interactive control matching the attachment selector must not block an empty explicit tab reuse: {dpb}")
+    emd = out["explicitEditorMissingWithDraft"]
+    if (emd["res"].get("stage") != "editor_missing" or emd["res"].get("ok") is not False
+            or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in emd["state"]["calls"])
+            or emd["state"]["sendClicksTotal"] or emd["state"]["baselineWrites"] or emd["editorText"] != "USER_UNSENT_DRAFT"):
+        raise AssertionError(f"P1-F1: a reused explicit tab whose prompt editor cannot be located must stop at editor_missing BEFORE goto and keep the unsent draft intact: {emd}")
     ewt = out["evalThrowsOnWrite"]
     if (ewt["res"].get("stage") != "type" or ewt["res"].get("ok") is not False or ewt["res"].get("baselineReady") is not True
             or ewt["state"]["sendClicksTotal"] or ewt["state"]["clickCalls"]):
@@ -2709,7 +2795,7 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
         if rr.get("code") != "timeout" or rr.get("pending") is not True or "tail" in rr or "normal page text" in json.dumps(rr):
             raise AssertionError(f"stage2 {k}: timeout must return only a fixed code/attribution, never page tail text: {rr}")
     # #4: real terminal mcode-browser tool errors are non-pending structured states; recoverable connection errors stay transient
-    for key, stage, code, nh, needle in [
+    for key, stage, code, nh, rawNeedle in [
         ("toolErrTabClosed", "tab_missing", "tab_missing", False, "no longer exists"),
         ("toolErrNeedsHuman", "needs_human", "needs_human", True, "NEEDS_HUMAN"),
         ("toolErrNotConnected", "needs_human", "needs_human", True, "not connected"),
@@ -2717,12 +2803,22 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
         ("toolErrDeclined", "retry_refused", "retry_refused", False, "declined"),
     ]:
         rr = out[key]["result"]
-        if rr.get("ok") is not False or rr.get("pending") is not False or rr.get("terminal") is not True or rr.get("transient") is not False or rr.get("stage") != stage or rr.get("code") != code or rr.get("needsHuman") is not nh or needle not in str(rr.get("error", "")):
-            raise AssertionError(f"stage2 terminal tool error {key} must return a non-pending structured state ({stage}/{code}): {rr}")
+        if (rr.get("ok") is not False or rr.get("pending") is not False or rr.get("terminal") is not True
+                or rr.get("transient") is not False or rr.get("stage") != stage or rr.get("code") != code
+                or rr.get("needsHuman") is not nh or "withheld" not in str(rr.get("error", ""))
+                or rawNeedle in json.dumps(rr)):
+            raise AssertionError(f"stage2 terminal tool error {key} must return a non-pending structured state ({stage}/{code}) with fixed error text only: {rr}")
+    tsu = out["toolErrSecretUrl"]["result"]
+    if (tsu.get("ok") is not False or tsu.get("pending") is not True or tsu.get("transient") is not True
+            or "withheld" not in str(tsu.get("error", ""))
+            or any(sec in json.dumps(tsu) for sec in ("SECRET_QUERY", "SECRET_FRAGMENT", "PRIVATE_TITLE"))):
+        raise AssertionError(f"P2-F1: stage2 must withhold raw browser error text (no URL query/fragment/title): {tsu}")
     for key in ("toolErrTransient", "toolErrUnknown"):
         rr = out[key]["result"]
-        if rr.get("ok") is not False or rr.get("pending") is not True or rr.get("transient") is not True or rr.get("terminal") is True or "stage" in rr:
-            raise AssertionError(f"stage2 recoverable tool error {key} must stay pending:true + transient:true: {rr}")
+        if (rr.get("ok") is not False or rr.get("pending") is not True or rr.get("transient") is not True
+                or rr.get("terminal") is True or "stage" in rr or "withheld" not in str(rr.get("error", ""))
+                or "ECONNRESET" in json.dumps(rr) or "something odd" in json.dumps(rr)):
+            raise AssertionError(f"stage2 recoverable tool error {key} must stay pending:true + transient:true with fixed error text only: {rr}")
     sg = out["selfMatchingGeneratedImgInNewReply"]["result"]
     if not sg.get("ok") or sg.get("attribution") != "generated-alt" or sg.get("w") != 1344:
         raise AssertionError(f"stage2 must still accept an image whose own class matches respSel inside a NEW reply: {sg}")
@@ -2891,6 +2987,29 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
             raise AssertionError(f"#2: an extra attachment must already block at prepare, before the send expression runs: {item['state']['evaluateKinds']}")
         if key == "extraAttachmentBeforeSend" and "send" not in item["state"]["evaluateKinds"]:
             raise AssertionError(f"#2: the send expression must perform the last-moment extra-attachment check: {item['state']['evaluateKinds']}")
+    epa = out["existingPdfAttachment"]
+    if (epa["result"].get("stage") != "composer_not_empty" or epa["result"].get("ok") is not False
+            or epa["result"].get("referenceAttached") is not False or epa["result"].get("attachmentCount", 0) <= 0
+            or epa["state"]["attachCalls"] or epa["state"]["sendClicks"] or epa["state"]["clicks"]
+            or "write" in epa["state"]["evaluateKinds"] or "send" in epa["state"]["evaluateKinds"]
+            or epa["domAfter"] != expected_restored):
+        raise AssertionError(f"P1-F2: an existing non-image attachment (PDF) in the edit input area must stop at composer_not_empty before any upload/write/send: {epa}")
+    for key in ("extraPdfBeforeSend", "smallExtraBeforeSend"):
+        item = out[key]
+        rr = item["result"]
+        if (rr.get("stage") != "attachment_set" or rr.get("ok") is not False or rr.get("referenceAttached") is not True
+                or (rr.get("extraAttachments") or 0) < 1 or item["state"]["sendClicks"] or item["state"]["clicks"]):
+            raise AssertionError(f"P1-F2: an unapproved extra attachment added after the preview ({key}) must stop at attachment_set without clicking send: {item}")
+    for key in ("previewCardNestedOnly", "previewCardWithRemove"):
+        item = out[key]
+        rr = item["result"]
+        if (rr.get("ok") is not True or rr.get("submitted") is not True or rr.get("stage") is not None
+                or (rr.get("extraAttachments") or 0) != 0 or len(item["state"]["attachCalls"]) != 1 or item["state"]["sendClicks"] != 1):
+            raise AssertionError(f"P2-D1: nested/control elements inside the confirmed preview card must not be counted as unapproved extra attachments ({key}): {item}")
+    osc = out["outerSiblingCard"]
+    rr = osc["result"]
+    if (rr.get("stage") != "attachment_set" or rr.get("ok") is not False or (rr.get("extraAttachments") or 0) < 1 or osc["state"]["sendClicks"]):
+        raise AssertionError(f"P2-D1: a new attachment card inside an outer matching container (not the preview's own card) must still be counted as an extra attachment: {osc}")
 
     em = out["editorMissing"]
     # With the prompt editor missing, upload preparation stops at editor_missing BEFORE any attach_files call: nothing is
@@ -3936,7 +4055,12 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("#26 pre-click reply baseline recorded before both click paths and enforced in verify + stage 2", "window.__geminiPreClickStable = new Set" in blocks[0] and blocks[0].count("window.__geminiPreClickStable = new Set") >= 3 and "new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]); } catch (e)" in blocks[0] and "new Set([...document.querySelectorAll(stableSel)]); } catch (e)" in blocks[0] and "preClickStable.has(sr)" in blocks[0] and "preClickStable.has(el)" in blocks[0] and "window.__geminiPreClickStable instanceof Set" in blocks[1] and "preClickStable.has(sr)" in blocks[1] and "if (roots.size > 1)" in blocks[1] and "if (roots.size !== 1)" in blocks[1] and "code: 'attribution_unverified'" in blocks[1]),
         ("#13/#P2-1 tab_open tab id from structured data or its own tabId line, never a loose scan", "openedTabId" in blocks[0] and "od.tabId" in blocks[0] and ".match(/tabId[\":\\s]+(\\d+)/)" not in blocks[0]),
         ("#P2-3 failure details never echo raw browser tool text (outputs or thrown exceptions)", "group_status tool error (raw tool text withheld" in blocks[0] and "goto tool error (raw tool text withheld)" in blocks[0] and "snapshot tool error (raw tool text withheld)" in blocks[0] and "click tool error (raw tool text withheld)" in blocks[0] and "msg.slice(0, 400)" not in blocks[0] and "String(sndCall.caught)" not in blocks[0] and "String(verCall.caught)" not in blocks[0] and "String(chkCall.caught)" not in blocks[0] and "String(chk2Call.caught)" not in blocks[0] and "String(clickCall.caught)" not in blocks[0] and "String(verCall2.caught)" not in blocks[0] and "toolThrew: true" in blocks[0] and re.search(r"detail:\s*[^\n]*caught", blocks[0]) is None),
-        ("#P2-2 draft check attachment scope: same explicit input area as the edit-mode check (editor + image input), any src, never replies", "area.contains(i) && !inReply(i)" in blocks[0] and "i.src.startsWith('blob:')`" not in blocks[0] and blocks[0].count("const findArea = (inp)") >= 2 and "document.querySelectorAll('input[type=file]')" in blocks[0] and "dchk.code === \"area_missing\"" in blocks[0] and "the prompt input area could not be located" in blocks[0]),
+        ("#P2-2/P1-F2 unified pending-attachment definition (any file input, any image, attachment cards in the confirmed input area, never replies) shared by draft check and edit pre-upload", "const ATTACH_SEL_JS =" in blocks[0] and "const PENDING_ATTACH_FN_JS =" in blocks[0] and blocks[0].count("(${PENDING_ATTACH_FN_JS})(area") >= 2 and "typeof inp.files.length === 'number'" in blocks[0] and "document.querySelectorAll('input[type=file]')" in blocks[0] and blocks[0].count("const findArea = (inp)") >= 2 and 'dchk.code === "area_missing"' in blocks[0] and "the prompt input area could not be located" in blocks[0]),
+        ("#P1-F1 reused-tab draft check fails closed when the editor is missing, before any goto", "if (!ed) return { ok: false, onGemini: true, code: 'editor_missing', draftLen: 0, attachmentCount: 0 };" in blocks[0] and 'dchk.code === "editor_missing"' in blocks[0] and 'stage: "editor_missing"' in blocks[0] and "the prompt editor could not be located on the reused tab" in blocks[0]),
+        ("#P1-F2 preview diff counts new file-input files, any-size new images and new attachment cards from a pre-upload baseline", "const diffAttachments = (keepEl) =>" in blocks[0] and "__preUploadFileCounts" in blocks[0] and "__preUploadAttachCards" in blocks[0] and "fi === inp ? 1 : 0" in blocks[0] and "window.__geminiExtraAttachments = diffAttachments(" in blocks[0] and "naturalWidth" not in blocks[0].split("const diffAttachments = (keepEl) =>")[1].split("const BROWSER_OPS")[0]),
+        ("#P2-D1 attachment cards count top-level non-interactive matches and skip only the confirmed preview card subtree", "const isInteractive = (el) =>" in blocks[0] and "const inKeepCard = (el) =>" in blocks[0] and "const nearestAttachAncestor = (n) =>" in blocks[0] and blocks[0].count("const hasAttachAncestor = (el) =>") == 1 and "if (isInteractive(el) || hasAttachAncestor(el)) continue;" in blocks[0] and "if (candidates.indexOf(n) !== -1) { dup = true; break; }" in blocks[0] and "!inKeepCard(el));" in blocks[0]),
+        ("#P2-F1 stage 2/3 tool errors return fixed withheld text only", "temporary browser tool error (raw tool text withheld)" in blocks[1] and "const TERMINAL_MSG =" in blocks[1] and "errText.slice(0, 400)" not in blocks[1] and "error: errText" not in blocks[1] and blocks[2].count("raw tool text withheld") >= 6 and 'String((init && init.output) || "").slice(0, 300)' not in blocks[2] and 'String(wrB64.output || "").slice(0, 300)' not in blocks[2]),
+        ("#P2-F2 cleanup only trusts a numeric exit code 0; unknown receipts surface cleanupFailed with fixed text", 'typeof r.data.exitCode === "number" && r.data.exitCode === 0' in blocks[2] and "cleanup returned no successful exit code (raw tool text withheld)" in blocks[2] and "the cleanup bash call threw (raw tool text withheld)" in blocks[2] and "!(r.data && r.data.exitCode !== 0)" not in blocks[2]),
         ("#P2-A type-abort refreshes the pre-click reply baseline before returning (manual-send window narrowed)", "const refreshPreClickStable = async () =>" in blocks[0] and blocks[0].count("await refreshPreClickStable()") >= 2),
         ("#P2-7 fallback checks snapshot/click binding availability before use", 'tools[TOOL_PREFIX + "snapshot"] !== "function"' in blocks[0] and 'tools[TOOL_PREFIX + "click"] !== "function"' in blocks[0]),
         ("#27/#28 JS_DIALOG yields needs_human dialog without echoing the dialog text", "JS_DIALOG" in blocks[1] and 'code: \"dialog\"' in blocks[1] and "stage: \"needs_human\"" in blocks[1]),
