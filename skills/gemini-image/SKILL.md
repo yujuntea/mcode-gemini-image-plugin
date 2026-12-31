@@ -22,10 +22,10 @@ The Chinese sections below state the same rules in Chinese, and the three `run_c
 - **Maintenance regression self-check (only after editing this skill or its scripts; never part of a normal generation run)**: run `python3 <this SKILL.md's directory>/scripts/regression_test.py` (needs `node`, a Pillow-enabled `python3`, and a POSIX shell — the harness calls `/bin/bash`, so this maintenance self-check runs on macOS/Linux only, not on Windows). It extracts the 3 JS blocks, runs `node --check`, and executes the real `evaluate` expressions against an offline fake DOM for: the send-authorization gate (no in-page click and no snapshot send without `inputs.sendConfirmed === true`), the three-state submit result (confirmed send / explicit not-sent / `send_unknown` with no second click and no baseline re-save; only an emptied prompt editor counts as a send signal, changed non-empty text is `send_unknown`), incomplete send receipts reported as `send_unknown` without a second click, origin-checked in-page prompt writing that never falls back to an arbitrary text box, source refusals that return only a fixed code plus `location.origin` (never the full href), an invalid explicit `tabId` rejected before any browser call, `tab_open` blank-tab reuse refused, `group_status` error text and NEEDS_HUMAN reasons preserved, the snapshot fallback matching `发送` / `发送消息` / `Send` / `Send message`, shared-group isolation and explicit-`tabId` rules, an explicit `tabId` refused without creating a group, Stage 2 genId ownership (including a page whose genId was replaced by another run) and Stage 2 terminal tool errors (closed tab, human handoff, explicit refusal to retry) staying non-pending, candidate attribution (generated-`alt` or model-response container, a 756×1344 portrait result accepted, late-loading historical images and uploaded previews rejected), candidate images limited to model replies that are new since the pre-send baseline, the unified Stage 1 reference-image edit mode (`referenceAttached` / `previewOk` on every return, `origin_after_attach` staging, `attach_unknown` before the prompt is written, the strict attach-receipt line parser that only trusts the header's own fileRef and the exact full path and never reads protocol flags from data lines, the explicit-input-area-only reference-thumbnail proof that rejects body/html roots, out-of-area upload controls and lazy-loading historical images), Stage 3 structured tool errors with per-slice genId checks and zero disk writes on refusal, runner module isolation against a workspace `json.py` / `PIL.py` that raises, the private 0700 temp directory with `--cleanup` on every early return, a state file deleted after a successful `--init` reported as a residual with its directory preserved, and residuals from every init/run/cleanup attempt collected together, the cleanup trust boundary (a replaced or incomplete state handle deletes nothing and reports `residual`), cleanup with every interpreter that started the runner, `cover_tools.py` output-group mutual exclusion shared by plain and `--overwrite` runs (interleaved success/failure) and inode-checked placeholder release / exclusive name reservation / symlink refusal / explicit `--overwrite` / plain-name prefix rules (drive letters, separators and `..` refused) / private 0600 new files / permissions that never widen on overwrite / a failed later write keeping completed files / ASCII-only JSON under a non-UTF-8 pipe, the interpreter fallback that keeps the original interpreter's virtualenv, cropping ratios, and Chinese/English UI parity (including never clicking a `Send feedback` decoy button), plus the bilingual `plugin.json` display fields. It must print `PASS` and exit 0.
 - **Page details**: open `https://gemini.google.com/image` directly (do not detour through the `/app` menu). The aspect-ratio button appears only after text is in the prompt box, and picking a ratio changes the send button ref, so click in-page (snapshot ref only as a fallback) and never pass refs across tools.
 - **Fetching the image**: the generated image is a `blob:` URL. Store it with canvas `toDataURL` in `window.__geminiCoverPng`, then read it back inside `run_code` in **58000-character slices with `maxChars: 60000`**. **Do not click the page "Download" button** (nothing lands in `~/Downloads`); **do not fetch a local HTTP receiver from the page** (an HTTPS page calling `http://127.0.0.1` is blocked with `Failed to fetch`).
-- **Tab ownership and keep discipline**: this skill targets Google Chrome (Stage 1 passes `browser: "chrome"` explicitly; `inputs.browser: "edge"` overrides it). `GROUP_TASK` only names the tab group; it is **not an exclusive group** — the desktop bridge matches the group by session first and by `task` title on older hosts, so the group may contain other runs' or the user's tabs. **Ignore the generic advice that `group_status` output always appends** (`use goto in the existing tab`, `call group_done (keep=true only if ...)`): never `goto` a tab just because it is in the group, and never finish with a `group_done` that lacks `keep: true`. Stage 1 always opens a fresh tab with `tab_open`; it reuses a tab only when the caller explicitly passes `inputs.tabId` (recorded by this flow or named by the user) **and** that id appears in this group's `• tabId N` lines, otherwise it returns `stage: "explicit_tab_not_in_group"` and navigates nothing. Operate only on this run's `tabId`. To clean up, close just this run's tab with `tab_close({ tabId, browser })`; only when the user explicitly wants the result page kept, use `group_done({ groupId: Number(groupId), keep: true, browser })` (the non-closing keep path, see "Cleanup" below); never call `group_done` without `keep: true` and never pass `groupId` to `tab_close`.
+- **Tab ownership and keep discipline**: this skill targets Google Chrome (Stage 1 passes `browser: "chrome"` explicitly; `inputs.browser: "edge"` overrides it). Every default run creates its own fresh tab group whose title is `<per-run random token> + " · " + GROUP_TASK` (the token goes first so a host that truncates the tail never drops this run's unique token; the same tokenized task is passed to `group_status` and `tab_open`), so another task's group or blank tab can never be handed back; only explicit `inputs.tabId` reuse probes with the caller's plain `GROUP_TASK`. `GROUP_TASK` is a naming title, not a hard isolation boundary — a host that matches by session may still keep several runs in one session group, so the group may contain other runs' or the user's tabs. **Ignore the generic advice that `group_status` output always appends** (`use goto in the existing tab`, `call group_done (keep=true only if ...)`): never `goto` a tab just because it is in the group, and never finish with a `group_done` that lacks `keep: true`. Stage 1 always opens a fresh tab with `tab_open`; it reuses a tab only when the caller explicitly passes `inputs.tabId` (recorded by this flow or named by the user) **and** that id appears in this group's `• tabId N` lines, otherwise it returns `stage: "explicit_tab_not_in_group"` and navigates nothing. Operate only on this run's `tabId`. To clean up, close just this run's tab with `tab_close({ tabId, browser })`; only when the user explicitly wants the result page kept, use `group_done({ groupId: Number(groupId), keep: true, browser })` (the non-closing keep path, see "Cleanup" below); never call `group_done` without `keep: true` and never pass `groupId` to `tab_close`.
 - **Browser binding on every call**: `inputs.browser` ("chrome" by default, "edge" when the user works in Edge) is not only used to open the tab — every browser call of Stage 1 (including its reference-image edit mode), Stage 2 and Stage 3 carries the same `browser` value together with this run's `tabId` and `genId`, so two runs interleaved across Chrome and Edge can never route a call into the other run's browser. **Before entering this flow, look at which browser the conversation has already been using** (the `browser` value of its most recent browser call, or the browser the user named): when that is Edge, pass `browser: "edge"` instead of letting the default flip the Gemini run to Chrome; only switch browsers when the user explicitly asks to. **An explicit `browser` updates the session's default routing**: after a call that carries `browser: "edge"` (or `"chrome"`), later browser calls in the same conversation that omit `browser` default to that browser — so a run never relies on that implicit default. Before switching to another browser for a different task, record the original task's `browser`; before resuming the original task, explicitly pass its original `browser` again (do not rely on auto-routing by `tabId` alone), and pass the explicit `browser` on every call of a run. Record `browser` with `tabId` / `genId` / `groupId` and pass it to the later stages.
 - **Tab ownership is settled before `tab_open` runs**: `tab_open` reuses the first unreserved blank tab in the group **and navigates it inside the same call**, so once it has run the tab is already gone. Stage 1 therefore asks `group_status` **without** creating first: a group it has to create itself comes with one `about:blank` tab that belongs to this run and is used normally, while a group that already existed and holds a blank tab (or a tab whose URL the host will not reveal) stops at `stage: "open_blank_tab_in_group"` **before** `tab_open` — nothing was opened, navigated, typed or sent. Close that tab, or confirm it is free and pass it as `inputs.tabId`, then re-run. `stage: "open_reused_tab"` is the last-resort guard for a blank tab that appeared after the snapshot: by then `tab_open` has **already navigated** that tab to the workbench address, but nothing was typed or sent.
-- **`groupId` is only trustworthy when `group_status` parsed one group block**: the real tool prints exactly one header block for this session's group and lists other conversations' groups as bare titles with no `groupId` and no tab lines, so more than one block only happens when another group's **title** happens to look like `tab group … groupId N`. Stage 1 returns the first parsed block's id, so in that case it may name another conversation's group. Before calling `group_done({ groupId, keep: true, browser })` on such a result, confirm the group really holds this run's tab; when in doubt, tell the user the tab id and let them keep it manually instead of marking someone else's group as kept.
+- **`groupId` comes from a strict block parser**: `group_status` is parsed block by block — a header line must match `Your MiniMax Code tab group … (groupId N, K tab(s)` and a `• tabId N:` line is always a tab line, never a header — so other conversations' groups (printed as bare titles, even a title containing `tab group` / `groupId N`) and tab titles can never spoof a second group block. Keep the returned `groupId` and pass it to `group_done({ groupId, keep: true, browser })` only after confirming that group still holds this run's tab.
 
 ### Prompt template
 
@@ -38,14 +38,14 @@ Pass `inputs: { prompt: "<full prompt>", aspectRatio: "16:9", groupTask: "Gemini
 Return values and what to do:
 
 - `ok` is `true` only when `submitted && ratioOk`.
-- **If `ok: false` comes back with a `stage` (`validate` / `group` / `open` / `open_blank_tab_in_group` / `open_reused_tab` / `reuse_goto` / `origin` / `editor_missing` / `type` / `prepare_unknown` / `genid` / `await_send_confirm` / `send_unknown` / `explicit_tab_not_in_group` / `group_create_unverified` / `fallback_blocked`; in reference-image edit mode also `unhide` / `pre_attach_check` / `attach` / `attach_unknown` / `preview_area` / `thumb` / `preview_lost` / `origin_after_attach`)**: read the stage before doing anything else. **`validate`** is returned before any browser call (missing or non-string `prompt`, malformed `aspectRatio`, a `browser` other than `"chrome"` / `"edge"`, an explicit `tabId` that is not a positive integer, or a `workbenchUrl` that is not on `https://gemini.google.com` or contains whitespace): fix the inputs and re-run; nothing was opened or sent. **`await_send_confirm`** is also returned **before any browser call**: no tab was opened, no prompt was written into any page and nothing was sent. An unauthorized run therefore performs **no page check at all** — it cannot tell you whether the workbench is reachable, whether the prompt box exists or whether the target aspect ratio is selectable; if you need that before asking the user, confirm it read-only (for example let the user open the page) and never run with `inputs.sendConfirmed: true` just to probe. Tell the user the target site, the prompt summary and that one image generation will be spent, and only after the user explicitly confirms re-run this stage as a normal run with `inputs.sendConfirmed: true` (the blocked run left nothing behind, so there is nothing to resume and no `tabId` to pass back). **`group`** keeps the browser tool's own error text in `detail` and sets `needsHuman: true` when the tool asks for a human handoff (extension not installed, not enabled, or not connected): follow that reason instead of retrying blindly. **`open`** means `tab_open` returned no usable tab id. **`open_blank_tab_in_group`** means the group already existed and holds a blank tab (or a tab whose URL could not be read), or `group_status` yielded no parsable group block, so `tab_open` could have handed that tab back and navigated it: Stage 1 stopped **before** `tab_open`, so nothing was opened, navigated, typed or sent — close that tab, or confirm it is free and pass it as `inputs.tabId`, then re-run. **`open_reused_tab`** is the last-resort guard for a blank tab that appeared after the snapshot: `tab_open` has **already navigated** that tab to the workbench address, but nothing was typed or sent, and you may only continue by explicitly passing that `tabId` after confirming it is free. **`reuse_goto`**, **`origin`** and **`explicit_tab_not_in_group`** must not be blindly retried: a retry that keeps the explicit `tabId` only calls `group_status` + `goto` again and opens **no** new tab, while a retry without `tabId` opens another tab. If `explicit_tab_not_in_group` was caused by `group_status` parsing more than one group block (which only happens when another group's title looks like `tab group … groupId N`), re-run **without** `tabId` (a fresh tab) instead of retrying the same id; `origin` results carry only `location.origin`, never the full URL, so no query string or fragment can leak back. **`editor_missing`** means the Gemini prompt box was not found and the script refused to write into an arbitrary text box. **`type`** means the in-page write did not read back, or the editor changed right before sending, so the send button was **not** clicked — this branch can only happen in a run that already carried `inputs.sendConfirmed: true`, so this generation is authorized: when `baselineReady: true` you may type the prompt manually, send it, and then run Stage 2 and Stage 3 with the returned `tabId` and `genId`; when `baselineReady: false` do not assume Stage 2 can run. Any *further* generation still needs a new explicit confirmation. **`prepare_unknown`** means the prepare expression failed or was unparsable: nothing was sent and the Stage 2 baseline may be missing. **`genid`** means the page generation id (`window.__geminiGenId`) is no longer this run's genId before a send or fallback click: another run may own the page now; nothing was clicked and the fallback did not run — verify tab ownership before doing anything else (do not continue with the returned `genId`). **`group_create_unverified`** means the group this run asked to create did not come back as exactly one group block holding exactly one `about:blank` tab, so ownership is unclear: nothing was opened, navigated, typed or sent — inspect the group with `group_status` or re-run without `tabId`. **`send_unknown`** means the send expression failed, the direct in-page click's bounded post-click confirmation (no editor clear, no generating state and no new image in a new reply within 8 s) could not confirm, or the fallback click failed or returned an unparsable result, so it is **unknown** whether the send button was clicked: the pre-send baseline and `genId` are preserved, **nothing was clicked again**, and you must not claim that no quota was spent — verify the page (prompt box emptied, stop button, new images) before deciding; if the prompt really was sent, continue with Stage 2 using this `genId`; never re-run Stage 1 while the state is unknown. **`fallback_blocked`** means the snapshot fallback refused to click because the prompt was no longer in the editor, the page was already generating, a new image had appeared since the pre-send baseline, or that baseline could not be verified: this run clicked nothing, but check the page before assuming nothing is running, and never blindly re-run Stage 1. **Do not continue to Stage 2 or Stage 3 with the returned `genId` / `baselineReady` after `fallback_blocked` or `send_unknown`** until you have confirmed which generation the page is showing.
+- **If `ok: false` comes back with a `stage` (`validate` / `tool_binding` / `composer_check` / `composer_not_empty` / `group` / `open` / `open_blank_tab_in_group` / `open_reused_tab` / `reuse_goto` / `origin` / `editor_missing` / `type` / `prepare_unknown` / `genid` / `await_send_confirm` / `send_unknown` / `explicit_tab_not_in_group` / `group_create_unverified` / `fallback_blocked`; in reference-image edit mode also `unhide` / `pre_attach_check` / `attach` / `attach_unknown` / `preview_area` / `thumb` / `preview_lost` / `attachment_set` / `upload_area` / `origin_after_attach`)**: read the stage before doing anything else. **`validate`** is returned before any browser call (missing or non-string `prompt`, malformed `aspectRatio`, a `browser` other than `"chrome"` / `"edge"`, an explicit `tabId` that is not a positive integer, or a `workbenchUrl` that is not on `https://gemini.google.com` or contains whitespace): fix the inputs and re-run; nothing was opened or sent. **`await_send_confirm`** is also returned **before any browser call**: no tab was opened, no prompt was written into any page and nothing was sent. An unauthorized run therefore performs **no page check at all** — it cannot tell you whether the workbench is reachable, whether the prompt box exists or whether the target aspect ratio is selectable; if you need that before asking the user, confirm it read-only (for example let the user open the page) and never run with `inputs.sendConfirmed: true` just to probe. Tell the user the target site, the prompt summary and that one image generation will be spent, and only after the user explicitly confirms re-run this stage as a normal run with `inputs.sendConfirmed: true` (the blocked run left nothing behind, so there is nothing to resume and no `tabId` to pass back). **`group`** returns a fixed `detail` (the raw tool text can list tab titles and URLs, so it is never echoed) and sets `needsHuman: true` when the tool asks for a human handoff (extension not installed, not enabled, or not connected): follow that reason instead of retrying blindly. The `goto` / `tab_open` / `snapshot` / `click` failure paths likewise return fixed detail only. The `tab_open` tab id is taken only from a structured field or the tool's own `tabId N` line, never by scanning the whole output. **`open`** means `tab_open` returned no usable tab id. **`open_blank_tab_in_group`** means the group already existed and holds a blank tab (or a tab whose URL could not be read), or `group_status` yielded no parsable group block, so `tab_open` could have handed that tab back and navigated it: Stage 1 stopped **before** `tab_open`, so nothing was opened, navigated, typed or sent — close that tab, or confirm it is free and pass it as `inputs.tabId`, then re-run. **`open_reused_tab`** is the last-resort guard for a blank tab that appeared after the snapshot: `tab_open` has **already navigated** that tab to the workbench address, but nothing was typed or sent, and you may only continue by explicitly passing that `tabId` after confirming it is free. **`reuse_goto`**, **`origin`** and **`explicit_tab_not_in_group`** must not be blindly retried: a retry that keeps the explicit `tabId` only calls `group_status` + `goto` again and opens **no** new tab, while a retry without `tabId` opens another tab. If `explicit_tab_not_in_group` was caused by `group_status` parsing more than one group block (which only happens when another group's title looks like `tab group … groupId N`), re-run **without** `tabId` (a fresh tab) instead of retrying the same id; `origin` results carry only `location.origin`, never the full URL, so no query string or fragment can leak back. **`tool_binding`** means the session's mcode-browser tool binding is missing or ambiguous (more than one binding registered): no browser call was made and nothing was opened; make sure exactly one browser extension is enabled. **`composer_check`** / **`composer_not_empty`** are returned for a reused explicit tab before any goto/write/upload when the unsent-draft check could not be verified (including when the prompt input area holding both the prompt box and the image upload control cannot be located), or when the prompt editor/input area already holds draft text or attachments: nothing was navigated, written, uploaded or sent — ask the user to clear that content first. **`attachment_set`** means another unapproved attachment image appeared in the prompt input area beside the confirmed reference preview: nothing was sent. **`upload_area`** means the image upload control is not inside an explicit prompt input area (form/composer/input-area, never body/html or a container holding a reply) that also contains the prompt box: nothing was uploaded or sent. **`editor_missing`** means the Gemini prompt box was not found and the script refused to write into an arbitrary text box. **`type`** means the in-page write did not read back, or the editor changed right before sending, so the send button was **not** clicked — this branch can only happen in a run that already carried `inputs.sendConfirmed: true`, so this generation is authorized: when `baselineReady: true` the pre-click reply baseline is refreshed right before this abort returns, so after you type the prompt manually and send it, Stage 2 only accepts replies that appear after that refresh (run Stage 2 and Stage 3 with the returned `tabId` and `genId`); when `baselineReady: false` do not assume Stage 2 can run. Any *further* generation still needs a new explicit confirmation. **`prepare_unknown`** means the prepare expression failed or was unparsable: nothing was sent and the Stage 2 baseline may be missing. **`genid`** means the page generation id (`window.__geminiGenId`) is no longer this run's genId before a send or fallback click: another run may own the page now; nothing was clicked and the fallback did not run — verify tab ownership before doing anything else (do not continue with the returned `genId`). **`group_create_unverified`** means the group this run asked to create did not come back as exactly one group block holding exactly one `about:blank` tab, so ownership is unclear: nothing was opened, navigated, typed or sent — inspect the group with `group_status` or re-run without `tabId`. **`send_unknown`** means the send expression failed, the direct in-page click's bounded post-click confirmation (no editor clear, no generating state and no new image in a new reply within 8 s) could not confirm, or the fallback click failed or returned an unparsable result, so it is **unknown** whether the send button was clicked: the pre-send baseline and `genId` are preserved, **nothing was clicked again**, and you must not claim that no quota was spent — verify the page (prompt box emptied, stop button, new images) before deciding; if the prompt really was sent, continue with Stage 2 using this `genId`; never re-run Stage 1 while the state is unknown. **`fallback_blocked`** means the snapshot fallback refused to click because the prompt was no longer in the editor, the page was already generating, a new image had appeared since the pre-send baseline, or that baseline could not be verified: this run clicked nothing, but check the page before assuming nothing is running, and never blindly re-run Stage 1. **Do not continue to Stage 2 or Stage 3 with the returned `genId` / `baselineReady` after `fallback_blocked` or `send_unknown`** until you have confirmed which generation the page is showing.
 - If `submitted: false` comes back without a `stage` (the page expression ran and reported that it did **not** click, and the snapshot fallback found no usable send line): this run clicked nothing; snapshot the tab, confirm the prompt is still in the box and that no generation is running, and only then decide — **never re-run Stage 1 unchanged**, or the prompt may be submitted twice. A reported `promptReady: false` is handled like `type` above.
 - If `submitted: true` but `ratioOk: false`: the prompt **was** sent; do not re-run Stage 1 (that would spend quota twice). Pick the wanted aspect ratio manually in the page; if the image came out in the wrong ratio, check whether it still satisfies the crop safe band before deciding to regenerate.
 - **Parallel and interleaved runs, and reuse**: every run opens its own tab and keeps its own page `window` baseline (`tab_open` navigates the tab it returns inside the same call, so a sibling run's already-navigated tab is never blank and can never be handed back); record each run's `tabId`, `genId`, `groupId` **and `browser`** and pass them only to that run's Stages 2 and 3 — every browser call of a stage carries that run's `browser` binding, so runs interleaved across Chrome and Edge cannot cross-route. Only an explicit `inputs.tabId` reuse navigates that tab and clears its `window` baseline and any un-fetched image, so confirm ownership and that no earlier run is still working there before passing it. Stages 2 and 3 accept only this run's recorded `tabId` (or one the user explicitly names), require this run's `genId`, and re-check that the page is still on `https://gemini.google.com` before reading.
 
 ### Stage 2 `run_code` — wait for the image and convert it to a dataURL (idempotent, re-entrant; pass `timeout_ms: 360000`)
 
-Pass `inputs: { tabId: <Stage 1's tabId>, genId: <Stage 1's genId>, browser: <this run's browser, default "chrome"> }`. **`genId` is required**: the stage refuses to run without it, checks `window.__geminiGenId` against it at the start of every poll and again immediately before the canvas write, and never substitutes a value read from the page — so an image produced by another run on the same tab can never be stored as this run's result. Each `evaluate` polls at most 18 s (far below the 90 s tool timeout), about 280 s in total. The `tabId` must be this run's Stage 1 result (or the local-edit record) or a tab the user explicitly named — never pick a tab from a shared group by its Gemini URL. `pending: true` means keep waiting: **re-run this stage unchanged** (the `__geminiBaseSrcs` and `__geminiBaseImgs` baselines were saved before submitting, so no old image is mistaken for the new one and the prompt is never re-sent). A candidate is accepted only when it is new since the baseline, is not an uploaded-preview thumbnail (`alt` containing `预览图` / `preview`), is at least 800 px on its **longer** side (so a 756×1344 portrait result is accepted), is not inside the composer, and sits inside a model-reply container that **appeared after this run's pre-send baseline** (the baseline records every reply container before submitting, so an image that lazy loading inserts into an older reply never counts; the baseline is keyed by container element, so a reply container the page rebuilds counts as new, but its already-loaded images are still excluded by the source baseline; every matching ancestor on the parent chain is collected: if any matching ancestor is in the baseline the image is rejected (a new `generated` wrapper inside an old reply never makes it new), and the image also needs an ancestor in the stable reply selector (`message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"]`, without `[class*="generated"]`) because a lone `generated` wrapper is not a reply container; an image whose own class matches the selector is never treated as its own container; a generated-image `alt` is only a signal and is never sufficient on its own); when only unattributable large images exist the stage keeps waiting and finally reports `attribution: "unverified"` — treat that as "needs a human look", never as a result. A `pending: true` with `transient: true` (one recoverable error or an unparsable result — for example a brief bridge/socket/connection error) can be retried after a few seconds; after three in a row, snapshot the tab. Real terminal tool errors are NOT pending: `pending: false, terminal: true, stage: "tab_missing"` (the tab was closed — `Tab N no longer exists`, `target closed`, …), `stage: "needs_human"` (the browser asks for a human handoff: `NEEDS_HUMAN`, extension missing/disabled/not connected, custom profile, …) and `stage: "retry_refused"` (the browser explicitly says not to retry: `Do not retry the same call`, a declined browser action, an unapproved domain, …) each carry `code`, `needsHuman` and `error`; stop waiting and follow that state instead of re-running Stage 2. A missing `tabId` or `genId` returns `stage: "validate"` before any browser call; a tab that left `https://gemini.google.com` returns fatal `stage: "origin"` (carrying only `location.origin`), and a missing baseline returns fatal `stage: "baseline"`. `stage: "genid_mismatch"` means the page's generation id is not this run's: stop and check the tab instead of reading anything. If it reports `baseline __geminiBaseSrcs missing` (page reloaded or navigated), stop waiting and snapshot: **as long as the prompt may already have been sent (including a manual send after a Stage 1 error), never re-run Stage 1** (that would send and bill it twice) — check whether an image already exists and let the user confirm before any further action; only consider a new Stage 1 run when you are sure nothing was ever sent **and** the user has confirmed the new generation. Run the Stage 2 code block below verbatim.
+Pass `inputs: { tabId: <Stage 1's tabId>, genId: <Stage 1's genId>, browser: <this run's browser, default "chrome"> }`. **`genId` is required**: the stage refuses to run without it, checks `window.__geminiGenId` against it at the start of every poll and again immediately before the canvas write, and never substitutes a value read from the page — so an image produced by another run on the same tab can never be stored as this run's result. Each `evaluate` polls at most 18 s (far below the 90 s tool timeout), about 280 s in total. The `tabId` must be this run's Stage 1 result (or the local-edit record) or a tab the user explicitly named — never pick a tab from a shared group by its Gemini URL. `pending: true` means keep waiting: **re-run this stage unchanged** (the `__geminiBaseSrcs` and `__geminiBaseImgs` baselines were saved before submitting, so no old image is mistaken for the new one and the prompt is never re-sent). A candidate is accepted only when it is new since the baseline, is not an uploaded-preview thumbnail (`alt` containing `预览图` / `preview`), is at least 800 px on its **longer** side (so a 756×1344 portrait result is accepted), is not inside the composer, and sits inside a model-reply container that **appeared after this run's pre-send baseline** (the baseline records every reply container before submitting, so an image that lazy loading inserts into an older reply never counts; the baseline is keyed by container element, so a reply container the page rebuilds counts as new, but its already-loaded images are still excluded by the source baseline; every matching ancestor on the parent chain is collected: if any matching ancestor is in the baseline the image is rejected (a new `generated` wrapper inside an old reply never makes it new), and the image also needs an ancestor in the stable reply selector (`message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"]`, without `[class*="generated"]`) because a lone `generated` wrapper is not a reply container; an image whose own class matches the selector is never treated as its own container; a generated-image `alt` is only a signal and is never sufficient on its own); when only unattributable large images exist the stage keeps waiting and finally reports `attribution: "unverified"` — treat that as "needs a human look", never as a result. A `pending: true` with `transient: true` (one recoverable error or an unparsable result — for example a brief bridge/socket/connection error) can be retried after a few seconds; after three in a row, snapshot the tab. Real terminal tool errors are NOT pending: `pending: false, terminal: true, stage: "tab_missing"` (the tab was closed — `Tab N no longer exists`, `target closed`, …), `stage: "needs_human"` (the browser asks for a human handoff: `NEEDS_HUMAN`, extension missing/disabled/not connected, custom profile, …) and `stage: "retry_refused"` (the browser explicitly says not to retry: `Do not retry the same call`, a declined browser action, an unapproved domain, …) each carry `code`, `needsHuman` and `error`; stop waiting and follow that state instead of re-running Stage 2. Immediately before the click the page records `window.__geminiPreClickStable` (the set of stable reply roots that already existed then); the submission confirmation only stamps roots that appeared after the click with `data-gemini-gen-token`, and Stage 2 accepts only candidates that are not in that pre-click set, not in the pre-send baseline, and sit inside a new model reply: it prefers a stamped reply, and the chosen pool must resolve to exactly ONE stable reply root (several stamped roots or several unstamped new replies fail closed with `ok: false, terminal: true, stage: "attribution_unverified", code: "ambiguous_replies", needsHuman: true`); a missing `window.__geminiPreClickStable` or a candidate that cannot be attributed to a single new reply also fails closed as `stage: "attribution_unverified", code: "unconfirmed_reply", needsHuman: true`, never guessed; when one new reply holds several qualifying images the last one in document order is taken (snapshot and pick manually if you need another). A native page dialog (`JS_DIALOG`) is reported as `terminal: true, stage: "needs_human", code: "dialog", needsHuman: true` without echoing the dialog text or auto-accepting it. A missing `tabId` or `genId` returns `stage: "validate"` before any browser call; a tab that left `https://gemini.google.com` returns fatal `stage: "origin"` (carrying only `location.origin`), and a missing baseline returns fatal `stage: "baseline"`. `stage: "genid_mismatch"` means the page's generation id is not this run's: stop and check the tab instead of reading anything. If it reports `baseline __geminiBaseSrcs missing` (page reloaded or navigated), stop waiting and snapshot: **as long as the prompt may already have been sent (including a manual send after a Stage 1 error), never re-run Stage 1** (that would send and bill it twice) — check whether an image already exists and let the user confirm before any further action; only consider a new Stage 1 run when you are sure nothing was ever sent **and** the user has confirmed the new generation. Run the Stage 2 code block below verbatim.
 
 If `stillRunning: false` twice in a row with no new image (the result carries only the fixed `code: "timeout"` and the fixed `attribution` — no page text is returned), `snapshot` the tab to tell a content rejection from a page problem. A new generation always needs the user's explicit confirmation first (state the target, the new prompt and the extra quota), so never re-run Stage 1 on your own.
 
@@ -53,7 +53,7 @@ If `stillRunning: false` twice in a row with no new image (the result carries on
 
 Pass `timeout_ms: 360000` (a 2K or 4K PNG can be hundreds of slices, so the default 120 s is tight). Pass `inputs: { tabId, outDir: "<absolute target directory>", mode: "wechat", scriptPath: "<absolute path of cover_tools.py>", genId: "<genId from Stage 1 or 2>", browser: <this run's browser, default "chrome"> }` (`scriptPath` comes from this `SKILL.md`'s directory; `mode` defaults to `"wechat"` and writes `cover.png`, `cover.jpg` and `cover_900x383.jpg`; use `"raw"` for ordinary illustrations to keep only `cover.png`; `prefix` renames the files and may start with a hyphen such as `"-poster"`; `overwrite: true` is the only way to replace existing output files — by default a taken name makes the whole group fall back to a `-N` suffix and the **actual paths are returned in `result.files`**, so always use those paths downstream). **`genId` is required** and is verified when the metadata is read and again on every slice, so an image belonging to another run can never be written to disk. Tool failures are returned as `ok: false` with the failing offset and reason instead of throwing, and nothing is written when any check fails. Run the Stage 3 code block below verbatim.
 
-Stage 3 is cross-platform: it writes a short-lived runner `.__gemini_cover_run_<id>.py`, a JSON config and a small state file into the workspace root, and the runner calls `cover_tools.py` with an **argv array** via `subprocess`, so no shell quoting is involved and no value is ever expanded or executed by a shell. It needs Python 3 with Pillow and a writable workspace root; it tries `python3` first and falls back to `python` whenever `--init` fails (cannot start, no Pillow, and so on). **The workspace never takes part in module lookup for the modules this runner and the child import**: the runner uses only the builtin `sys` module to drop its own script directory (`sys.path[0]`), every empty or relative entry, and any other entry that is the same directory by inode (for example `PYTHONPATH=<workspace root>`, including a symlinked path or a case-variant spelling on a case-insensitive filesystem), and the child process gets a `PYTHONPATH` with the workspace root removed, so a `json.py` or `PIL.py` sitting in the workspace can never shadow the standard library or Pillow (plain `python3 -I` is deliberately not used, because it would also disable the user site-packages where Pillow may live). **Not covered**: files the interpreter itself imports at start-up before any of our code runs — for example a workspace `os.py`, `sitecustomize.py` or `usercustomize.py` still executes when `PYTHONPATH` explicitly contains the workspace root. **Also not covered**: a `PYTHONPATH` entry pointing at a **sub-directory** of the workspace or at a **zip file inside** the workspace — a same-named module there is still imported; the runner only drops entries that are the workspace root itself by inode, and extending that to descendants would wrongly drop third-party packages installed in workspace sub-directories. The base64 payload goes into a **private 0700 directory** created with `tempfile.mkdtemp()` and is never written under a predictable shared name; that directory is outside the workspace, so in a restrictive permission mode the `tools.write` into it may need your approval — if it is refused the stage returns `write temp b64 failed` and can be re-run with the same inputs after approving the write; `--init` removes that directory again if it cannot record it (a directory it cannot remove is reported as a `residual` line and surfaced as `cleanupFailed: true`), and every early return in the JS (temp write failure, config write failure, runner start failure) calls the runner's `--cleanup` mode, which removes the private directory, the state file, the config and the runner itself. Cleanup only trusts a handle it can verify: the runner removes a directory only when it is a direct child of the system temp directory, carries the `gemini_cover_` prefix and holds an owner marker (`.owner.json`, written by `--init`) whose token matches the state file; a replaced, unreadable or incomplete (no `tmpDir`) state file makes `--cleanup` exit 6 with a `residual` message instead of removing the directory it could not verify (the state file, config and runner are still removed, and when the directory cannot even be located the message names the system temp directory to check), and the stage then returns `cleanupFailed: true` with that message (delete the named directory manually). The runner creates the state file and the owner marker with mode `0600` (never the umask) and tightens the config and the runner itself to `0600` when `--run` starts, where the filesystem supports it (only macOS has been verified), so other users on a shared machine cannot read the owner token. **Still not covered**: someone who can already rewrite this run's state file in the workspace (the same user, or anyone with that write access) can point the handle at another run's `gemini_cover_*` directory under the same temp directory — the three checks above do not tell runs apart, so that other directory would be removed. A `residual` line printed by the `--run` cleanup is surfaced the same way (`cleanupFailed: true`). A missing state file is only treated as "never initialized" when this run never completed `--init`; once `--init` succeeded (`--run` and `--cleanup` receive its tmpDir hex-encoded in `--init-dir=`), a missing state file means it was lost after initialization: the private directory is preserved and the missing state file is reported as a `residual` (`--cleanup` exits 6, `--run` prints a residual line) instead of being silently left behind. Every init attempt, the run and every cleanup attempt contribute residual messages to one list, so a fallback interpreter (`python3` → `python`) never overwrites a residual reported by an earlier attempt; all of them are reported together in `cleanupFailed: true` / `cleanupError`. Cleanup runs with every interpreter that managed to start the runner, so a `python3` without Pillow that fell back to `python` is still cleaned up. The output directory also holds one hidden lock file per prefix — `.gemini-cover-<12hex>.lock` (mode `0600`) — that `cover_tools.py` uses to serialize writers of that `(outDir, prefix)` output group; it is intentionally never unlinked, is never listed in `result.files`, and may be ignored (or safely deleted when no run is writing that group). **Residual files are still possible** when the `tools.bash` call itself throws or the whole `run_code` is killed by its timeout, or when a `--run` is killed after printing a `residual` line but before removing its own files (nothing can run a clean-up then): the runner, config and state file may stay in the workspace root and the private directory with the base64 payload may stay in the system temp directory — delete them manually and re-run. A `--run` that cannot read its config (corrupt JSON or a missing key) is no longer one of those cases, because it cleans up in its own `finally` block and exits 5; after a `--run` that exited non-zero **without** printing a `residual` line the JS additionally calls `--cleanup` once (a printed residual is final, is surfaced as is, and means the runner has already removed itself, so no second cleanup is attempted). Because nothing in it depends on shell syntax, it is not tied to a particular shell and is designed to behave the same on macOS, Linux and Windows; only macOS has been verified end to end. **A failed write can leave a half group**: if writing one of the three files fails (disk full, permission change), the files already written stay on disk, so the next run in the same directory falls back to a `-N` suffix — delete the partial files and re-run. Stage 3 never sends anything and never spends quota, so any Stage 3 `ok: false` (runner / config / temp write failure, temp path unavailable, `genId` mismatch, non-Gemini origin, slice read failure) can simply be re-run with the same inputs after fixing the cause.
+Stage 3 is cross-platform: it writes a short-lived runner `.__gemini_cover_run_<id>.py`, a JSON config and a small state file into the workspace root, and the runner calls `cover_tools.py` with an **argv array** via `subprocess`, so no shell quoting is involved and no value is ever expanded or executed by a shell. It needs Python 3 with Pillow and a writable workspace root. Before writing anything to the workspace it probes `python3 -I --version`: a launchable python3 proceeds to an isolated `-I` `--init`, and only a dependency/launch failure (exit 3/127/9009 or a missing-Pillow / cannot-execute message) probes `python -I --version` and retries with `python`; a tool-layer refusal of the probe or `--init` is terminal (no fallback interpreter is probed, and a leftover runner is reported as `cleanupFailed`), and when neither interpreter can start nothing is written to the workspace at all. **The runner and the child interpreter are both started with `-I` (isolated mode)**: the script directory, the current directory, `PYTHONPATH` and the user site-packages are all ignored at start-up, so a `json.py`, `PIL.py`, `os.py`, `sitecustomize.py` or `usercustomize.py` sitting in the workspace can never shadow the standard library or Pillow. Because `-I` also hides the user site-packages where Pillow may live, the runner explicitly appends `site.getusersitepackages()` to `sys.path` after start-up (skipping a path that is the workspace itself), and the child runs a small `-I -c` bootstrap that does the same before `runpy.run_path` of `cover_tools.py`. The base64 payload goes into a **private 0700 directory** created with `tempfile.mkdtemp()` and is never written under a predictable shared name; that directory is outside the workspace, so in a restrictive permission mode the `tools.write` into it may need your approval — if it is refused the stage returns `write temp b64 failed` and can be re-run with the same inputs after approving the write; `--init` removes that directory again if it cannot record it (a directory it cannot remove is reported as a `residual` line and surfaced as `cleanupFailed: true`), and every early return in the JS (temp write failure, config write failure, runner start failure) calls the runner's `--cleanup` mode, which removes the private directory, the state file, the config and the runner itself. Cleanup only trusts a handle it can verify: the runner removes a directory only when it is a direct child of the system temp directory, carries the `gemini_cover_` prefix and holds an owner marker (`.owner.json`, written by `--init`) whose token matches the state file; a replaced, unreadable or incomplete (no `tmpDir`) state file makes `--cleanup` exit 6 with a `residual` message instead of removing the directory it could not verify (the state file, config and runner are still removed, and when the directory cannot even be located the message names the system temp directory to check), and the stage then returns `cleanupFailed: true` with that message (delete the named directory manually). The runner creates the state file and the owner marker with mode `0600` (never the umask) and tightens the config and the runner itself to `0600` when `--run` starts, where the filesystem supports it (only macOS has been verified), so other users on a shared machine cannot read the owner token. **Still not covered**: someone who can already rewrite this run's state file in the workspace (the same user, or anyone with that write access) can point the handle at another run's `gemini_cover_*` directory under the same temp directory — the three checks above do not tell runs apart, so that other directory would be removed. A `residual` line printed by the `--run` cleanup is surfaced the same way (`cleanupFailed: true`). A missing state file is only treated as "never initialized" when this run never completed `--init`; once `--init` succeeded (`--run` and `--cleanup` receive its tmpDir hex-encoded in `--init-dir=`), a missing state file means it was lost after initialization: the private directory is preserved and the missing state file is reported as a `residual` (`--cleanup` exits 6, `--run` prints a residual line) instead of being silently left behind. Every init attempt, the run and every cleanup attempt contribute residual messages to one list, so a fallback interpreter (`python3` → `python`) never overwrites a residual reported by an earlier attempt; all of them are reported together in `cleanupFailed: true` / `cleanupError`. Cleanup runs with every interpreter that managed to start the runner, so a `python3` without Pillow that fell back to `python` is still cleaned up. The output directory also holds one hidden lock file per prefix — `.gemini-cover-<12hex>.lock` (mode `0600`) — that `cover_tools.py` uses to serialize writers of that `(outDir, prefix)` output group; it is intentionally never unlinked, is never listed in `result.files`, and may be ignored (or safely deleted when no run is writing that group). **Residual files are still possible** when the `tools.bash` call itself throws or the whole `run_code` is killed by its timeout, or when a `--run` is killed after printing a `residual` line but before removing its own files (nothing can run a clean-up then): the runner, config and state file may stay in the workspace root and the private directory with the base64 payload may stay in the system temp directory — delete them manually and re-run. A `--run` that cannot read its config (corrupt JSON or a missing key) is no longer one of those cases, because it cleans up in its own `finally` block and exits 5; after a `--run` that exited non-zero **without** printing a `residual` line the JS additionally calls `--cleanup` once (a printed residual is final, is surfaced as is, and means the runner has already removed itself, so no second cleanup is attempted). Because nothing in it depends on shell syntax, it is not tied to a particular shell and is designed to behave the same on macOS, Linux and Windows; only macOS has been verified end to end. **A failed write can leave a half group**: if writing one of the three files fails (disk full, permission change), the files already written stay on disk, so the next run in the same directory falls back to a `-N` suffix — delete the partial files and re-run. Stage 3 never sends anything and never spends quota, so any Stage 3 `ok: false` (runner / config / temp write failure, temp path unavailable, `genId` mismatch, non-Gemini origin, slice read failure) can simply be re-run with the same inputs after fixing the cause.
 
 ### Visual verification (mandatory), writing the cover into an article, and cleanup
 
@@ -84,6 +84,8 @@ Run it in a Chrome Gemini tab whose ownership is known. `inputs.tabId` may only 
 2. **Wait and save**: after the Stage 1 run returns `ok: true`, run **Stage 2** with the same `tabId`, the `genId` this run returned and this run's `browser` (re-run unchanged while `pending: true`), then **Stage 3** with `tabId`, `outDir`, `scriptPath`, `genId: <the genId this run returned>` and this run's `browser`. Both stages require the returned `tabId`, `genId` and `browser`.
 3. **Avoid overwriting, verify and clean up**: to keep the previous version for comparison, change `prefix` in Stage 3 (for example `cover_v2`) or back up the old files first; after saving, verify with "Visual verification" above that the target numbers really changed and nothing else was altered, then follow the cleanup and keep rules in item 3 above: cleanup uses `tab_close({ tabId, browser })` for that tab only; when the user explicitly wants the result page kept, call `group_done({ groupId: Number(groupId), keep: true, browser })` after all browser queries of this run (never pass `task`; it closes 0 tabs and prevents idle reaping; **you must check that the returned text contains `Kept ` and `tab(s) in group`**, and treat any non-error text without `Kept`, or an error, as not applied and degrade honestly; prefer the `groupId` this run's Stage 1 returned, and if you only have the `tabId` you may `group_status` once to confirm ownership and then immediately apply `group_done` — never guess a `groupId`).
 
+Before uploading, reference-image edit mode also requires the prompt editor to be found, the upload control to sit inside an explicit prompt input area together with it, and that composer to be empty (no draft text or attachments): a missing editor stops at `editor_missing`, an unconfirmable area at `upload_area`, and existing draft/attachments at `composer_not_empty` — in all these cases nothing is uploaded, written or sent and the DOM is restored. Once the preview is confirmed it is bound to that exact element (per-run token + recorded src inside the confirmed area): a replaced or removed preview before sending is `preview_lost` (never silently accepting another new image), and any unapproved extra attachment in the input area is `attachment_set` with nothing clicked. Refusals and unknown attach outcomes carry only fixed `reason` codes, never the raw tool text or page URL.
+
 Return values in reference-image edit mode: if `ok: false`, read `stage`. `validate` means `inputs.tabId` (which must be a positive integer), `refImagePath`, `prompt` or `browser` is missing or invalid (nothing was touched; fix it and re-run). `await_send_confirm` means nothing was uploaded and nothing was sent: report the reference file, the prompt summary and the quota cost, and re-run with `inputs.sendConfirmed: true` only after the user explicitly confirms. `origin`, `unhide`, `pre_attach_check` and an explicit `attach` refusal mean the tab was not on `https://gemini.google.com`, the origin or the tagged image file control was lost **before** `attach_files`, or `attach_files` definitely refused the upload (for example a wrong ref, an invalid path, a missing local file or a disabled upload control): **no reference image was uploaded and no prompt was sent** (`referenceAttached: false`): do not blindly re-run; confirm the `tabId` is still the workbench the user meant, ask the user to restore `https://gemini.google.com/image` if needed, or use a correct `tabId` the user explicitly names (these results carry only `location.origin`, never the full URL). A positive upload is **only** the confirmed receipt `Attached 1 file(s) to <ref>:` whose header names this run's `fileRef` and whose `- <path>` data line is exactly this run's full `refImagePath` and whose status lines carry no `unconfirmed` / navigation warning; data lines and the path itself are never read as protocol flags (a file named `unconfirmed.png` or `not found.png` is just data), and a receipt with a different ref, a different/prefix-similar path or a path outside the `- <path>` line is not a positive receipt. A non-error receipt that does not match this run is always `attach_unknown` (refusal wording is only trusted when `attach_files` returned an error), so a status line can never make it a definite `attach` refusal. `attach_unknown` means the upload outcome is **UNKNOWN** (timeout, disconnect, navigation during commit, cancellation, blocked or a missing/unconfirmed receipt): `referenceAttached` stays `false`, the script stops before writing the prompt or clicking send, and you must `snapshot` the tab to verify whether the reference image is attached — never tell the user it was not uploaded and never blindly re-run. Once the attach is confirmed, every later result carries `referenceAttached: true`: the file **is attached**, so never tell the user "the reference image was not uploaded" and never re-run blindly (a second run attaches and bills a second image). `preview_area` means the prompt box's input area could not be confirmed: the common ancestor of the prompt editor and the upload control must itself be an explicit input-area container (`form`, composer, input-area or `text-input-field`), never `body`, `html` or the page root, and must not contain a model reply — when the upload control sits outside the input area the block stops here instead of accepting a page-wide image; the reference image is confirmed attached, nothing was written or sent, so `snapshot` the tab before any re-run. `thumb` means no new reference preview appeared within 15 s — only a new `blob:` image element of at least 100 px **inside that explicit input area** and **outside every model-reply container** counts, so a historical reply or user-message image that lazy-loads never passes; nothing was written or sent, so `snapshot` the tab and check the file format before deciding. `preview_lost` means the reference preview was no longer in that input area right before sending (after the prompt was prepared, before the direct or fallback click): the prompt was **not** sent and nothing was clicked — verify the page and whether the reference image is still attached before any re-run. `origin_after_attach` means the tab left `https://gemini.google.com` **after** the reference image was attached and before the prompt was written, prepared or sent: the file is in the page, its remote upload state is unknown and the prompt was **not** sent — verify the page (and whether the tab came back with an empty composer) before any re-run; these results carry only `location.origin`. `editor_missing` means the Gemini prompt box was not found and the script refused to write into an arbitrary text box. `type` means the reference image is attached but the prompt read-back did not match, so the **send button was not clicked** — this branch can only happen in a run that already carried `inputs.sendConfirmed: true`, so this edit is authorized: snapshot the page, type the correct edit instruction manually and send it; when the error reports `baselineReady: true`, run Stage 2 and Stage 3 with the returned `tabId` and `genId`; when it reports `baselineReady: false`, the baseline save failed too — restore the page and connection and check whether an image already exists instead of assuming Stage 2 can run. Any *further* edit still needs a new explicit confirmation. `prepare_unknown` means the prepare expression failed or was unparsable: nothing was sent and the Stage 2 baseline may be missing. `send_unknown` (`referenceAttached: true`) means the send expression failed, the direct in-page click's bounded post-click confirmation (no emptied prompt editor, no generating state and no new image in a new reply within 8 s — text changed to another non-empty string is not a send signal) could not confirm, or the fallback click failed: it is **unknown** whether the send button was clicked, the pre-send baseline and `genId` are preserved, nothing was clicked again, and you must not claim that no quota was spent — verify the page first. `genid` means the page generation id changed before a send or fallback click: another run may own this page now; nothing was clicked and no fallback ran — verify tab ownership before doing anything else. `fallback_blocked` means the snapshot fallback refused to click; this run clicked nothing, but check the page before assuming nothing is running. In no case blindly re-run this edit, or the reference image may be attached and billed twice.
 
 ## 硬边界与避坑（2026-12 实测，务必遵守）
@@ -91,14 +93,14 @@ Return values in reference-image edit mode: if `ok: false`, read `stage`. `valid
 - **两个超时别撞上**：`run_code` 宿主沙箱默认 120 秒超时（第 2 段等待时须给 `run_code` 传 `timeout_ms: 360000`）；`mcp__mcode-browser__evaluate` 单次宿主超时约 **90 秒**——因此**每个 `evaluate` 里的页面轮询不得超过 20 秒**，长等待放在 `run_code` 循环里串行调多次短 `evaluate`。
 - **`run_code` 沙箱没有 `setTimeout`**：等待必须放在页面 `evaluate` 的 `new Promise(r => setTimeout(...))` 里执行（模板中的 `sleepInPage` 已封装）。
 - **出图可能排队数分钟**：实测快时约 40 秒，慢时排队超过 4 分钟。第 2 段设计成**幂等可重入**：没等到就返回 `pending: true`，原样再跑一次第 2 段即可续等，**不会重复发送提示词、不会多扣生图额度**。
-- **脚本路径（第 3 段必传）**：`cover_tools.py` 在本 `SKILL.md` 同目录的 `scripts/cover_tools.py`。调用第 3 段时通过 `inputs.scriptPath` 传入它的绝对路径——从本技能加载信息的 `Location:` 字段拿到本 `SKILL.md` 的绝对路径，取所在目录拼接 `scripts/cover_tools.py` 即可（自动适配本地、插件市场或 Git 导入等不同安装目录，不要写死路径）。依赖 Python 3（先试 `python3`，失败回退 `python`）与 Pillow。
+- **脚本路径（第 3 段必传）**：`cover_tools.py` 在本 `SKILL.md` 同目录的 `scripts/cover_tools.py`。调用第 3 段时通过 `inputs.scriptPath` 传入它的绝对路径——从本技能加载信息的 `Location:` 字段拿到本 `SKILL.md` 的绝对路径，取所在目录拼接 `scripts/cover_tools.py` 即可（自动适配本地、插件市场或 Git 导入等不同安装目录，不要写死路径）。依赖 Python 3 与 Pillow；注意第 3 段会在写入工作区前先探测 `python3 -I --version`，只有依赖/启动失败才会再探测 `python -I --version` 回退（工具层拒绝是终止状态，两者都不可启动时工作区零写文件）。
 - **维护回归自检（仅修改本 Skill 或脚本后手动跑，正常生图流程不执行）**：运行同目录脚本 `python3 <本 SKILL.md 所在目录>/scripts/regression_test.py`（相对本 SKILL.md 路径为 `scripts/regression_test.py`；需要 `node`、带 Pillow 的 `python3` 与 POSIX shell——harness 调 `/bin/bash`，因此该维护自检只在 macOS/Linux 上跑，Windows 不跑）。它会抽出 3 个 JS 块跑 `node --check`，并用离线假 DOM **真实执行** `evaluate` 表达式，覆盖：发送授权门禁（未传 `inputs.sendConfirmed === true` 时既不页面内点击也不走快照发送）、提交三态（确认已发送／页面明确未点／`send_unknown` 时不补点、不重写基线；仅输入框被清空才算发送信号，变成另一段非空文字一律 `send_unknown`）、不完整发送回执一律 `send_unknown` 且不补点、带来源校验的页面内写提示词且绝不回退到任意文本框、来源拒绝只回固定错误码加 `location.origin`（不回完整 href）、显式 `tabId` 非法时在任何浏览器调用前拒绝、`tab_open` 复用组内空白页时拒绝、`group_status` 错误文本与 NEEDS_HUMAN 原因保留、快照兜底匹配 `发送`／`发送消息`／`Send`／`Send message`、共享组隔离与显式 `tabId` 规则、无组时显式 `tabId` 直接拒绝且不建组、第 2 段 genId 归属（含页面 genId 被另一轮替换的负例）与第 2 段终止工具错误（标签已关、需人工接管、浏览器明确拒绝重试）返回非 pending 结构化状态、候选图归属（生成图 `alt` 或模型回复容器、756×1344 竖版可取回、延迟加载的历史图与上传预览图被排除）、候选图限定提交后新增的模型回复、合并后的第 1 段参考图改图模式（各返回分支带 `referenceAttached`／`previewOk`、`origin_after_attach` 阶段区分、写提示词前 `attach_unknown`、按官方回执行结构严格解析且不把文件名当协议标志、只认具备输入区语义的祖先且拒绝 body/html 根与输入区外的上传控件、延迟加载的历史图被排除）、第 3 段结构化工具错误与逐片 genId 校验且拒绝时零落盘、包装脚本对工作区 `json.py`／`PIL.py`（会 raise）的模块隔离、0700 私有临时目录与所有早退路径的 `--cleanup`、`--init` 成功但状态文件丢失时保留目录并报 `residual`、每次 init/run/cleanup 残留合并上报不被回退解释器覆盖、清理信任边界（被替换或不完整的状态句柄不删任何东西并报 `residual`）、用能启动包装脚本的解释器清理、`cover_tools.py` 普通写入与 `--overwrite` 共用的输出组互斥锁（交错成功／失败用例）与按 inode 核实的占位释放、独占名称预留／符号链接拒绝／显式 `--overwrite`／纯文件名前缀规则（盘符、分隔符与 `..` 被拒）／新文件固定 0600 私有权限且覆盖不放宽／后续写入失败保留已完成文件／非 UTF-8 管道下的纯 ASCII JSON、保留原解释器虚拟环境的回退自检、裁剪比例，以及中英文界面一致性（含绝不点击 `Send feedback` 诱饵按钮）与 `plugin.json` 双语展示字段。必须打印 `PASS` 且退出码 0。
 - **页面细节（中英文界面双适配）**：直达 `https://gemini.google.com/image`（不要从 `/app` 菜单绕）。输入框 aria-label 中文为 `为 Gemini 输入提示`（2026-12-26 复核未变）、英文为 `Enter a prompt for Gemini`（2026-12-29 实测）；「宽高比 / Aspect ratio」按钮在输入提示词后才出现；选完比例后「发送 / Send message」ref 会变，所以用页面内 DOM 点击（带快照 ref 兜底），不跨工具传 ref；停止按钮为「停止回答 / Stop response」。脚本对 `locate`、输入框选择、宽高比、发送（含快照兜底行）、停止状态、参考图 `alt`（`预览图` / `preview`）都做中英双匹配。若未来界面改版导致匹配不到，脚本按 `submitted:false`/`pending` 安全失败并指引人工补点，不会误发。
 - **取图方式**：生成图是 `blob:` URL。用 canvas `toDataURL` 存 `window.__geminiCoverPng` 后按 **58000 字符切片、`maxChars: 60000`** 在 `run_code` 内循环取回。**不要点页面「下载」按钮**（实测 `~/Downloads` 不落文件）；**不要在页面内 fetch 本地 HTTP 接收服务**（HTTPS 页调 `http://127.0.0.1` 被拦报 `Failed to fetch`）。
-- **标签页归属与保留纪律**：本 Skill 面向 Google Chrome（第 1 段默认显式传 `browser: "chrome"` 绑定，可用 `inputs.browser: "edge"` 覆盖）。`GROUP_TASK` 仅用于标签组归属命名，**不视为本插件独占隔离组**：桌面端本地桥接注入 `session` 时 `resolveGroup` 优先按会话匹配组（同一会话多轮会落进同一个组），拿不到会话 id 的旧宿主或本地开发版则按 `task` 标题匹配（同名 `task` 可能跨对话共享），两种情况下组内都可能有其它轮次或用户的页面。**显式覆盖 `group_status` 工具输出的通用建议**：`group_status` 返回文本中固定附带官方通用浏览器建议（后面即使还列有其它会话标签组也一样忽略）（`use goto in the existing tab`、`call group_done (keep=true only if ...)`）——**本 Skill 一律不适用、忽略这两条建议**：不要因此对组内既有标签做 `goto`，收尾绝不用不带 `keep: true` 的 `group_done`。**标签归属只认明确来源**：第 1 段默认一律 `tab_open` 新建本轮独立标签页（指标签页 tab，不复用既有 tab），**不根据组内第一个 Gemini URL 自动复用标签页**；仅当调用方显式传入 `inputs.tabId`（当前图片流程已记录、或用户明确指定并确认可复用、且属于 `GROUP_TASK` 标签组成员的标签页 id）时才复用该标签（脚本会校验它在 `group_status` 返回的组内标签列表中，不做 URL 推断）。全流程只操作本轮返回或明确传入的 `tabId`，不以「同组且 URL 属于 Gemini」作为导航、改图、上传或关闭的依据。收尾默认需要清理时只 `tab_close({ tabId, browser })` 关本轮标签（必须带本轮 `browser`，否则交错运行时可能关到另一浏览器的标签）；仅用户明确要求保留结果页时才用 `group_done({ groupId, keep: true, browser })`（关闭 0 个标签的非关闭保留路径，见「视觉核对」第 3 条），**绝不**用无 `keep: true` 的 `group_done` 或用 `tab_close` 传 `groupId` 整组关闭。
+- **标签页归属与保留纪律**：本 Skill 面向 Google Chrome（第 1 段默认显式传 `browser: "chrome"` 绑定，可用 `inputs.browser: "edge"` 覆盖）。第 1 段默认每轮都新建本轮专属组：组标题为 `<本轮随机后缀> + " · " + GROUP_TASK`（token 放最前，宿主若截断尾部也不会丢掉本轮唯一 token；`group_status` 与 `tab_open` 传同一个带后缀的 task），其它任务或其它轮的空白标签不可能被交回来；只有显式传 `inputs.tabId` 复用时才按调用方的 `GROUP_TASK` 探测。`GROUP_TASK` 只是组标题而非硬隔离边界：按会话匹配的宿主仍可能把同一会话多轮放进同一个组，组内仍可能有其它轮次或用户的页面。**显式覆盖 `group_status` 工具输出的通用建议**：`group_status` 返回文本中固定附带官方通用浏览器建议（后面即使还列有其它会话标签组也一样忽略）（`use goto in the existing tab`、`call group_done (keep=true only if ...)`）——**本 Skill 一律不适用、忽略这两条建议**：不要因此对组内既有标签做 `goto`，收尾绝不用不带 `keep: true` 的 `group_done`。**标签归属只认明确来源**：第 1 段默认一律 `tab_open` 新建本轮独立标签页（指标签页 tab，不复用既有 tab），**不根据组内第一个 Gemini URL 自动复用标签页**；仅当调用方显式传入 `inputs.tabId`（当前图片流程已记录、或用户明确指定并确认可复用、且属于 `GROUP_TASK` 标签组成员的标签页 id）时才复用该标签（脚本会校验它在 `group_status` 返回的组内标签列表中，不做 URL 推断）。全流程只操作本轮返回或明确传入的 `tabId`，不以「同组且 URL 属于 Gemini」作为导航、改图、上传或关闭的依据。收尾默认需要清理时只 `tab_close({ tabId, browser })` 关本轮标签（必须带本轮 `browser`，否则交错运行时可能关到另一浏览器的标签）；仅用户明确要求保留结果页时才用 `group_done({ groupId, keep: true, browser })`（关闭 0 个标签的非关闭保留路径，见「视觉核对」第 3 条），**绝不**用无 `keep: true` 的 `group_done` 或用 `tab_close` 传 `groupId` 整组关闭。
 - **每一次浏览器调用都带本轮 browser 绑定**：`inputs.browser`（默认 `"chrome"`，用户用 Edge 时传 `"edge"`）不只用于开标签——第 1 段（含参考图改图模式）、第 2 段、第 3 段里的**每一个**浏览器调用都会带上同一个 `browser`，与本轮 `tabId`、`genId` 一起作为本轮身份传递，因此 Chrome 与 Edge 交错的两轮任务不会把调用路由到对方浏览器。**进入本流程前先看本会话已经在用哪个浏览器**（最近一次浏览器调用的 `browser` 值，或用户点名的浏览器）：若已是 Edge，就显式传 `browser: "edge"`，不要让默认值把 Gemini 这一轮切到 Chrome；只有用户明确要求切换时才换。**显式传入的 `browser` 会更新整个会话的默认路由**：一次带 `browser: "edge"`（或 `"chrome"`）的调用之后，同一会话里不再显式带 `browser` 的浏览器调用会默认沿用该浏览器——因此本轮绝不依赖这个隐式默认值。为别的任务切换到另一个浏览器前先记录原任务用的 `browser`，回到原任务前再显式把原 `browser` 带上（不要依赖只传 `tabId` 的自动路由），一轮里的每次调用都显式带 `browser`。请把 `browser` 与 `tabId`／`genId`／`groupId` 一起记录并传给后续阶段。
 - **归属判定必须在 `tab_open` 之前完成**：`tab_open` 会复用组内第一个未预留的空白标签，**并在同一次调用里就把它导航掉**，所以它一旦跑完，该标签已经被导航了。因此第 1 段先用**不带建组**的 `group_status` 探一次：本轮自己新建的组会自带一个属于本轮的 `about:blank` 标签，可以正常用；若是早已存在的组且里面有空白标签（或 URL 读不出来的标签），第 1 段会在**调用 `tab_open` 之前**停在 `stage: "open_blank_tab_in_group"`——没有开标签、没有导航、没有写提示词、也没有发送。关掉那个标签，或确认它空闲后显式传 `inputs.tabId`，再重跑。`stage: "open_reused_tab"` 是快照之后才冒出空白标签时的兜底：此时 `tab_open` **已经**把该标签导航到工作台地址，但没有写提示词也没有发送。
-- **`group_status` 解析出多个分组块时，返回的 `groupId` 不可信**：真实工具只为本会话的组输出**一个**头块，其它会话的组只以标题列出（没有 `groupId`、也没有 tab 行），所以只有当别的组**标题**恰好形似 `tab group … groupId N` 时才会解析出多块。第 1 段取的是第一个分组块的 id，多块时它可能指向别的会话的标签组。对这种结果调用 `group_done({ groupId, keep: true, browser })` 之前，先确认该组确实包含本轮标签；无法确认时改为把 tabId 告诉用户、由用户自行保留，不要把别人的标签组标成保留。
+- **`groupId` 由严格的分块解析得出**：`group_status` 逐块解析——头行必须匹配固定格式 `Your MiniMax Code tab group … (groupId N, K tab(s)`，而 `• tabId N:` 行一律视为标签行、绝不当作头行——因此其它会话的组（只以标题列出，哪怕标题里带 `tab group`／`groupId N`）与标签页标题都无法伪装出第二个分组块。保留返回的 `groupId`，确认该组仍含本轮标签后再用于 `group_done({ groupId, keep: true, browser })`。
 
 ## 提示词模板（公众号封面实测好用）
 
@@ -130,7 +132,8 @@ const REF_PATH = HAS_REF && typeof RAW_REF === "string" ? RAW_REF : null;
 // (and again if it is lost before sending), true once it is present.
 let referenceAttached = false;
 let previewOk = HAS_REF ? false : null;
-const ret = (o) => ({ ...o, referenceAttached, previewOk });
+let TOOL_PREFIX = null;
+const ret = (o) => ({ ...o, referenceAttached, previewOk, ...(TOOL_PREFIX ? { toolPrefix: TOOL_PREFIX } : {}) });
 if (!PROMPT || typeof PROMPT !== "string") return ret({ ok: false, stage: "validate", error: "inputs.prompt is required" });
 if (!/^\d+:\d+$/.test(ASPECT)) return ret({ ok: false, stage: "validate", error: "inputs.aspectRatio must look like 16:9" });
 if (BROWSER !== "chrome" && BROWSER !== "edge") return ret({ ok: false, stage: "validate", error: 'inputs.browser must be "chrome" or "edge"' });
@@ -168,48 +171,96 @@ if (SEND_CONFIRMED !== true) {
 const GEN_ID = (HAS_REF ? "edit_" : "") + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
 const UP_TOKEN = "geu_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
 const UP_LABEL = "gemini-edit-upload-" + UP_TOKEN;
+// Every default run creates its own fresh tab group with a per-run unique title, so tab_open can only reuse this run's
+// own auto-created blank tab and no other task can inject a blank tab between the probe and tab_open. An explicit
+// inputs.tabId still looks up the caller's group title (explicit reuse never calls tab_open).
+const GROUP_RUN_TOKEN = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+const GROUP_HEADER_RE = /^Your MiniMax Code tab group\b.*\(groupId\s+(\d+),\s*\d+\s+tab\(s\)/;
 const RESP_SEL = 'message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"], [class*="generated"]';
+// Stable model-reply roots only (no [class*="generated"] wrapper): shared by Stage 1 submission confirmation and the
+// reference-preview attribution so both never accept a bare generated wrapper or an input-area image.
+const STABLE_RESP_SEL = 'message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"]';
+const PICK_EDITOR_JS = "(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const all = [...document.querySelectorAll('[contenteditable=\"true\"],[role=\"textbox\"]')].filter(vis); const aria = (e) => (e.getAttribute ? (e.getAttribute('aria-label') || '') : ''); return all.find(e => /为 Gemini 输入提示|Enter a prompt for Gemini/i.test(aria(e))) || null; })()";
+const AREA_SEL_JS = 'form, [role="form"], [class*="composer"], [class*="input-area"], [class*="text-input-field"], [class*="inputbox"], [class*="input-container"]';
+// Reference-preview finder + attachment-set check: after first confirmation only the SAME recorded preview element (token,
+// src and the confirmed input area) counts — a replaced or removed preview returns null and never falls back to another
+// new image; any other new attachment image in that area is reported as an unapproved extra attachment.
 const PREVIEW_FINDER_FN_JS = `() => {
   const respSel = ${JSON.stringify(RESP_SEL)};
   const preImgs = window.__preUploadImgs instanceof Set ? window.__preUploadImgs : null;
   const preSrcs = window.__preUploadSrcs instanceof Set ? window.__preUploadSrcs : null;
   const inp = window.__geminiEditUploadInput || null;
   window.__geminiPreviewAreaFound = false;
+  window.__geminiExtraAttachments = 0;
   const vis = (e) => { const r = e.getBoundingClientRect(); return !!(r && r.width > 0 && r.height > 0); };
-  const allEd = [...document.querySelectorAll('[contenteditable="true"],[role="textbox"]')].filter(vis);
-  const aria = (e) => (e && e.getAttribute ? (e.getAttribute('aria-label') || '') : '');
-  const ed = allEd.find(e => /为 Gemini 输入提示|Enter a prompt for Gemini/i.test(aria(e))) || null;
-  // The input area must be an explicit input-area container holding BOTH the prompt editor and the tagged upload
-  // control; body, html and the page root are never accepted, and the area must not contain a model reply. When the
-  // upload control sits outside the composer the common ancestor is only a page-level node, so no area is confirmed
-  // and a lazy-loading image anywhere on the page can never pass as the reference preview.
-  const AREA_SEL = 'form, [role="form"], [class*="composer"], [class*="input-area"], [class*="text-input-field"], [class*="inputbox"], [class*="input-container"]';
+  const ed = ${PICK_EDITOR_JS};
+  const AREA_SEL = ${JSON.stringify(AREA_SEL_JS)};
   const isPageRoot = (n) => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
   const hasAreaSemantics = (n) => { if (isPageRoot(n)) return false; try { return typeof n.matches === 'function' && n.matches(AREA_SEL); } catch (e) { return false; } };
   const containsReply = (n) => { try { return !!n.querySelector(respSel); } catch (e) { return false; } };
   const enclosesBoth = (n) => { try { return !!(ed && inp && typeof n.contains === 'function' && n.contains(ed) && n.contains(inp)); } catch (e) { return false; } };
-  let area = null;
-  if (ed && inp) {
-    let n = ed.parentElement || null;
-    while (n && !isPageRoot(n)) {
-      if (hasAreaSemantics(n) && enclosesBoth(n) && !containsReply(n)) { area = n; break; }
-      n = n.parentElement || null;
-    }
-  }
-  window.__geminiPreviewAreaFound = !!area;
-  if (!area) return null;
-  const within = (el) => { try { if (typeof area.contains === 'function' && area.contains(el)) return true; } catch (e) {} let n = el; while (n) { if (n === area) return true; n = n.parentElement || null; } return false; };
+  let area = window.__geminiEditArea || null;
+  const areaValid = !!(area && area.isConnected !== false && ed && inp && hasAreaSemantics(area) && enclosesBoth(area) && !containsReply(area));
+  window.__geminiPreviewAreaFound = areaValid;
+  if (!areaValid) area = null;
+  const within = (el) => { if (!area) return false; try { if (typeof area.contains === 'function' && area.contains(el)) return true; } catch (e) {} let n = el; while (n) { if (n === area) return true; n = n.parentElement || null; } return false; };
   const inReply = (el) => { let n = el && el.parentElement ? el.parentElement : null; while (n) { if (typeof n.matches === 'function') { try { if (n.matches(respSel)) return true; } catch (e) {} } n = n.parentElement || null; } return false; };
-  return [...document.querySelectorAll('img')].find(i => {
-    if (!i || !i.isConnected || !i.src || !i.src.startsWith('blob:') || (i.naturalWidth || 0) < 100) return false;
+  const okAtt = (i) => {
+    if (!i || !i.isConnected || !i.src || (i.naturalWidth || 0) < 100) return false;
     if (preSrcs && preSrcs.has(i.src)) return false;
     if (preImgs && preImgs.has(i)) return false;
     if (inReply(i)) return false;
     return within(i);
-  }) || null;
+  };
+  const recorded = window.__geminiEditPreviewEl || null;
+  const recSrc = window.__geminiEditPreviewSrc || null;
+  if (recorded) {
+    let same = false;
+    try {
+      same = recorded.isConnected !== false && !!recorded.getAttribute && recorded.getAttribute('data-gemini-ref-preview') === ${JSON.stringify(UP_TOKEN)} && (!recSrc || recorded.src === recSrc) && okAtt(recorded);
+    } catch (e) { same = false; }
+    let extras = [];
+    try { extras = [...document.querySelectorAll('img')].filter(i => i !== recorded && okAtt(i)); } catch (e) { extras = []; }
+    window.__geminiExtraAttachments = extras.length;
+    return same ? recorded : null;
+  }
+  let found = null;
+  if (area) {
+    try { found = [...document.querySelectorAll('img')].find(okAtt) || null; } catch (e) { found = null; }
+  }
+  if (found) {
+    try { found.setAttribute('data-gemini-ref-preview', ${JSON.stringify(UP_TOKEN)}); } catch (e) {}
+    window.__geminiEditPreviewEl = found;
+    window.__geminiEditPreviewSrc = found.src || null;
+    let extras = [];
+    try { extras = [...document.querySelectorAll('img')].filter(i => i !== found && okAtt(i)); } catch (e) { extras = []; }
+    window.__geminiExtraAttachments = extras.length;
+  }
+  return found;
 }`;
-// Every browser call of this run carries the same browser binding, so interleaved Chrome/Edge runs cannot cross-route.
-const mb = (n) => (args) => tools["mcp__mcode-browser__" + n]({ ...(args || {}), browser: BROWSER });
+// Resolve the official mcode-browser tool binding from this session's real tool registry (a host may register only a
+// suffix alias, or two copies may coexist); never guess between bindings. Every browser call of this run uses the one
+// resolved binding and carries the same browser value, and the binding is returned so later stages reuse it.
+const BROWSER_OPS = ["group_status", "tab_open", "goto", "evaluate", "snapshot", "attach_files", "click", "tab_close", "group_done"];
+const resolveToolPrefixes = () => {
+  let keys = [];
+  try { keys = Object.keys(tools || {}); } catch (e) { keys = []; }
+  const prefixes = new Set();
+  for (const k of keys) {
+    const m = /^(.*mcode-browser[A-Za-z0-9_-]*__)(.+)$/.exec(String(k));
+    if (m && BROWSER_OPS.includes(m[2])) prefixes.add(m[1]);
+  }
+  return [...prefixes];
+};
+const TOOL_PREFIXES = resolveToolPrefixes();
+if (TOOL_PREFIXES.length !== 1) {
+  return ret({ ok: false, stage: "tool_binding", error: TOOL_PREFIXES.length ? "more than one mcode-browser tool binding is registered in this session (" + TOOL_PREFIXES.join(", ") + "); refusing to guess which one to drive" : "no mcode-browser tool binding (group_status/tab_open/goto/evaluate/snapshot/attach_files/click) is registered in this session; the official browser extension plugin is not enabled", browser: BROWSER });
+}
+TOOL_PREFIX = TOOL_PREFIXES[0];
+const REQUIRED_OPS = HAS_REF ? ["evaluate", "snapshot", "attach_files"] : ["group_status", "tab_open", "goto", "evaluate"];
+const missingOps = REQUIRED_OPS.filter((op) => typeof tools[TOOL_PREFIX + op] !== "function");
+if (missingOps.length) return ret({ ok: false, stage: "tool_binding", error: "the mcode-browser binding " + TOOL_PREFIX + " is missing required tools: " + missingOps.join(", "), browser: BROWSER });
+const mb = (n) => (args) => tools[TOOL_PREFIX + n]({ ...(args || {}), browser: BROWSER });
 function unwrap(r) {
   if (!r || r.isError) return ret({ ok: false, err: (r && r.error && r.error.message) || String((r && r.output) || "tool error") });
   let v = (r.data && typeof r.data === "object" && "result" in r.data) ? r.data.result : r.data;
@@ -221,6 +272,37 @@ function unwrap(r) {
   }
   return v;
 }
+// Safe diagnostics: a tool returning undefined / null must never make JSON.stringify(...).slice throw.
+const diag = (x) => { let d; try { d = typeof x === "string" ? x : JSON.stringify(x); } catch (e) { d = String(x); } if (d === undefined) d = "undefined"; return String(d).slice(0, 300); };
+// Tool calls that may reject (a thrown tool error is not an isError result) are captured, so a click that may already
+// have happened always becomes send_unknown instead of an uncaught exception.
+const callTool = async (fn) => { try { return { caught: null, value: await fn() }; } catch (e) { return { caught: String((e && e.message) || e), value: undefined }; } };
+// Unsent draft / attachment check for a reused tab before it is navigated or written into (an explicit tabId may hold the
+// user's unfinished prompt): checks only, never modifies the page.
+const DRAFT_CHECK_EXPR = `(() => {
+  if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: true, onGemini: false, draftLen: 0, attachmentCount: 0 };
+  const ed = ${PICK_EDITOR_JS};
+  if (!ed) return { ok: true, onGemini: true, draftLen: 0, attachmentCount: 0 };
+  const norm = (v) => String(v == null ? '' : v).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').replace(/\\n+/g, '\\n').trim();
+  const raw = ed.tagName === 'TEXTAREA' ? ed.value : (ed.innerText !== undefined && ed.innerText !== null ? ed.innerText : (ed.textContent || ''));
+  const respSel = ${JSON.stringify(RESP_SEL)};
+  const AREA_SEL = ${JSON.stringify(AREA_SEL_JS)};
+  const isPageRoot = (n) => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
+  const hasAreaSemantics = (n) => { if (isPageRoot(n)) return false; try { return typeof n.matches === 'function' && n.matches(AREA_SEL); } catch (e) { return false; } };
+  const containsReply = (n) => { try { return !!n.querySelector(respSel); } catch (e) { return false; } };
+  const inReply = (el) => { let n = el && el.parentElement ? el.parentElement : null; while (n) { if (typeof n.matches === 'function') { try { if (n.matches(respSel)) return true; } catch (e) {} } n = n.parentElement || null; } return false; };
+  const inputs = [...document.querySelectorAll('input[type=file]')].filter(e => (e.accept || '').includes('image/'));
+  const findArea = (inp) => { for (let n = ed && ed.parentElement ? ed.parentElement : null; n && !isPageRoot(n); n = n.parentElement || null) { try { if (hasAreaSemantics(n) && typeof n.contains === 'function' && n.contains(ed) && n.contains(inp) && !containsReply(n)) return n; } catch (e) {} } return null; };
+  let area = null;
+  for (const cand of inputs) { const a = findArea(cand); if (a) { area = a; break; } }
+  // Same attachment notion as the edit-mode pre-upload check: images inside the prompt input area (never the page or a
+  // reply), any src (blob:, data:, https:). Without a confirmed input area the attachment count cannot be trusted -> fail closed.
+  if (!area) return { ok: false, onGemini: true, code: 'area_missing', draftLen: norm(raw).length, attachmentCount: 0 };
+  let att = 0;
+  try { att = [...document.querySelectorAll('img')].filter(i => i && i.isConnected && i.src && (i.naturalWidth || 0) >= 100 && area.contains(i) && !inReply(i)).length; } catch (e) { att = 0; }
+  return { ok: true, onGemini: true, draftLen: norm(raw).length, attachmentCount: att };
+})()`;
+
 const t0 = Date.now();
 let tabId = EXPLICIT_TAB_ID;
 let groupId = undefined;
@@ -231,17 +313,18 @@ if (HAS_REF) {
 // Ownership probe, asked WITHOUT creating: a group this run creates itself comes with one about:blank tab that belongs to
 // this run, while a group that already existed may hold another task's or the user's blank tab. tab_open reuses the first
 // unreserved blank tab in the group AND navigates it inside the same call, so ownership has to be settled before it runs.
-const gsProbe = await mb("group_status")({ task: GROUP_TASK, autoCreate: false });
+const GROUP_PROBE_TASK = EXPLICIT_TAB_ID ? GROUP_TASK : (GROUP_RUN_TOKEN + " · " + GROUP_TASK);
+const gsProbe = await mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false });
 if (!gsProbe || gsProbe.isError) {
   const msg = String((gsProbe && (gsProbe.output || (gsProbe.error && gsProbe.error.message))) || "group_status failed");
-  return ret({ ok: false, stage: "group", error: "group_status failed", detail: msg.slice(0, 400), needsHuman: /NEEDS_HUMAN|need_human|human handoff|not connected|ENOENT|还没连上/i.test(msg), browser: BROWSER });
+  return ret({ ok: false, stage: "group", error: "group_status failed", detail: "group_status tool error (raw tool text withheld: it can list tab titles and URLs)", needsHuman: /NEEDS_HUMAN|need_human|human handoff|not connected|ENOENT|还没连上/i.test(msg), browser: BROWSER });
 }
 // No-group state is only the tool protocol's own first line ("No MiniMax Code group for this task yet. ..."); never scan
 // the whole output, where a tab / page title or another group's name could contain the same words. A real group header
 // ("Your MiniMax Code tab group ... groupId N") always wins.
 const gsProbeLines = String(gsProbe.output || "").split("\n");
 const gsProbeFirst = (gsProbeLines.map((l) => l.trim()).find((l) => l) || "");
-const probeHasGroupHeader = gsProbeLines.some((l) => /^Your MiniMax Code tab group\b/.test(l.trim()) && /groupId\s+\d+/.test(l));
+const probeHasGroupHeader = gsProbeLines.some((l) => GROUP_HEADER_RE.test(l.trim()));
 const noGroupYet = !probeHasGroupHeader && /^No MiniMax Code group for this task yet\./.test(gsProbeFirst);
 // An explicit tabId can only be a member of an EXISTING group. With no group at all there is nothing to validate it against,
 // and creating one here would leave a stray blank tab that later blocks default runs — refuse without creating anything.
@@ -249,10 +332,10 @@ if (noGroupYet && EXPLICIT_TAB_ID) {
   return ret({ ok: false, stage: "explicit_tab_not_in_group", error: "this session has no tab group yet, so the explicit inputs.tabId cannot be a member tab of it; nothing was created, navigated or sent — omit tabId to open a new tab, or re-run after the group exists", tabId: EXPLICIT_TAB_ID, browser: BROWSER });
 }
 const groupCreatedByThisRun = noGroupYet;
-const gs = groupCreatedByThisRun ? await mb("group_status")({ task: GROUP_TASK, autoCreate: true }) : gsProbe;
+const gs = groupCreatedByThisRun ? await mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: true }) : gsProbe;
 if (!gs || gs.isError) {
   const msg = String((gs && (gs.output || (gs.error && gs.error.message))) || "group_status failed");
-  return ret({ ok: false, stage: "group", error: "group_status failed", detail: msg.slice(0, 400), needsHuman: /NEEDS_HUMAN|need_human|human handoff|not connected|ENOENT|还没连上/i.test(msg), browser: BROWSER });
+  return ret({ ok: false, stage: "group", error: "group_status failed", detail: "group_status tool error (raw tool text withheld: it can list tab titles and URLs)", needsHuman: /NEEDS_HUMAN|need_human|human handoff|not connected|ENOENT|还没连上/i.test(msg), browser: BROWSER });
 }
 // Parse the group_status TEXT block by block: a block starts at a header line carrying `groupId <N>` and ends at the first
 // blank or non-tab line. Never scan the whole output — it also lists the user's own tabs and other conversations' groups.
@@ -263,7 +346,7 @@ const gsBlocks = [];
   let cur = null;
   for (const ln of gsText.split("\n")) {
     const tl = ln.match(/^\s*•\s+tabId\s+(\d+)\s*:(.*)$/);
-    const h = tl ? null : (/tab group/i.test(ln) ? ln.match(/groupId\s+(\d+)/) : null);
+    const h = tl ? null : ln.trim().match(GROUP_HEADER_RE);
     if (h) { cur = { groupId: Number(h[1]), tabIds: [], unownedTabIds: [] }; gsBlocks.push(cur); continue; }
     if (!cur) continue;
     if (tl) {
@@ -288,8 +371,7 @@ const gsBlocks = [];
     cur = null;
   }
 }
-const gmFallback = gsText.match(/groupId[":\s]+(\d+)/);
-groupId = gsBlocks.length ? gsBlocks[0].groupId : (gmFallback ? Number(gmFallback[1]) : undefined);
+groupId = gsBlocks.length ? gsBlocks[0].groupId : undefined;
 // After asking for autoCreate:true the reply must be a single freshly created group holding exactly one about:blank tab
 // (the tab this run owns and that tab_open will reuse). Never skip the ownership check on the strength of the first
 // text match alone: anything else means ownership is unclear, so stop before creating, navigating or typing anything.
@@ -300,8 +382,20 @@ const preExistingTabIds = groupCreatedByThisRun ? [] : gsBlocks.reduce((acc, b) 
 // Only reuse caller-explicit tabId; never infer ownership from Gemini URLs, and never accept a tab outside this session's own group block
 if (tabId) {
   if (gsBlocks.length !== 1 || !gsBlocks[0].tabIds.includes(tabId)) return ret({ ok: false, stage: "explicit_tab_not_in_group", error: "inputs.tabId is not a member tab of this session's own group block (group_status parsed " + gsBlocks.length + " group block(s)); refusing to navigate", tabId, browser: BROWSER });
+  // Reusing a tab may hold the user's unsent draft: check BEFORE goto (navigation would discard it) and never clear it.
+  const dcall = await callTool(() => mb("evaluate")({ tabId, maxChars: 400, expression: DRAFT_CHECK_EXPR }));
+  const dchk = dcall.caught ? { err: dcall.caught } : unwrap(dcall.value);
+  if (!dchk || typeof dchk !== "object" || dchk.err || dchk.ok !== true) {
+    if (dchk && typeof dchk === "object" && dchk.code === "area_missing") {
+      return ret({ ok: false, stage: "composer_check", error: "could not locate the reused tab's prompt input area (the prompt box and its image upload control are not inside one explicit prompt input area); nothing was navigated, written or sent — ask the user to check the page before reusing this tab", detail: "the prompt input area could not be located on the reused tab", tabId, browser: BROWSER });
+    }
+    return ret({ ok: false, stage: "composer_check", error: "could not verify whether the reused tab holds an unsent draft; nothing was navigated, written or sent", detail: "draft check tool error or unparsable receipt (raw tool text withheld)", tabId, browser: BROWSER });
+  }
+  if (dchk.draftLen > 0 || dchk.attachmentCount > 0) {
+    return ret({ ok: false, stage: "composer_not_empty", error: "the reused Gemini tab holds unsent draft text or attachments; the tab was NOT navigated and nothing was written or sent — ask the user to clear or keep that content first", draftLen: dchk.draftLen || 0, attachmentCount: dchk.attachmentCount || 0, tabId, browser: BROWSER });
+  }
   const g = await mb("goto")({ tabId, url: WORKBENCH_URL });
-  if (!g || g.isError) return ret({ ok: false, stage: "reuse_goto", error: "failed to navigate explicit inputs.tabId to Gemini workbench", detail: String((g && (g.output || (g.error && g.error.message))) || "").slice(0, 300), tabId, browser: BROWSER });
+  if (!g || g.isError) return ret({ ok: false, stage: "reuse_goto", error: "failed to navigate explicit inputs.tabId to Gemini workbench", detail: "goto tool error (raw tool text withheld)", tabId, browser: BROWSER });
 } else {
   // Settle ownership BEFORE tab_open: it reuses the first unreserved blank tab in the group and navigates it in the same call,
   // so once it has run the tab is already gone. Stop here, with nothing opened or navigated, whenever ownership is unclear.
@@ -312,10 +406,25 @@ if (tabId) {
       : "this session's tab group already holds a blank tab (or a tab whose URL could not be read), so tab_open could hand that tab back and navigate it instead of creating a new one; nothing was opened, navigated, typed or sent — close that tab, or confirm it is free and pass it as inputs.tabId, then re-run",
       tabIds: unownedTabIds || [], groupId, browser: BROWSER });
   }
-  const opened = await mb("tab_open")({ url: WORKBENCH_URL, task: GROUP_TASK });
-  const m = (String((opened && opened.output) || "") + " " + JSON.stringify((opened && opened.data) || {})).match(/tabId[":\s]+(\d+)/);
-  tabId = opened && !opened.isError && m ? Number(m[1]) : null;
-  if (!tabId) return ret({ ok: false, stage: "open", error: "tab_open returned no usable tabId", detail: String((opened && (opened.output || (opened.error && opened.error.message))) || "").slice(0, 300), browser: BROWSER });
+  const opened = await mb("tab_open")({ url: WORKBENCH_URL, task: GROUP_PROBE_TASK });
+  // Prefer the structured tabId; fall back to a line that is ONLY the tool's own tab id announcement (never a loose scan of
+  // the whole output/data blob, where a page title or another field could carry a decoy tabId).
+  let openedTabId = null;
+  try {
+    const od = opened && opened.data && typeof opened.data === "object" ? opened.data : {};
+    const or = od.result && typeof od.result === "object" ? od.result : {};
+    const cand = [od.tabId, or.tabId].find((v) => typeof v === "number" && Number.isSafeInteger(v) && v > 0);
+    if (cand) openedTabId = cand;
+    if (!openedTabId) {
+      const ot = String((opened && opened.output) || "");
+      for (const ln of ot.split("\n")) {
+        const lm = ln.match(/^\s*(?:•\s+)?(?:Created\s+|Opened\s+)?tabId\s+(\d+)\b/) || ln.match(/^\s*Created\s+tabId\s+(\d+)\b/);
+        if (lm) { openedTabId = Number(lm[1]); break; }
+      }
+    }
+  } catch (e) { openedTabId = null; }
+  tabId = opened && !opened.isError ? openedTabId : null;
+  if (!tabId) return ret({ ok: false, stage: "open", error: "tab_open returned no usable tabId", detail: "tab_open returned no parsable tab id (raw tool text withheld)", browser: BROWSER });
   // Last-resort guard for a blank tab that appeared after the group_status snapshot: tab_open has already navigated it.
   if (preExistingTabIds.includes(tabId)) {
     return ret({ ok: false, stage: "open_reused_tab", error: "tab_open handed back a tabId that was already listed in this group before the call; tab_open has already navigated that tab to the workbench address, but nothing was typed or sent — confirm the tab is free before passing it as inputs.tabId", tabId, groupId, browser: BROWSER });
@@ -333,36 +442,77 @@ if (HAS_REF) {
       expression: `(() => { (window.__tmpUploadEls || []).forEach(({ el, css, ah, al }) => { if (!el || !el.isConnected) return; el.style.cssText = css; if (ah === null) el.removeAttribute('aria-hidden'); else el.setAttribute('aria-hidden', ah); if (al === null || al === undefined) el.removeAttribute('aria-label'); else el.setAttribute('aria-label', al); if (el.hasAttribute && el.hasAttribute('data-gemini-upload-token')) el.removeAttribute('data-gemini-upload-token'); }); window.__tmpUploadEls = null; return true; })()`,
     });
   };
-  const un = unwrap(await mb("evaluate")({
-    tabId, maxChars: 500,
+  const unCall = await callTool(() => mb("evaluate")({
+    tabId, maxChars: 900,
     expression: `(() => {
       if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, originMismatch: true, origin: location.origin };
-      const inp = [...document.querySelectorAll('input[type=file]')].find(e => (e.accept || '').includes('image/'));
+      const ed = ${PICK_EDITOR_JS};
+      if (!ed) return { ok: false, code: 'editor_missing', origin: location.origin };
+      const norm = (v) => String(v == null ? '' : v).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').replace(/\\n+/g, '\\n').trim();
+      const rawEd = ed.tagName === 'TEXTAREA' ? ed.value : (ed.innerText !== undefined && ed.innerText !== null ? ed.innerText : (ed.textContent || ''));
+      const draftLen = norm(rawEd).length;
+      const respSel = ${JSON.stringify(RESP_SEL)};
+      const AREA_SEL = ${JSON.stringify(AREA_SEL_JS)};
+      const isPageRoot = (n) => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
+      const hasAreaSemantics = (n) => { if (isPageRoot(n)) return false; try { return typeof n.matches === 'function' && n.matches(AREA_SEL); } catch (e) { return false; } };
+      const containsReply = (n) => { try { return !!n.querySelector(respSel); } catch (e) { return false; } };
+      const findArea = (inp) => { let n = ed.parentElement || null; while (n && !isPageRoot(n)) { try { if (hasAreaSemantics(n) && typeof n.contains === 'function' && n.contains(ed) && n.contains(inp) && !containsReply(n)) return n; } catch (e) {} n = n.parentElement || null; } return null; };
+      const inputs = [...document.querySelectorAll('input[type=file]')].filter(e => (e.accept || '').includes('image/'));
+      let inp = null, area = null;
+      for (const cand of inputs) { const a = findArea(cand); if (a) { inp = cand; area = a; break; } }
+      // The upload control must belong to an explicit prompt input area that also contains the prompt box, and the
+      // area must be confirmed BEFORE anything is attached; an editor-less or out-of-area control stops with zero upload.
+      if (inputs.length && !inp) return { ok: false, code: 'upload_area', origin: location.origin };
       if (!inp) return { ok: false, code: 'no_image_input', origin: location.origin };
-      const wrap = inp.closest('.hidden-uploader') || inp.parentElement;
+      const inReply = (el) => { let n = el && el.parentElement ? el.parentElement : null; while (n) { if (typeof n.matches === 'function') { try { if (n.matches(respSel)) return true; } catch (e) {} } n = n.parentElement || null; } return false; };
+      const inArea = (el) => { try { return typeof area.contains === 'function' && area.contains(el); } catch (e) { return false; } };
+      const existingAtt = [...document.querySelectorAll('img')].filter(i => i && i.isConnected && i.src && (i.naturalWidth || 0) >= 100 && inArea(i) && !inReply(i));
+      if (draftLen > 0 || existingAtt.length > 0) return { ok: false, code: 'composer_not_empty', origin: location.origin, draftLen, attachmentCount: existingAtt.length };
       const imgs = [...document.querySelectorAll('img')];
       window.__preUploadSrcs = new Set(imgs.map(i => i.src));
       window.__preUploadImgs = new Set(imgs);
       window.__geminiEditUploadInput = inp;
-      window.__tmpUploadEls = [inp, wrap].map(el => ({ el, css: el.style.cssText, ah: el.getAttribute('aria-hidden'), al: el.getAttribute('aria-label') }));
+      window.__geminiEditArea = area;
+      window.__geminiEditPreviewEl = null;
+      window.__geminiEditPreviewSrc = null;
+      const wrap = inp.closest('.hidden-uploader') || inp.parentElement;
+      window.__tmpUploadEls = [inp, wrap].filter(Boolean).map(el => ({ el, css: el.style.cssText || '', ah: el.getAttribute('aria-hidden'), al: el.getAttribute('aria-label') }));
       inp.setAttribute('data-gemini-upload-token', ${JSON.stringify(UP_TOKEN)});
       inp.setAttribute('aria-label', ${JSON.stringify(UP_LABEL)});
-      wrap.removeAttribute('aria-hidden');
-      wrap.style.cssText = 'display:block !important; visibility:visible !important; opacity:1 !important; width:220px !important; height:44px !important; position:fixed !important; left:12px !important; top:12px !important; z-index:2147483647 !important;';
+      if (wrap) {
+        wrap.removeAttribute('aria-hidden');
+        wrap.style.cssText = 'display:block !important; visibility:visible !important; opacity:1 !important; width:220px !important; height:44px !important; position:fixed !important; left:12px !important; top:12px !important; z-index:2147483647 !important;';
+      }
       inp.style.cssText = 'display:block !important; visibility:visible !important; opacity:1 !important; width:200px !important; height:36px !important; position:relative !important; z-index:2147483647 !important;';
       return { ok: true, origin: location.origin };
     })()`,
   }));
+  const un = unCall.caught ? { err: unCall.caught } : unwrap(unCall.value);
   if (!un || un.ok !== true) {
-    if (!un || !un.originMismatch) await restoreUpload();
-    return ret({ ok: false, stage: (un && un.originMismatch) ? "origin" : "unhide", error: (un && un.originMismatch) ? "current tab origin is not https://gemini.google.com; nothing was uploaded or sent" : ((un && (un.err || un.code)) || "unhide failed"), origin: un && un.origin, tabId, browser: BROWSER });
+    if (!un || !un.originMismatch) { try { await restoreUpload(); } catch (e) {} }
+    const code = un && un.code;
+    const stage = (un && un.originMismatch) ? "origin" : (code === "editor_missing" ? "editor_missing" : (code === "upload_area" ? "upload_area" : (code === "composer_not_empty" ? "composer_not_empty" : "unhide")));
+    const errText = (un && un.originMismatch) ? "current tab origin is not https://gemini.google.com; nothing was uploaded or sent"
+      : code === "editor_missing" ? "the Gemini prompt box (aria-label 为 Gemini 输入提示 / Enter a prompt for Gemini) was not found; refusing to upload or write into an arbitrary place"
+      : code === "upload_area" ? "the image upload control does not sit in a confirmable prompt input area together with the prompt box (an explicit form/composer/input-area container that is not body/html and holds no reply); nothing was uploaded or sent"
+      : code === "composer_not_empty" ? "the target prompt input area already holds an unsent draft or attachments; nothing was uploaded, written or sent — ask the user to clear or keep that content first"
+      : (un && un.err) ? "the upload preparation expression failed; nothing was uploaded or sent"
+      : (code === "no_image_input" ? "no image file upload control was found in the prompt input area; nothing was uploaded or sent" : "upload preparation failed; nothing was uploaded or sent");
+    return ret({ ok: false, stage, error: errText, origin: un && un.origin, tabId, browser: BROWSER, ...(code === "composer_not_empty" ? { draftLen: un.draftLen || 0, attachmentCount: un.attachmentCount || 0 } : {}) });
   }
   // Official attach receipt line structure (mcode-browser bridge and MCP server both print):
   //   Attached N file(s) to <ref>:   <- header line, matched exactly against this run's fileRef and N == 1
   //   - <full path>                  <- DATA lines; only an exact match of this run's full refImagePath counts
   //   <status / warning lines>       <- only these lines may carry a protocol flag such as "unconfirmed"
+  // Page metadata lines (URL / Title etc.) are data, never protocol warnings: drop them and mask any remaining URL so a
+  // page title containing "unconfirmed" or a URL with query/fragment can neither flip the classification nor leak back.
+  const PAGE_DATA_LINE_RE = /^\s*(?:URL|Title|Page URL|Page title|Location|Address|地址|标题)\s*[:：]/i;
+  const pageSanitizedLines = (text) => String(text == null ? "" : text)
+    .split(/\r?\n/)
+    .filter((l) => !PAGE_DATA_LINE_RE.test(l))
+    .map((l) => l.replace(/https?:\/\/\S+/gi, "<url>"));
   const parseAttachReceipt = (text, ref, filePath) => {
-    const lines = String(text == null ? "" : text).split(/\r?\n/);
+    const lines = pageSanitizedLines(text);
     let head = null;
     let i = 0;
     for (; i < lines.length; i++) {
@@ -384,18 +534,35 @@ if (HAS_REF) {
     const pathListed = paths.length === 1 && paths[0] === filePath;
     return ret({ ok: headOk && pathListed && !flagged, reason: !headOk ? "header_mismatch" : (!pathListed ? "path_mismatch" : (flagged ? "unconfirmed" : "ok")), head, paths, statusLines });
   };
-  // Protocol text for the refusal/unknown classifiers: receipt DATA lines ("- <path>") and the literal path are data,
-  // never protocol flags, so a file named "unconfirmed.png", "not found.png" or "closed.png" can never be classified as
-  // a protocol state.
-  const attachProtocolText = (text) => String(text == null ? "" : text)
-    .split(/\r?\n/)
+  // Protocol text for the refusal/unknown classifiers: receipt DATA lines ("- <path>"), the literal path and page
+  // metadata lines (URL/Title) are data, never protocol flags, so a file named "unconfirmed.png", "not found.png" or
+  // "closed.png" — or a page title containing those words — can never be classified as a protocol state.
+  const attachProtocolText = (text) => pageSanitizedLines(text)
     .filter((l) => !/^- /.test(l))
     .map((l) => l.split(REF_PATH).join("<path>"))
     .join("\n");
   const ATTACH_UNKNOWN_RE = /unconfirmed|timed?\s*out|timeout|abort|cancel|disconnect|not connected|closed|navigat|blocked|interrupt|socket|econn|target closed|detached|no receipt|missing receipt/i;
   const ATTACH_REFUSAL_RE = /not an <input|has no associated file input|requires at least one file path|accepts at most|requires absolute local file paths|local file not found|not a regular file|exceeds 64 MiB|exceeds 128 MiB|unknown ref|no element|not found|cannot find|invalid ref|refused|denied|permission|not a file input|is disabled/i;
   const isDefiniteAttachRefusal = (t) => { const s = attachProtocolText(t); if (!s.trim()) return false; if (ATTACH_UNKNOWN_RE.test(s)) return false; return ATTACH_REFUSAL_RE.test(s); };
-  let attachState = "refused", attachErr = "", attachStage = "attach";
+  // Only fixed reason codes are ever returned; the raw tool text (which may carry the full page URL/title) never is.
+  const refusalReason = (t) => {
+    const x = attachProtocolText(t);
+    if (/not a regular file|local file not found/i.test(x)) return "file_path_rejected";
+    if (/exceeds \d+ MiB/i.test(x)) return "file_too_large";
+    if (/not an <input|not a file input|has no associated file input|is disabled|not found|no element|invalid ref|unknown ref|cannot find/i.test(x)) return "file_input_rejected";
+    if (/requires at least one file path|accepts at most|requires absolute local file paths/i.test(x)) return "arguments_rejected";
+    if (/refused|denied|permission/i.test(x)) return "permission_refused";
+    return "refused";
+  };
+  const unknownReason = (t) => {
+    const x = attachProtocolText(t);
+    if (/unconfirmed/i.test(x)) return "receipt_unconfirmed";
+    if (/timed?\s*out|timeout|abort|cancel|interrupt|blocked/i.test(x)) return "interrupted";
+    if (/disconnect|not connected|closed|navigat|socket|econn|detached|target closed/i.test(x)) return "disconnected";
+    if (/no receipt|missing receipt/i.test(x)) return "no_receipt";
+    return "unknown";
+  };
+  let attachState = "refused", attachErr = "", attachStage = "attach", attachReason = "unknown";
   try {
     const snap = await mb("snapshot")({ tabId, filter: "interactive", maxChars: 25000 });
     // Match only the uniquely tagged file input by its per-run aria-label, never an arbitrary file input
@@ -406,18 +573,27 @@ if (HAS_REF) {
       attachErr = "tagged file input ref not found in snapshot; refusing to attach to an untagged file input";
     } else {
       // Re-check origin and tagged image file input immediately before attach_files
-      const preAttach = unwrap(await mb("evaluate")({
-        tabId, maxChars: 500,
+      const preAttachCall = await callTool(() => mb("evaluate")({
+        tabId, maxChars: 600,
         expression: `(() => {
           const onGemini = location.protocol === 'https:' && location.hostname === 'gemini.google.com';
           const inp = document.querySelector('input[data-gemini-upload-token="' + ${JSON.stringify(UP_TOKEN)} + '"]');
           const box = inp ? inp.getBoundingClientRect() : null;
-          return { ok: onGemini && !!inp && inp.isConnected && (inp.getAttribute('type') || '').toLowerCase() === 'file' && !!box && box.width > 0 && box.height > 0, origin: location.origin, hasTaggedInput: !!inp, onGemini };
+          const ed = ${PICK_EDITOR_JS};
+          const area = window.__geminiEditArea || null;
+          const respSel = ${JSON.stringify(RESP_SEL)};
+          const AREA_SEL = ${JSON.stringify(AREA_SEL_JS)};
+          const isPageRoot = (n) => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
+          const hasAreaSemantics = (n) => { if (isPageRoot(n)) return false; try { return typeof n.matches === 'function' && n.matches(AREA_SEL); } catch (e) { return false; } };
+          const containsReply = (n) => { try { return !!n.querySelector(respSel); } catch (e) { return false; } };
+          const areaOk = !!(ed && inp && area && area.isConnected !== false && hasAreaSemantics(area) && typeof area.contains === 'function' && area.contains(ed) && area.contains(inp) && !containsReply(area));
+          return { ok: onGemini && !!inp && inp.isConnected && (inp.getAttribute('type') || '').toLowerCase() === 'file' && !!box && box.width > 0 && box.height > 0 && areaOk, origin: location.origin, hasTaggedInput: !!inp, onGemini, areaOk };
         })()`,
       }));
+      const preAttach = preAttachCall.caught ? { err: preAttachCall.caught } : unwrap(preAttachCall.value);
       if (!preAttach || preAttach.ok !== true) {
         attachStage = "pre_attach_check";
-        attachErr = "pre-attach check failed (expected https://gemini.google.com and a visible tagged image file input); upload aborted";
+        attachErr = "pre-attach check failed (expected https://gemini.google.com, a visible tagged image file input and the previously confirmed prompt input area still enclosing both the prompt box and that control); upload aborted";
       } else {
         const at = await mb("attach_files")({ tabId, ref: fileRef, paths: [REF_PATH] });
         const atOut = String((at && at.output) || "");
@@ -427,25 +603,25 @@ if (HAS_REF) {
           // definite refusal (refusal wording is only trusted on the isError branch), so a status line can never
           // downgrade a possibly-attached file into "not uploaded".
           const rc = parseAttachReceipt(atOut, fileRef, REF_PATH);
-          if (rc.ok) attachState = "attached";
-          else attachState = "unknown";
+          if (rc.ok) { attachState = "attached"; attachReason = "ok"; }
+          else { attachState = "unknown"; attachReason = rc.reason || "unknown_receipt"; }
         } else if (isDefiniteAttachRefusal(atErrText)) {
           attachState = "refused";
-          attachErr = atErrText;
+          attachReason = refusalReason(atErrText);
         } else {
           attachState = "unknown";
+          attachReason = unknownReason(atErrText);
         }
-        attachErr = attachErr || atErrText;
       }
     }
   } catch (e) {
     attachState = "unknown";
-    attachErr = String((e && e.message) || e);
+    attachReason = "tool_threw";
   } finally {
-    await restoreUpload();
+    try { await restoreUpload(); } catch (e) {}
   }
-  if (attachState === "refused") return ret({ ok: false, stage: attachStage, error: attachErr.slice(0, 400), tabId, browser: BROWSER });
-  if (attachState !== "attached") return ret({ ok: false, stage: "attach_unknown", error: "attach_files returned no confirmed receipt for the reference image (timeout, disconnect, navigation, cancellation, blocked or missing/unconfirmed receipt): the upload outcome is UNKNOWN; nothing was written or sent — snapshot the tab and verify whether the reference image is attached before deciding anything (never assume it was not uploaded)", detail: attachErr.slice(0, 300), tabId, browser: BROWSER });
+  if (attachState === "refused") return ret({ ok: false, stage: attachStage, error: (attachStage === "pre_attach_check" ? "pre-attach check failed" : "attach_files refused the reference image (" + attachReason + ")") + ": the reference image was NOT uploaded and nothing was written or sent", reason: attachReason, tabId, browser: BROWSER });
+  if (attachState !== "attached") return ret({ ok: false, stage: "attach_unknown", error: "attach_files returned no confirmed receipt for the reference image (timeout, disconnect, navigation, cancellation, blocked or missing/unconfirmed receipt): the upload outcome is UNKNOWN; nothing was written or sent — snapshot the tab and verify whether the reference image is attached before deciding anything (never assume it was not uploaded)", reason: attachReason, tabId, browser: BROWSER });
   // From here on the reference image IS attached with a confirmed receipt (Attached 1 file(s) to <ref> listing this
   // run's complete refImagePath, with no warning line). Every later result carries referenceAttached: true.
   referenceAttached = true;
@@ -462,8 +638,7 @@ if (HAS_REF) {
   }
   previewOk = true;
 }
-// Strict prompt editor: only the Gemini prompt box (aria-label 为 Gemini 输入提示 / Enter a prompt for Gemini). Never fall back to an arbitrary text box.
-const PICK_EDITOR_JS = "(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const all = [...document.querySelectorAll('[contenteditable=\"true\"],[role=\"textbox\"]')].filter(vis); const aria = (e) => (e.getAttribute ? (e.getAttribute('aria-label') || '') : ''); return all.find(e => /为 Gemini 输入提示|Enter a prompt for Gemini/i.test(aria(e))) || null; })()";
+// Strict prompt editor locator (single definition shared by the preview finder and every prompt read/write expression below).
 // Single prompt read-back definition, re-executed (never cached) inside the write, prepare, send and recheck expressions.
 const READ_PROMPT_EXPR = `(() => {
   const norm = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').replace(/\\n+/g, '\\n').trim();
@@ -476,6 +651,9 @@ const WRITE_PROMPT_EXPR = `(() => {
   if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, code: 'origin', origin: location.origin };
   const el = ${PICK_EDITOR_JS};
   if (!el) return { ok: false, code: 'editor_missing', origin: location.origin };
+  const norm0 = (v) => String(v == null ? '' : v).replace(/[\\u200b\\u200c\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\r\\n/g, '\\n').replace(/\\n+/g, '\\n').trim();
+  const raw0 = el.tagName === 'TEXTAREA' ? el.value : (el.innerText !== undefined && el.innerText !== null ? el.innerText : (el.textContent || ''));
+  if (norm0(raw0).length > 0) return { ok: false, code: 'composer_not_empty', draftLen: norm0(raw0).length, origin: location.origin };
   const want = ${JSON.stringify(PROMPT)};
   let wrote = false;
   try { el.focus(); } catch (e) {}
@@ -496,27 +674,58 @@ const WRITE_PROMPT_EXPR = `(() => {
   const ok = (${READ_PROMPT_EXPR}).ok === true;
   return { ok, wrote, code: ok ? 'written' : 'readback_mismatch', origin: location.origin };
 })()`;
+// Single reusable baseline initializer (images + reply containers + genId) shared by PREPARE and the recovery save.
+const BASELINE_INIT_JS = `
+  const imgs = [...document.querySelectorAll('img')];
+  const respSel = ${JSON.stringify(RESP_SEL)};
+  window.__geminiBaseResponses = new Set([...document.querySelectorAll(respSel)]);
+  // Seed the pre-click reply-root baseline from the pre-send state: a run that never reaches its click (type abort + manual
+  // send) keeps this seed so Stage 2 can still find the manually requested reply; both click paths overwrite it right
+  // before clicking, so a reply that existed at click time is always excluded.
+  window.__geminiPreClickStable = new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]);
+  window.__preSetupSrcs = new Set(imgs.map(i => i.src));
+  window.__geminiBaseSrcs = new Set(imgs.map(i => i.src));
+  window.__geminiBaseImgs = new Set(imgs);
+  window.__geminiCoverPng = null;
+  window.__geminiCoverGenId = null;
+  window.__geminiGenId = ${JSON.stringify(GEN_ID)};`;
 const saveBaseline = async () => {
+  const call = await callTool(() => mb("evaluate")({
+    tabId, maxChars: 1400,
+    expression: `(() => {
+      if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, code: 'origin', origin: location.origin };
+      ${BASELINE_INIT_JS}
+      return { ok: window.__geminiBaseSrcs instanceof Set && window.__geminiBaseResponses instanceof Set && window.__geminiGenId === ${JSON.stringify(GEN_ID)}, count: window.__geminiBaseSrcs.size, responses: window.__geminiBaseResponses.size, genId: window.__geminiGenId, origin: location.origin };
+    })()`,
+  }));
+  if (call.caught) return { ok: false, code: "tool", origin: undefined };
+  const r = call.value;
+  const v = unwrap(r);
+  if (r && !r.isError && v && typeof v === "object" && v.code === "origin") return { ok: false, code: "origin", origin: v.origin };
+  const ok = !!(r && !r.isError && v && v.ok === true && v.genId === GEN_ID && typeof v.responses === "number");
+  return { ok, code: ok ? "ok" : (r && r.isError ? "tool" : "unverified"), origin: v && v.origin };
+};
+// Narrow the manual-send window: when Stage 1 aborts at the type stage without clicking, refresh the pre-click reply
+// baseline now so replies that already existed at the abort are excluded from Stage 2; a later manual send still works.
+const refreshPreClickStable = async () => {
   try {
-    const r = await mb("evaluate")({
-      tabId, maxChars: 1000,
-      expression: `(() => { const imgs = [...document.querySelectorAll('img')]; const respSel = ${JSON.stringify(RESP_SEL)}; window.__geminiBaseResponses = new Set([...document.querySelectorAll(respSel)]); window.__geminiBaseSrcs = new Set(imgs.map(i => i.src)); window.__geminiBaseImgs = new Set(imgs); window.__geminiCoverPng = null; window.__geminiCoverGenId = null; window.__geminiGenId = ${JSON.stringify(GEN_ID)}; return { ok: window.__geminiBaseSrcs instanceof Set && window.__geminiBaseResponses instanceof Set && window.__geminiGenId === ${JSON.stringify(GEN_ID)}, count: window.__geminiBaseSrcs.size, responses: window.__geminiBaseResponses.size, genId: window.__geminiGenId }; })()`,
-    });
-    const v = unwrap(r);
-    return !!(r && !r.isError && v && v.ok === true && v.genId === GEN_ID && typeof v.responses === "number");
-  } catch (e) {
-    return false;
-  }
+    await callTool(() => mb("evaluate")({ tabId, maxChars: 200, expression: `(() => { const stableSel = ${JSON.stringify(STABLE_RESP_SEL)}; try { window.__geminiPreClickStable = new Set([...document.querySelectorAll(stableSel)]); } catch (e) { return { ok: false }; } return { ok: true }; })()` }));
+  } catch (e) {}
 };
 const originStage = () => (referenceAttached ? "origin_after_attach" : "origin");
 const originMsg = (where) => referenceAttached
   ? "tab left https://gemini.google.com AFTER the reference image was attached and before " + where + ": the file is in the page (remote upload state unknown) and the prompt was NOT sent"
   : "tab left https://gemini.google.com before " + where + "; nothing was sent";
-const wr = unwrap(await mb("evaluate")({ tabId, maxChars: 1200, expression: WRITE_PROMPT_EXPR }));
+const wrCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 1200, expression: WRITE_PROMPT_EXPR }));
+const wr = wrCall.caught ? { err: wrCall.caught } : unwrap(wrCall.value);
 if (!wr || typeof wr !== "object" || wr.err || wr.ok !== true) {
   if (wr && wr.code === "origin") return ret({ ok: false, stage: originStage(), error: originMsg("prompt input"), origin: wr.origin, tabId, browser: BROWSER });
   if (wr && wr.code === "editor_missing") return ret({ ok: false, stage: "editor_missing", error: "the Gemini prompt box (aria-label 为 Gemini 输入提示 / Enter a prompt for Gemini) was not found; refusing to write into an arbitrary text box", origin: wr.origin, tabId, browser: BROWSER });
-  const baselineReady = await saveBaseline();
+  if (wr && wr.code === "composer_not_empty") return ret({ ok: false, stage: "composer_not_empty", error: "the prompt editor already holds unsent draft text; nothing was written or sent — ask the user to clear or keep it first", draftLen: wr.draftLen || 0, origin: wr.origin, tabId, browser: BROWSER });
+  const base = await saveBaseline();
+  if (base && base.code === "origin") return ret({ ok: false, stage: originStage(), error: originMsg("saving the stage-2 baseline"), origin: base.origin, tabId, browser: BROWSER });
+  const baselineReady = !!(base && base.ok === true);
+  if (baselineReady) await refreshPreClickStable();
   const baseMsg = (wr && wr.err)
     ? (HAS_REF ? "edit prompt write expression failed (nothing was sent)" : "prompt write expression failed (nothing was sent)")
     : (HAS_REF ? "edit prompt input read-back mismatch after in-page write (reference image may already be attached; do not re-run blindly); refusing to click send" : "prompt input read-back mismatch after in-page write; refusing to click send");
@@ -529,19 +738,7 @@ const PREPARE_EXPR = `(async () => {
   const hasRef = ${HAS_REF};
   const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   const want = ${JSON.stringify(ASPECT)};
-  const imgs = [...document.querySelectorAll('img')];
-  // Baseline the response containers too: an image that a LATER turn inserts into an OLDER model reply (lazy loading)
-  // must never count as this run's result, so Stage 2 only accepts images inside a model-response container that did not
-  // exist when this baseline was saved (a container the page rebuilds is a new node; its already-loaded old images are
-  // still excluded by the source baseline below).
-const respSel = ${JSON.stringify(RESP_SEL)};
-  window.__geminiBaseResponses = new Set([...document.querySelectorAll(respSel)]);
-  window.__preSetupSrcs = new Set(imgs.map(i => i.src));
-  window.__geminiBaseSrcs = new Set(imgs.map(i => i.src));
-  window.__geminiBaseImgs = new Set(imgs);
-  window.__geminiCoverPng = null;
-  window.__geminiCoverGenId = null;
-  window.__geminiGenId = ${JSON.stringify(GEN_ID)};
+  ${BASELINE_INIT_JS}
   let ratioOk = false;
   if (hasRef) {
     // Edit mode keeps the session's current ratio; write the wanted ratio in the edit prompt if needed.
@@ -563,20 +760,27 @@ const respSel = ${JSON.stringify(RESP_SEL)};
     if ([...document.querySelectorAll('[role="menu"]')].some(vis)) { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true })); await sleep(200); }
   }
   const rp = (${READ_PROMPT_EXPR});
-  const previewOk = hasRef ? !!(${PREVIEW_FINDER_FN_JS})() : null;
-  return { ok: true, ratioOk: hasRef ? true : ratioOk, promptReady: rp.ok === true, previewOk, origin: location.origin, genId: window.__geminiGenId };
+  const pvFound = hasRef ? (${PREVIEW_FINDER_FN_JS})() : null;
+  const previewOk = hasRef ? !!pvFound : null;
+  const extraAttachments = hasRef ? (window.__geminiExtraAttachments || 0) : 0;
+  return { ok: true, ratioOk: hasRef ? true : ratioOk, promptReady: rp.ok === true, previewOk, extraAttachments, origin: location.origin, genId: window.__geminiGenId };
 })()`;
 
-const prep = unwrap(await mb("evaluate")({ tabId, maxChars: 1500, expression: PREPARE_EXPR }));
+const prepCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 1600, expression: PREPARE_EXPR }));
+const prep = prepCall.caught ? { err: prepCall.caught } : unwrap(prepCall.value);
 if (!prep || typeof prep !== "object" || prep.err || prep.ok !== true) {
   if (prep && prep.code === "origin") return ret({ ok: false, stage: originStage(), error: originMsg("the prompt was prepared"), origin: prep.origin, tabId, browser: BROWSER });
-  return ret({ ok: false, stage: "prepare_unknown", error: "the prepare expression failed or returned an unparsable result; nothing was sent and the stage-2 baseline may not be saved", detail: String((prep && (prep.err || prep.code)) || "unexpected prepare result").slice(0, 300), genId: GEN_ID, tabId, groupId, browser: BROWSER });
+  return ret({ ok: false, stage: "prepare_unknown", error: "the prepare expression failed or returned an unparsable result; nothing was sent and the stage-2 baseline may not be saved", detail: "prepare tool error or unparsable receipt (raw tool text withheld)", genId: GEN_ID, tabId, groupId, browser: BROWSER });
 }
 if (HAS_REF && prep.previewOk !== true) {
   previewOk = false;
   return ret({ ok: false, stage: "preview_lost", error: "the reference preview is no longer in the prompt box's input area right before sending; the prompt is in the editor but the send button was NOT clicked — verify the page and whether the reference image is still attached before any re-run", tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
 }
+if (HAS_REF && prep.extraAttachments > 0) {
+  return ret({ ok: false, stage: "attachment_set", error: "additional unapproved attachments appeared in the prompt box input area before sending; the send button was NOT clicked — verify the attachments before any re-run", extraAttachments: prep.extraAttachments, tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
+}
 if (prep.promptReady !== true) {
+  await refreshPreClickStable();
   return ret({ ok: false, stage: "type", baselineReady: true, promptReady: false, error: "prompt read-back failed right before sending (the editor content changed); the send button was NOT clicked", genId: GEN_ID, tabId, groupId, browser: BROWSER });
 }
 // Send: re-check origin and re-read the prompt immediately before the click, inside the same page expression.
@@ -593,13 +797,18 @@ const FALLBACK_CHECK_EXPR = `(() => {
   const hasRef = ${HAS_REF};
   const rp = (${READ_PROMPT_EXPR});
   const generating = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+  window.__geminiPreClickGenerating = generating;
+  const stableSel = ${JSON.stringify(STABLE_RESP_SEL)};
+  try { window.__geminiPreClickStable = new Set([...document.querySelectorAll(stableSel)]); } catch (e) { window.__geminiPreClickStable = new Set(); }
   const pre = window.__preSetupSrcs;
   const baseImgs = window.__geminiBaseImgs instanceof Set ? window.__geminiBaseImgs : null;
   const newSincePre = pre ? [...document.querySelectorAll('img')].filter(i => i.src && !pre.has(i.src) && !(baseImgs && baseImgs.has(i)) && !/预览图|preview/i.test(i.alt || '')).length : -1;
-  const previewOk = hasRef ? !!(${PREVIEW_FINDER_FN_JS})() : null;
+  const pv = hasRef ? (${PREVIEW_FINDER_FN_JS})() : null;
+  const previewOk = hasRef ? !!pv : null;
+  const extraAttachments = hasRef ? (window.__geminiExtraAttachments || 0) : 0;
   const promptOk = rp.ok === true;
-  const healthy = promptOk && !generating && newSincePre === 0 && (hasRef ? previewOk === true : true);
-  return { ok: true, healthy, promptOk, generating, newSincePre, previewOk, origin: location.origin };
+  const healthy = promptOk && !generating && newSincePre === 0 && (hasRef ? (previewOk === true && extraAttachments === 0) : true);
+  return { ok: true, healthy, promptOk, generating, newSincePre, previewOk, extraAttachments, origin: location.origin };
 })()`;
 // SUBMIT_VERIFY_EXPR is the shared bounded post-click confirmation for the direct in-page click and the snapshot fallback:
 // it re-checks origin and genId, then polls up to 8 s for an explicit send signal (editor emptied, generating, or a new
@@ -612,25 +821,49 @@ const SUBMIT_VERIFY_EXPR = `(async () => {
   const g0 = window.__geminiGenId;
   if (g0 !== ${JSON.stringify(GEN_ID)}) return { ok: false, code: 'genid', genId: g0 || null };
   const respSel = ${JSON.stringify(RESP_SEL)};
+  const stableSel = ${JSON.stringify(STABLE_RESP_SEL)};
   const baseImgs = window.__geminiBaseImgs instanceof Set ? window.__geminiBaseImgs : null;
   const baseSrcs = window.__geminiBaseSrcs instanceof Set ? window.__geminiBaseSrcs : null;
   const baseResp = window.__geminiBaseResponses instanceof Set ? window.__geminiBaseResponses : null;
+  const preGen = window.__geminiPreClickGenerating === true;
+  const preClickStable = window.__geminiPreClickStable instanceof Set ? window.__geminiPreClickStable : null;
   const replyAncestors = (el) => { const out = []; let n = el && el.parentElement ? el.parentElement : null; while (n) { if (typeof n.matches === 'function') { try { if (n.matches(respSel)) out.push(n); } catch (e) {} } n = n.parentElement || null; } return out; };
+  const stableOf = (el) => { let p = el && el.parentElement ? el.parentElement : null; while (p) { if (typeof p.matches === 'function') { try { if (p.matches(stableSel)) return p; } catch (e) {} } p = p.parentElement || null; } return null; };
+  const inComposer = (el) => { try { return !!(el && el.closest && el.closest('.hidden-uploader, [class*="composer"], [class*="input-area"], form')); } catch (e) { return false; } };
   const newReplyImage = () => [...document.querySelectorAll('img')].some(i => {
     if (!i || !i.isConnected || !i.src) return false;
     if ((i.naturalWidth || 0) < 100) return false;
     if (/预览图|preview/i.test(i.alt || '')) return false;
     if (baseSrcs && baseSrcs.has(i.src)) return false;
     if (baseImgs && baseImgs.has(i)) return false;
+    if (inComposer(i)) return false;
     const anc = replyAncestors(i);
     if (!anc.length) return false;
     if (!baseResp) return false;
     if (anc.some(n => baseResp.has(n))) return false;
+    const sr = stableOf(i);
+    if (!sr) return false;
+    if (baseResp.has(sr)) return false;
+    if (!preClickStable) return false;
+    if (preClickStable.has(sr)) return false;
     return true;
   });
+  // Only reply roots that did not exist right before the click count as this run's new replies: a reply that completed in
+  // the baseline-to-click window (for example an earlier in-flight generation on a reused tab) is never stamped or landed.
+  const stampNewStable = () => {
+    if (!preClickStable) return;
+    try {
+      for (const el of document.querySelectorAll(stableSel)) {
+        if (!el || (baseResp && baseResp.has(el)) || preClickStable.has(el)) continue;
+        if (typeof el.setAttribute === 'function') el.setAttribute('data-gemini-gen-token', ${JSON.stringify(GEN_ID)});
+      }
+    } catch (e) {}
+  };
   const check = () => {
+    stampNewStable();
     const rp = (${READ_PROMPT_EXPR});
-  const generating = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+    const generatingNow = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+    const generating = generatingNow && !preGen;
     const newReply = newReplyImage();
     return { landed: (rp.found && rp.actualLen === 0) || generating || newReply, promptStillThere: rp.ok === true, generating, newReply };
   };
@@ -655,26 +888,38 @@ const SEND_EXPR = `(async () => {
   if (!onGemini()) return { ok: false, code: 'origin', origin: location.origin };
   const g = window.__geminiGenId;
   if (g !== ${JSON.stringify(GEN_ID)}) return { ok: false, code: 'genid', genId: g || null };
-  if (${HAS_REF} && !(${PREVIEW_FINDER_FN_JS})()) return { ok: false, code: 'preview_lost' };
+  const pv = ${HAS_REF} ? (${PREVIEW_FINDER_FN_JS})() : null;
+  const extraAtt = ${HAS_REF} ? (window.__geminiExtraAttachments || 0) : 0;
+  if (${HAS_REF} && !pv) return { ok: false, code: 'preview_lost' };
+  if (${HAS_REF} && extraAtt > 0) return { ok: false, code: 'attachment_set', extraAttachments: extraAtt };
   const rp = (${READ_PROMPT_EXPR});
+  const generatingBefore = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+  if (generatingBefore) return { ok: true, sent: false, promptReady: rp.ok === true, clickable: true, generatingBefore: true, origin: location.origin };
   const clickable = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
   if (!clickable || rp.ok !== true) return { ok: true, sent: false, promptReady: rp.ok === true, clickable, origin: location.origin };
+  window.__geminiPreClickGenerating = generatingBefore;
+  try { window.__geminiPreClickStable = new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]); } catch (e) { window.__geminiPreClickStable = new Set(); }
   sendBtn.click();
   return { ok: true, sent: true, promptReady: true, origin: location.origin };
 })()`;
-const snd = unwrap(await mb("evaluate")({ tabId, maxChars: 1200, expression: SEND_EXPR }));
+const sndCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 1200, expression: SEND_EXPR }));
+if (sndCall.caught) {
+  return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression threw before a receipt could be read: it is unknown whether the send button was clicked; the pre-send baseline and genId are preserved and nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "send tool error (raw tool text withheld)", toolThrew: true });
+}
+const snd = unwrap(sndCall.value);
 // Receipt validation: an explicit origin refusal is safe to report as "not sent". Anything else must be a COMPLETE receipt
 // (ok === true with a boolean sent); an empty object, a missing or non-boolean sent, or an unparsable result says NOTHING
 // about whether the click happened, so it is send_unknown and the fallback must NOT run (a second click could double-spend).
 const sndIsObject = !!snd && typeof snd === "object" && !Array.isArray(snd);
 if (!sndIsObject || snd.err) {
-  return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression failed or returned an unparsable result: it is unknown whether the send button was clicked; the pre-send baseline and genId are preserved and nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: String((snd && snd.err) || "unexpected send result").slice(0, 300) });
+  return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression failed or returned an unparsable result: it is unknown whether the send button was clicked; the pre-send baseline and genId are preserved and nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "send receipt unparsable or tool error (raw tool text withheld)" });
 }
 if (snd.code === "origin") return ret({ ok: false, stage: originStage(), error: originMsg("sending"), origin: snd.origin, tabId, groupId, browser: BROWSER });
 if (snd.code === "preview_lost") { previewOk = false; return ret({ ok: false, stage: "preview_lost", error: "the reference preview disappeared from the prompt box's input area right before the send button could be clicked; the prompt was NOT sent and nothing was clicked", tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER }); }
+if (snd.code === "attachment_set") return ret({ ok: false, stage: "attachment_set", error: "additional unapproved attachments appeared in the prompt box input area right before sending; the prompt was NOT sent and nothing was clicked", extraAttachments: snd.extraAttachments || 0, tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
 if (snd.code === "genid") return ret({ ok: false, stage: "genid", error: "the page generation id changed before the send button was clicked: another run may own this page now; nothing was clicked and no fallback was run", genId: GEN_ID, actualGenId: snd.genId || null, baselineReady: true, tabId, groupId, browser: BROWSER });
 if (snd.ok !== true || typeof snd.sent !== "boolean") {
-  return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression returned an incomplete receipt (ok or sent missing, or sent not boolean): it is unknown whether the send button was clicked; nothing was clicked again and the fallback was not run", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: JSON.stringify(snd).slice(0, 300) });
+  return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression returned an incomplete receipt (ok or sent missing, or sent not boolean): it is unknown whether the send button was clicked; nothing was clicked again and the fallback was not run", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: diag(snd) });
 }
 let submitted = false;
 let fallbackClicked = false;
@@ -682,14 +927,18 @@ let fallbackBlocked = null;
 let promptReady = snd.promptReady === true;
 if (snd.sent === true) {
   // Direct in-page click: confirm the submission with the same bounded post-click check used by the snapshot fallback.
-  const ver = unwrap(await mb("evaluate")({ tabId, maxChars: 1200, expression: SUBMIT_VERIFY_EXPR }));
+  const verCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 1200, expression: SUBMIT_VERIFY_EXPR }));
+  if (verCall.caught) {
+    return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the post-click check threw: it is unknown whether the prompt went out; nothing was clicked again and the fallback was not run", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "post-click check tool error (raw tool text withheld)", toolThrew: true });
+  }
+  const ver = unwrap(verCall.value);
   const verObj = !!ver && typeof ver === "object" && !Array.isArray(ver) ? ver : null;
   if (!verObj || verObj.err || verObj.ok !== true || typeof verObj.landed !== "boolean") {
-    return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the post-click check failed or returned an incomplete receipt: it is unknown whether the prompt went out; nothing was clicked again and the fallback was not run", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: JSON.stringify(verObj || ver).slice(0, 300) });
+    return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the post-click check failed or returned an incomplete receipt: it is unknown whether the prompt went out; nothing was clicked again and the fallback was not run", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "post-click check failed or returned an incomplete receipt (raw tool text withheld)" });
   }
   if (verObj.code === "origin") return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the tab left https://gemini.google.com right after the in-page click; treat the submission state as unknown and verify the page before doing anything else", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER });
   if (verObj.code === "genid") return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the page generation id changed right after the in-page click: another run may own this page now; nothing was clicked again; verify the page before doing anything else", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: String(verObj.genId || "") });
-  if (verObj.landed !== true) return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the page shows no sign that this prompt was sent (prompt still in the editor, not generating, no new image in a new reply): it is unknown whether the click landed; nothing was clicked again and the fallback was not run", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: JSON.stringify(verObj).slice(0, 300) });
+  if (verObj.landed !== true) return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the page shows no sign that this prompt was sent (prompt still in the editor, not generating, no new image in a new stable reply): it is unknown whether the click landed; nothing was clicked again and the fallback was not run", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: diag(verObj) });
   submitted = true;
 }
 if (!submitted) {
@@ -697,22 +946,34 @@ if (!submitted) {
   // generation state and baseline AND clicks, all inside ONE page expression, so no navigation can slip in between.
   // Fallback = check (page expr) → snapshot ref → re-check (page expr) → click(ref) → verify (page expr). The pre-click check alone is never
   // trusted for a later ref: the click only counts if the post-click page shows this prompt actually went out.
-  const chk = unwrap(await mb("evaluate")({ tabId, maxChars: 1200, expression: FALLBACK_CHECK_EXPR }));
+  const chkCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 1200, expression: FALLBACK_CHECK_EXPR }));
+  if (chkCall.caught) {
+    return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-fallback check threw before any click; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "pre-fallback check tool error (raw tool text withheld)", toolThrew: true });
+  }
+  const chk = unwrap(chkCall.value);
   const chkObj = !!chk && typeof chk === "object" && !Array.isArray(chk) ? chk : null;
-  if (!chkObj || chk.err) {
-    return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-fallback check failed or returned an unparsable result; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: String((chk && chk.err) || "unexpected check result").slice(0, 300) });
+  if (!chkObj || chkObj.err) {
+    return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-fallback check failed or returned an unparsable result; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "pre-fallback check failed or returned an incomplete receipt (raw tool text withheld)" });
   }
   if (chkObj.code === "origin") return ret({ ok: false, stage: originStage(), error: originMsg("the fallback could click"), origin: chkObj.origin, tabId, browser: BROWSER });
   if (chkObj.code === "genid") return ret({ ok: false, stage: "genid", error: "the page generation id changed before the fallback could click: another run may own this page now; nothing was clicked", baselineReady: true, genId: GEN_ID, actualGenId: String(chkObj.genId || ""), tabId, groupId, browser: BROWSER });
   if (chkObj.ok !== true || typeof chkObj.healthy !== "boolean") {
-    return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-fallback check returned an incomplete receipt; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: JSON.stringify(chkObj).slice(0, 300) });
+    return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-fallback check returned an incomplete receipt; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: diag(chkObj) });
   }
   promptReady = chkObj.promptOk === true;
   if (HAS_REF && chkObj.previewOk === false) { previewOk = false; return ret({ ok: false, stage: "preview_lost", error: "the reference preview disappeared from the prompt box's input area before the fallback could click; nothing was clicked", tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER }); }
+  if (HAS_REF && (chkObj.extraAttachments || 0) > 0) return ret({ ok: false, stage: "attachment_set", error: "additional unapproved attachments appeared in the prompt box input area before the fallback could click; nothing was clicked", extraAttachments: chkObj.extraAttachments, tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
   if (chkObj.healthy !== true) {
     fallbackBlocked = { promptOk: chkObj.promptOk === true, generating: chkObj.generating, newSincePre: chkObj.newSincePre, code: chkObj.code || "recheck_failed" };
   } else {
-    const snap2 = await mb("snapshot")({ tabId, filter: "interactive", maxChars: 25000 });
+    if (typeof tools[TOOL_PREFIX + "snapshot"] !== "function") {
+      return ret({ ok: false, stage: "tool_binding", error: "the mcode-browser binding " + TOOL_PREFIX + " is missing snapshot required by the fallback send path; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER });
+    }
+    const snapCall = await callTool(() => mb("snapshot")({ tabId, filter: "interactive", maxChars: 25000 }));
+    if (snapCall.caught || !snapCall.value || snapCall.value.isError) {
+      return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback snapshot failed before any click; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "snapshot tool error (raw tool text withheld)" });
+    }
+    const snap2 = snapCall.value;
     const s2 = String((snap2 && snap2.output) || "");
     const sendLine = s2.split("\n").find((l) => /\[(e\d+)\][^\n]*button[^\n]*"(?:发送消息|发送|Send(?:\s+message)?)"/i.test(l) && !/\bdisabled\b/.test(l) && !/反馈|feedback/i.test(l));
     const sendRef = sendLine ? (sendLine.match(/^\[(e\d+)\]/) || [])[1] : undefined;
@@ -722,38 +983,54 @@ if (!submitted) {
       // Pre-click re-check: the snapshot took time, so origin, genId, prompt read-back and generation state are verified
       // once more right before the click; a navigation or a drift in that window is caught BEFORE anything is clicked
       // (the post-click verify still has the final say over whether the click counts).
-      const chk2 = unwrap(await mb("evaluate")({ tabId, maxChars: 1200, expression: FALLBACK_CHECK_EXPR }));
+      const chk2Call = await callTool(() => mb("evaluate")({ tabId, maxChars: 1200, expression: FALLBACK_CHECK_EXPR }));
+      if (chk2Call.caught) {
+        return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-click re-check threw before any click; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "pre-click re-check tool error (raw tool text withheld)", toolThrew: true });
+      }
+      const chk2 = unwrap(chk2Call.value);
       const chk2Obj = !!chk2 && typeof chk2 === "object" && !Array.isArray(chk2) ? chk2 : null;
       if (!chk2Obj || chk2Obj.err) {
-        return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-click re-check failed or returned an unparsable result; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: JSON.stringify(chk2Obj || chk2).slice(0, 300) });
+        return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-click re-check failed or returned an unparsable result; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "pre-click re-check failed or returned an incomplete receipt (raw tool text withheld)" });
       }
       if (chk2Obj.code === "origin") return ret({ ok: false, stage: originStage(), error: originMsg("the fallback click"), origin: chk2Obj.origin, tabId, groupId, browser: BROWSER });
       if (chk2Obj.code === "genid") return ret({ ok: false, stage: "genid", error: "the page generation id changed between the fallback check and the click: another run may own this page now; nothing was clicked", baselineReady: true, genId: GEN_ID, actualGenId: String(chk2Obj.genId || ""), tabId, groupId, browser: BROWSER });
       if (chk2Obj.ok !== true || typeof chk2Obj.healthy !== "boolean") {
-        return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-click re-check returned an incomplete receipt; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: JSON.stringify(chk2Obj).slice(0, 300) });
+        return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the pre-click re-check returned an incomplete receipt; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: diag(chk2Obj) });
       }
       promptReady = chk2Obj.promptOk === true;
       if (HAS_REF && chk2Obj.previewOk === false) { previewOk = false; return ret({ ok: false, stage: "preview_lost", error: "the reference preview disappeared from the prompt box's input area before the fallback could click; nothing was clicked", tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER }); }
+      if (HAS_REF && (chk2Obj.extraAttachments || 0) > 0) return ret({ ok: false, stage: "attachment_set", error: "additional unapproved attachments appeared in the prompt box input area before the fallback could click; nothing was clicked", extraAttachments: chk2Obj.extraAttachments, tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
       if (chk2Obj.healthy !== true) {
         fallbackBlocked = { promptOk: chk2Obj.promptOk === true, generating: chk2Obj.generating, newSincePre: chk2Obj.newSincePre, code: "pre_click_recheck_failed" };
       } else {
-        const fc = await mb("click")({ tabId, ref: sendRef });
+        if (typeof tools[TOOL_PREFIX + "click"] !== "function") {
+          return ret({ ok: false, stage: "tool_binding", error: "the mcode-browser binding " + TOOL_PREFIX + " is missing click required by the fallback send path; nothing was clicked", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER });
+        }
+        const clickCall = await callTool(() => mb("click")({ tabId, ref: sendRef }));
+        if (clickCall.caught) {
+          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback click threw: it is unknown whether the click landed; nothing was clicked again and the pre-send baseline and genId are preserved", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "click tool error (raw tool text withheld)", toolThrew: true });
+        }
+        const fc = clickCall.value;
         if (!fc || fc.isError) {
-          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback click returned an error: it is unknown whether the click landed; nothing was clicked again and the pre-send baseline and genId are preserved", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: String((fc && (fc.output || (fc.error && fc.error.message))) || "").slice(0, 300) });
+          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback click returned an error: it is unknown whether the click landed; nothing was clicked again and the pre-send baseline and genId are preserved", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "click tool error (raw tool text withheld)" });
         }
-        const ver = unwrap(await mb("evaluate")({ tabId, maxChars: 1200, expression: SUBMIT_VERIFY_EXPR }));
-        const verObj = !!ver && typeof ver === "object" && !Array.isArray(ver) ? ver : null;
-        if (!verObj || verObj.err || verObj.ok !== true || typeof verObj.landed !== "boolean") {
-          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback click was dispatched but the post-click check failed or returned an incomplete receipt: it is unknown whether the prompt went out; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: JSON.stringify(verObj || ver).slice(0, 300) });
+        const verCall2 = await callTool(() => mb("evaluate")({ tabId, maxChars: 1200, expression: SUBMIT_VERIFY_EXPR }));
+        if (verCall2.caught) {
+          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback click was dispatched but the post-click check threw: it is unknown whether the prompt went out; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "post-click check tool error (raw tool text withheld)", toolThrew: true });
         }
-        if (verObj.code === "origin") {
+        const ver2 = unwrap(verCall2.value);
+        const ver2Obj = !!ver2 && typeof ver2 === "object" && !Array.isArray(ver2) ? ver2 : null;
+        if (!ver2Obj || ver2Obj.err || ver2Obj.ok !== true || typeof ver2Obj.landed !== "boolean") {
+          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback click was dispatched but the post-click check failed or returned an incomplete receipt: it is unknown whether the prompt went out; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "post-click check failed or returned an incomplete receipt (raw tool text withheld)" });
+        }
+        if (ver2Obj.code === "origin") {
           return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the tab left https://gemini.google.com right after the fallback click; treat the submission state as unknown and verify the page before doing anything else", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER });
         }
-        if (verObj.code === "genid") {
-          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the page generation id changed right after the fallback click: another run may own this page now; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: String(verObj.genId || "") });
+        if (ver2Obj.code === "genid") {
+          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the page generation id changed right after the fallback click: another run may own this page now; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: String(ver2Obj.genId || "") });
         }
-        if (verObj.landed !== true) {
-          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback click was dispatched but the page shows no sign that this prompt was sent (prompt still in the editor, not generating, no new image): it is unknown whether the click landed; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: JSON.stringify(verObj).slice(0, 300) });
+        if (ver2Obj.landed !== true) {
+          return ret({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the fallback click was dispatched but the page shows no sign that this prompt was sent (prompt still in the editor, not generating, no new image): it is unknown whether the click landed; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: diag(ver2Obj) });
         }
         fallbackClicked = true;
       }
@@ -780,7 +1057,7 @@ return ret({
 
 返回状态口径与处置：
 - `ok` 只有在 `submitted && ratioOk` 时才为 `true`。
-- **若返回 `ok: false` 且带 `stage`（`validate` / `group` / `open` / `open_blank_tab_in_group` / `open_reused_tab` / `reuse_goto` / `origin` / `editor_missing` / `type` / `prepare_unknown` / `genid` / `await_send_confirm` / `send_unknown` / `explicit_tab_not_in_group` / `group_create_unverified` / `fallback_blocked`；参考图改图模式另有 `unhide` / `pre_attach_check` / `attach` / `attach_unknown` / `preview_area` / `thumb` / `preview_lost` / `origin_after_attach`）**：先看 stage 再决定动作。**`validate`** 在任何浏览器调用之前返回（`prompt` 缺失/非字符串、`aspectRatio` 不是 `宽:高` 格式、`browser` 不是 `"chrome"`／`"edge"`、显式 `tabId` 不是正整数，或 `workbenchUrl` 不是 `https://gemini.google.com` 同域地址或含空白字符），没有打开标签也没有发送，改正 `inputs` 后重跑即可。**`await_send_confirm`** 同样在**任何浏览器调用之前**返回：没有开标签、没有往页面写提示词、也没有发送。未授权运行因此**不做任何页面检查**——无法得知工作台是否可达、提示框是否存在、目标宽高比是否可选；若需要在请求确认前确认这些，请用只读方式（例如请用户自行打开页面）确认，**绝不要为了预检而带 `inputs.sendConfirmed: true` 试跑**。把目标站点、提示词摘要与「将消耗一次生图额度」告诉用户，**用户明确确认后**再带 `inputs.sendConfirmed: true` 当作一次普通首跑重跑本段（被拦下的那一轮什么都没留下，没有可续跑的 `tabId`）。**`group`** 会把浏览器工具自己的错误文本保留在 `detail` 里，并在工具要求人工接手（扩展未安装／未启用／未连接）时置 `needsHuman: true`——按该原因交接用户，不要盲目重试。**`open`** 表示 `tab_open` 没返回可用 tabId。**`open_blank_tab_in_group`** 表示该组早已存在且里面有空白标签（或 URL 读不出来的标签），或 `group_status` 没解析出任何分组块，因此 `tab_open` 可能把那个标签交回来并导航它：第 1 段在**调用 `tab_open` 之前**就停下了，没有开标签、没有导航、没有写提示词、也没有发送——关掉那个标签，或确认它空闲后显式传 `inputs.tabId`，再重跑。**`open_reused_tab`** 是快照之后才冒出空白标签时的兜底：此时 `tab_open` **已经**把该标签导航到工作台地址，但没有写提示词也没有发送，只有确认该标签空闲后才能显式传该 `tabId` 继续。**`reuse_goto`／`origin`／`explicit_tab_not_in_group`** 不要盲目重跑：保留显式 `tabId` 的重试只会再调一次 `group_status` + `goto`、**不会**新开标签；不传 `tabId` 的重试才会再开一个标签。若 `explicit_tab_not_in_group` 是因为 `group_status` 解析出多个分组块（只有别的组标题形似 `tab group … groupId N` 时才会出现），改为**不传 `tabId`** 重跑（新开一个标签），不要在同一个 id 上反复重试；`origin` 只回 `location.origin`，绝不回完整网址，因此查询参数与片段不会泄露回模型。**`editor_missing`** 表示没找到 Gemini 提示输入框、脚本拒绝写入任意文本框。**`type`** 表示页面内写入后读回不一致、或发送前复查发现内容被改动，**发送按钮未被点击**——该分支只可能出现在本轮已带 `inputs.sendConfirmed: true` 的运行里，即本次生成已获授权：`baselineReady: true` 时可手动补输正确提示词并发送，再跑第 2 段与第 3 段（都传返回的 `tabId` 和 `genId`）；`baselineReady: false` 时不要假定第 2 段能跑。**任何进一步的新一轮生成仍需重新取得明确确认。****`prepare_unknown`** 表示准备表达式失败或结果无法解析：未发送，且第 2 段基线可能没存上。**`genid`** 表示发送或补点点击前页面生成标识已不是本轮 `genId`：页面可能已被另一轮接管，本轮未点击、也未进入补点——先核实标签归属，不要用返回的 `genId` 继续。**`group_create_unverified`** 表示本轮请求新建的标签组返回不符合「恰好 1 个组块且恰好 1 个 `about:blank` 标签」：归属不清，此时未打开、未导航、未写入也未发送——先用 `group_status` 查看或去掉 `tabId` 重跑。**`send_unknown`** 表示发送表达式失败、页面内直接点击的有界提交确认（8 秒内既无输入框清空、无生成状态、也无新回复内新图）未通过或快照兜底点击失败/结果无法解析，**点击是否生效未知**：发送前基线与 `genId` 已保留、**没有再点第二次**、也**不得声称未扣额度**——先核实页面（输入框是否清空、是否出现停止按钮、是否已有新图）再决定；若提示词确实已发出，就用这个 `genId` 续跑第 2 段；状态未知期间绝不重跑第 1 段。**`fallback_blocked`** 表示快照兜底拒绝点击（提示词已不在输入框、页面已在生成中、预置基线之后已出现新图，或基线无法核验）：本轮未点击任何发送，但要先核实页面是否已有生成在跑，绝不盲目重跑第 1 段。**`fallback_blocked` 与 `send_unknown` 之后，在确认页面上是哪一次生成之前，不要用返回的 `genId`／`baselineReady` 续跑第 2 段或第 3 段。**
+- **若返回 `ok: false` 且带 `stage`（`validate` / `tool_binding` / `composer_check` / `composer_not_empty` / `group` / `open` / `open_blank_tab_in_group` / `open_reused_tab` / `reuse_goto` / `origin` / `editor_missing` / `type` / `prepare_unknown` / `genid` / `await_send_confirm` / `send_unknown` / `explicit_tab_not_in_group` / `group_create_unverified` / `fallback_blocked`；参考图改图模式另有 `unhide` / `pre_attach_check` / `attach` / `attach_unknown` / `preview_area` / `thumb` / `preview_lost` / `attachment_set` / `upload_area` / `origin_after_attach`）**：先看 stage 再决定动作。**`validate`** 在任何浏览器调用之前返回（`prompt` 缺失/非字符串、`aspectRatio` 不是 `宽:高` 格式、`browser` 不是 `"chrome"`／`"edge"`、显式 `tabId` 不是正整数，或 `workbenchUrl` 不是 `https://gemini.google.com` 同域地址或含空白字符），没有打开标签也没有发送，改正 `inputs` 后重跑即可。**`await_send_confirm`** 同样在**任何浏览器调用之前**返回：没有开标签、没有往页面写提示词、也没有发送。未授权运行因此**不做任何页面检查**——无法得知工作台是否可达、提示框是否存在、目标宽高比是否可选；若需要在请求确认前确认这些，请用只读方式（例如请用户自行打开页面）确认，**绝不要为了预检而带 `inputs.sendConfirmed: true` 试跑**。把目标站点、提示词摘要与「将消耗一次生图额度」告诉用户，**用户明确确认后**再带 `inputs.sendConfirmed: true` 当作一次普通首跑重跑本段（被拦下的那一轮什么都没留下，没有可续跑的 `tabId`）。**`group`** 的 `detail` 是固定文案（原始工具文本可能含标签标题与网址，已不回显），并在工具要求人工接手（扩展未安装／未启用／未连接）时置 `needsHuman: true`——按该原因交接用户，不要盲目重试。`goto`／`tab_open`／`snapshot`／`click` 失败路径同样只回固定文案。`tab_open` 的 `tabId` 只认结构化字段或工具自己的 `tabId N` 行，不扫描整段输出。**`open`** 表示 `tab_open` 没返回可用 tabId。**`open_blank_tab_in_group`** 表示该组早已存在且里面有空白标签（或 URL 读不出来的标签），或 `group_status` 没解析出任何分组块，因此 `tab_open` 可能把那个标签交回来并导航它：第 1 段在**调用 `tab_open` 之前**就停下了，没有开标签、没有导航、没有写提示词、也没有发送——关掉那个标签，或确认它空闲后显式传 `inputs.tabId`，再重跑。**`open_reused_tab`** 是快照之后才冒出空白标签时的兜底：此时 `tab_open` **已经**把该标签导航到工作台地址，但没有写提示词也没有发送，只有确认该标签空闲后才能显式传该 `tabId` 继续。**`reuse_goto`／`origin`／`explicit_tab_not_in_group`** 不要盲目重跑：保留显式 `tabId` 的重试只会再调一次 `group_status` + `goto`、**不会**新开标签；不传 `tabId` 的重试才会再开一个标签。若 `explicit_tab_not_in_group` 是因为 `group_status` 解析出多个分组块（只有别的组标题形似 `tab group … groupId N` 时才会出现），改为**不传 `tabId`** 重跑（新开一个标签），不要在同一个 id 上反复重试；`origin` 只回 `location.origin`，绝不回完整网址，因此查询参数与片段不会泄露回模型。**`tool_binding`** 表示当前会话没有唯一的 mcode-browser 工具绑定（缺失或注册了多份）：没有发起任何浏览器调用、也没有打开任何标签，先确认只启用了一个浏览器扩展插件。**`composer_check`** / **`composer_not_empty`** 在复用显式标签、任何导航/写入/上传之前返回：前者表示无法核验该标签是否留有未发送草稿（包括找不到同时包含提示框与图片上传控件的输入区），后者表示提示框或输入区已有未发送文字或附件——此时没有导航、写入、上传或发送，请先让用户清空或保留该内容。**`attachment_set`** 表示已确认的参考图预览旁又出现了未获准的附件图：未发送。**`upload_area`** 表示图片上传控件不在「同时包含提示输入框、显式输入区语义且不含模型回复」的输入区容器内（绝不接受 body/html/整页根）：参考图未上传、也未发送。**`editor_missing`** 表示没找到 Gemini 提示输入框、脚本拒绝写入任意文本框。**`type`** 表示页面内写入后读回不一致、或发送前复查发现内容被改动，**发送按钮未被点击**——该分支只可能出现在本轮已带 `inputs.sendConfirmed: true` 的运行里，即本次生成已获授权：`baselineReady: true` 时中止返回前会先刷新点击前回复基线（`__geminiPreClickStable`），手动补输并发送后第 2 段只认这次刷新之后新出现的回复，再跑第 2 段与第 3 段（都传返回的 `tabId` 和 `genId`）；`baselineReady: false` 时不要假定第 2 段能跑。**任何进一步的新一轮生成仍需重新取得明确确认。****`prepare_unknown`** 表示准备表达式失败或结果无法解析：未发送，且第 2 段基线可能没存上。**`genid`** 表示发送或补点点击前页面生成标识已不是本轮 `genId`：页面可能已被另一轮接管，本轮未点击、也未进入补点——先核实标签归属，不要用返回的 `genId` 继续。**`group_create_unverified`** 表示本轮请求新建的标签组返回不符合「恰好 1 个组块且恰好 1 个 `about:blank` 标签」：归属不清，此时未打开、未导航、未写入也未发送——先用 `group_status` 查看或去掉 `tabId` 重跑。**`send_unknown`** 表示发送表达式失败、页面内直接点击的有界提交确认（8 秒内既无输入框清空、无生成状态、也无新回复内新图）未通过或快照兜底点击失败/结果无法解析，**点击是否生效未知**：发送前基线与 `genId` 已保留、**没有再点第二次**、也**不得声称未扣额度**——先核实页面（输入框是否清空、是否出现停止按钮、是否已有新图）再决定；若提示词确实已发出，就用这个 `genId` 续跑第 2 段；状态未知期间绝不重跑第 1 段。**`fallback_blocked`** 表示快照兜底拒绝点击（提示词已不在输入框、页面已在生成中、预置基线之后已出现新图，或基线无法核验）：本轮未点击任何发送，但要先核实页面是否已有生成在跑，绝不盲目重跑第 1 段。**`fallback_blocked` 与 `send_unknown` 之后，在确认页面上是哪一次生成之前，不要用返回的 `genId`／`baselineReady` 续跑第 2 段或第 3 段。**
 **参考图改图模式（传了 `refImagePath`）额外返回**：`unhide`（页面当前不在 `https://gemini.google.com` 或没找到图片上传控件/ `origin` 已经归入 `origin`/`unhide`）与 `pre_attach_check` 与 `attach` 都属于明确拒绝——参考图**未上传**、提示词未发送（`referenceAttached: false`）；`attach_unknown` 表示上传结果未知，不返回 `referenceAttached: true`，写提示词前就停下，必须先 `snapshot` 核实；确认回执之后的所有结果都带 `referenceAttached: true`，绝不能对用户说「参考图未上传」或盲目重跑。`preview_area` 表示无法确认输入区归属（公共祖先必须是 form/composer/input-area/text-input-field 等显式输入区容器，绝不接受 body/html/整页根，也不得包含模型回复）——参考图已挂载但未写提示词亦未发送，先 `snapshot`；`thumb` 表示 15 秒内没在输入区内出现新的 `blob:` 预览图（延迟加载的历史回复/用户消息图不算）；`preview_lost` 表示发送前预览已不在该输入区内，提示词未发送、未点击；`origin_after_attach` 表示参考图挂载之后、写提示词/准备/点击发送之前标签离开了 `https://gemini.google.com`，远端上传状态未知、提示词未发送。`send_unknown` 的确认条件只会认「输入框被清空」或生成状态/新回复新图这些独立提交证据；输入框变成另一段非空文字不算已发送。
 - 若返回 `submitted: false` 且未带 `stage`（页面表达式已明确回报**没有点击**，快照兜底也没找到可用发送行）：本轮未点击任何发送；先 `snapshot` 核实提示词仍在输入框、页面没有正在跑的生成，再决定后续——**不要原样重跑第 1 段以免重复提交**。若返回里带 `promptReady: false`，按上面 `type` 分支处理。
 - 若 `submitted: true` 但 `ratioOk: false`：提示词**已经发出**，不要重跑第 1 段（会重复扣生图额度）。用 `snapshot`/`locate` 手动在页面上补选目标宽高比（若图已按错误比例生成，先看图比例是否仍满足裁切安全带再决定是否重抽）。
@@ -788,7 +1065,7 @@ return ret({
 
 ## 第 2 段 `run_code`：等图并转 dataURL（幂等可续等；务必给 `run_code` 传 `timeout_ms: 360000`）
 
-传入 `inputs: { tabId: 第1段返回的tabId, genId: 第1段返回的genId, browser: 本轮browser（缺省 "chrome"） }`。**`genId` 必传**：不传直接拒绝执行；每次轮询开始与写回画布前都会核对页面 `window.__geminiGenId` 与它一致，且**绝不用页面现读出的值顶替预期值**——因此同一标签页上另一轮生成的图不会被存成本轮结果。每次 `evaluate` 只轮询 18 秒（远低于 90s 工具超时），累计最多等约 280 秒。传入的 `tabId` 必须是本轮第 1 段返回记录（或局部改图记录）或用户明确指定的标签页 id，不凭 Gemini URL 从共享组里挑标签。返回 `pending: true` 时**原样再运行一次本段**即可继续等（`__geminiBaseSrcs` 与 `__geminiBaseImgs` 基线已在提交前保存，不会误拿旧图，也不会重复发提示词）。候选图必须同时满足：是基线之后新出现的、不是上传预览缩略图（`alt` 含 `预览图`／`preview`）、**长边**不小于 800 像素（因此 756×1344 竖版生成图可被取回）、不在输入区内、且位于**本轮提交前基线之后新出现**的模型回复容器内（基线记录了提交前的全部回复容器，因此延迟加载插进旧回复里的图绝不算；基线按容器元素记录，页面重建出来的回复容器会被视为新容器，但其中已加载过的旧图仍会被来源基线排除；会沿父链收集全部匹配的祖先：任一匹配祖先在基线内即拒（旧回复里新插入的 `generated` 包装层不算新回复），且图片还须有一个落在稳定回复选择器（`message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"]`，不含 `[class*="generated"]`）里的祖先，因为单独的 `generated` 包装层不是回复容器；图片自身 class 恰好匹配选择器时不会被当成自己的容器；仅带生成图 `alt` 只是信号，不足以单独成立）；若只有无法归属的大图，则继续等待并最终返回 `attribution: "unverified"`——按「需要人工核对」处理，绝不当成本轮结果。带 `transient: true` 的 `pending: true`（可恢复的短暂连接错误或结果无法解析）间隔几秒后重跑；连续 3 次则先 `snapshot`。真实的终止类工具错误不会报成 pending：`pending: false, terminal: true, stage: "tab_missing"`（标签已关闭，如 `Tab N no longer exists`、`target closed`）、`stage: "needs_human"`（浏览器要求人工接管，如 `NEEDS_HUMAN`、扩展未装/未启用/未连上、自定义用户目录）与 `stage: "retry_refused"`（浏览器明确拒绝重试，如 `Do not retry the same call`、用户拒绝授权、未批准的域名），均带 `code`、`needsHuman` 与 `error`——立即停止等待并按该状态处理，不要重跑第 2 段。缺少 `tabId`／`genId` 在任何浏览器调用之前返回 `stage: "validate"`；标签离开 `https://gemini.google.com` 返回致命 `stage: "origin"`（只带 `location.origin`），基线缺失返回致命 `stage: "baseline"`。`stage: "genid_mismatch"` 表示页面生成标识不是本轮的：停止并检查标签页，不要读取任何图。若报 `baseline __geminiBaseSrcs missing`（页面刷新/整页跳转导致基线丢失），不要继续等，先 `snapshot`：**只要提示词可能已经发出（含第 1 段报错后手动补输发出的），绝不要重跑第 1 段**（会重复发送扣费；应核实是否已出图并请用户确认）；只有在确认提示词从未发出**且用户已确认新一轮生成**时，才考虑重跑第 1 段。
+传入 `inputs: { tabId: 第1段返回的tabId, genId: 第1段返回的genId, browser: 本轮browser（缺省 "chrome"） }`。**`genId` 必传**：不传直接拒绝执行；每次轮询开始与写回画布前都会核对页面 `window.__geminiGenId` 与它一致，且**绝不用页面现读出的值顶替预期值**——因此同一标签页上另一轮生成的图不会被存成本轮结果。每次 `evaluate` 只轮询 18 秒（远低于 90s 工具超时），累计最多等约 280 秒。传入的 `tabId` 必须是本轮第 1 段返回记录（或局部改图记录）或用户明确指定的标签页 id，不凭 Gemini URL 从共享组里挑标签。返回 `pending: true` 时**原样再运行一次本段**即可继续等（`__geminiBaseSrcs` 与 `__geminiBaseImgs` 基线已在提交前保存，不会误拿旧图，也不会重复发提示词）。候选图必须同时满足：是基线之后新出现的、不是上传预览缩略图（`alt` 含 `预览图`／`preview`）、**长边**不小于 800 像素（因此 756×1344 竖版生成图可被取回）、不在输入区内、且位于**本轮提交前基线之后新出现**的模型回复容器内（基线记录了提交前的全部回复容器，因此延迟加载插进旧回复里的图绝不算；基线按容器元素记录，页面重建出来的回复容器会被视为新容器，但其中已加载过的旧图仍会被来源基线排除；会沿父链收集全部匹配的祖先：任一匹配祖先在基线内即拒（旧回复里新插入的 `generated` 包装层不算新回复），且图片还须有一个落在稳定回复选择器（`message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"]`，不含 `[class*="generated"]`）里的祖先，因为单独的 `generated` 包装层不是回复容器；图片自身 class 恰好匹配选择器时不会被当成自己的容器；仅带生成图 `alt` 只是信号，不足以单独成立）；若只有无法归属的大图，则继续等待并最终返回 `attribution: "unverified"`——按「需要人工核对」处理，绝不当成本轮结果。带 `transient: true` 的 `pending: true`（可恢复的短暂连接错误或结果无法解析）间隔几秒后重跑；连续 3 次则先 `snapshot`。真实的终止类工具错误不会报成 pending：`pending: false, terminal: true, stage: "tab_missing"`（标签已关闭，如 `Tab N no longer exists`、`target closed`）、`stage: "needs_human"`（浏览器要求人工接管，如 `NEEDS_HUMAN`、扩展未装/未启用/未连上、自定义用户目录）与 `stage: "retry_refused"`（浏览器明确拒绝重试，如 `Do not retry the same call`、用户拒绝授权、未批准的域名），均带 `code`、`needsHuman` 与 `error`——立即停止等待并按该状态处理，不要重跑第 2 段。点击前会在页面记录 `window.__geminiPreClickStable`（点击前已存在的稳定回复根集合）；提交确认只给点击之后才出现的稳定回复根打 `data-gemini-gen-token` 标记，第 2 段只接受「不在点击前集合、也不在提交前基线、且位于新模型回复内」的候选图：优先取带标记回复，选定池必须恰好落在同一个稳定回复根（多个带标记回复或未标记的多个新回复都 fail-closed 返回 `ok: false, terminal: true, stage: "attribution_unverified", code: "ambiguous_replies", needsHuman: true`）；`__geminiPreClickStable` 缺失或候选无法归到单一新回复时同样 fail-closed 返回 `stage: "attribution_unverified", code: "unconfirmed_reply", needsHuman: true`，绝不猜；同一条新回复内有多张合格图时取文档顺序最后一张（需要其他候选时先 `snapshot` 人工挑选）；页面原生 JS 对话框（`JS_DIALOG`）返回 `terminal: true, stage: "needs_human", code: "dialog", needsHuman: true`，不回显对话框文本、不自动接受。缺少 `tabId`／`genId` 在任何浏览器调用之前返回 `stage: "validate"`；标签离开 `https://gemini.google.com` 返回致命 `stage: "origin"`（只带 `location.origin`），基线缺失返回致命 `stage: "baseline"`。`stage: "genid_mismatch"` 表示页面生成标识不是本轮的：停止并检查标签页，不要读取任何图。若报 `baseline __geminiBaseSrcs missing`（页面刷新/整页跳转导致基线丢失），不要继续等，先 `snapshot`：**只要提示词可能已经发出（含第 1 段报错后手动补输发出的），绝不要重跑第 1 段**（会重复发送扣费；应核实是否已出图并请用户确认）；只有在确认提示词从未发出**且用户已确认新一轮生成**时，才考虑重跑第 1 段。
 
 ```js
 const tabId = inputs.tabId;
@@ -797,7 +1074,22 @@ const BROWSER = inputs.browser || "chrome";
 const MAX_WAIT_MS = inputs.maxWaitMs || 280000;
 if (!tabId) return { ok: false, stage: "validate", error: "inputs.tabId is required" };
 if (!GEN_ID || typeof GEN_ID !== "string") return { ok: false, stage: "validate", error: "inputs.genId is required (use the genId this run's Stage 1 returned — a generation or a reference-image edit run)" };
-const mb = (n) => (args) => tools["mcp__mcode-browser__" + n]({ ...(args || {}), browser: BROWSER });
+// Resolve or reuse the confirmed mcode-browser binding (passed on from Stage 1); fail closed when ambiguous/missing.
+const REQUESTED_TOOL_PREFIX = typeof inputs.toolPrefix === "string" && inputs.toolPrefix ? inputs.toolPrefix : null;
+let TOOL_PREFIX = null;
+if (REQUESTED_TOOL_PREFIX) {
+  if (typeof tools[REQUESTED_TOOL_PREFIX + "evaluate"] !== "function") return { ok: false, stage: "tool_binding", error: "the toolPrefix passed from Stage 1 is not available in this session: " + REQUESTED_TOOL_PREFIX, toolPrefix: REQUESTED_TOOL_PREFIX };
+  TOOL_PREFIX = REQUESTED_TOOL_PREFIX;
+} else {
+  let keys = [];
+  try { keys = Object.keys(tools || {}); } catch (e) { keys = []; }
+  const prefixes = new Set();
+  for (const k of keys) { const m = /^(.*mcode-browser[A-Za-z0-9_-]*__)(evaluate|group_status|tab_open|goto|snapshot|attach_files|click)$/.exec(String(k)); if (m) prefixes.add(m[1]); }
+  const arr = [...prefixes];
+  if (arr.length !== 1) return { ok: false, stage: "tool_binding", error: arr.length ? "more than one mcode-browser binding is registered in this session (" + arr.join(", ") + "); refusing to guess" : "no mcode-browser evaluate binding is registered in this session", toolPrefix: null };
+  TOOL_PREFIX = arr[0];
+}
+const mb = (n) => (args) => tools[TOOL_PREFIX + n]({ ...(args || {}), browser: BROWSER });
 function unwrap(r) {
   if (!r || r.isError) return { ok: false, err: (r && r.error && r.error.message) || String((r && r.output) || "tool error") };
   let v = (r.data && typeof r.data === "object" && "result" in r.data) ? r.data.result : r.data;
@@ -826,6 +1118,10 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
       const base = window.__geminiBaseSrcs;
       const baseImgs = window.__geminiBaseImgs instanceof Set ? window.__geminiBaseImgs : null;
       const baseResponses = window.__geminiBaseResponses instanceof Set ? window.__geminiBaseResponses : null;
+      // The stable reply roots that already existed immediately before this run's click. A reply in that set (for example an
+      // earlier in-flight generation on a reused tab that completed after the baseline was saved) can never belong to this run.
+      const preClickStable = window.__geminiPreClickStable instanceof Set ? window.__geminiPreClickStable : null;
+      if (!preClickStable) return { ok: false, fatal: true, code: 'attribution_unverified', error: "the pre-click reply baseline (window.__geminiPreClickStable) is missing; refusing to attribute any new reply to this run" };
       const isGenAlt = (el) => /AI\\s*generated|AI\\s*生成/i.test(el.alt || '');
       const inComposer = (el) => !!(el.closest && el.closest('.hidden-uploader, [class*="composer"], [class*="input-area"], form'));
       const respSel = 'message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"], [class*="generated"]';
@@ -855,13 +1151,16 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
         }
         return null;
       };
+      const stampedRoot = (el) => { const sr = stableOf(el); try { return !!(sr && typeof sr.getAttribute === 'function' && sr.getAttribute('data-gemini-gen-token') === EXPECTED); } catch (e) { return false; } };
       const inNewResponse = (el) => {
         const c = respChain(el);
         if (!c.length) return false;
         if (baseResponses && c.some((a) => baseResponses.has(a))) return false;
         const sr = stableOf(el);
         if (!sr) return false;
-        return !(baseResponses && baseResponses.has(sr));
+        if (baseResponses && baseResponses.has(sr)) return false;
+        if (preClickStable.has(sr)) return false;
+        return true;
       };
       const isNew = (i) => i.src && !base.has(i.src) && !(baseImgs && baseImgs.has(i));
       const bigEnough = (i) => Math.max(i.naturalWidth || 0, i.naturalHeight || 0) >= 800 && (i.getBoundingClientRect().width || 0) > 100;
@@ -873,7 +1172,16 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
         const all = [...document.querySelectorAll('img')];
         const cands = all.filter(i => isNew(i) && !/预览图|preview/i.test(i.alt || '') && bigEnough(i) && !inComposer(i) && inNewResponse(i));
         if (cands.length) {
-          const target = cands[cands.length - 1];
+          // Prefer the reply root stamped by this run's submission confirmation; the chosen pool must still resolve to ONE
+          // distinct post-click reply root — several stamped roots or several unstamped new replies are ambiguous and never
+          // default to the last image.
+          const stamped = cands.filter((i) => stampedRoot(i));
+          const pool = stamped.length ? stamped : cands;
+          const roots = new Set();
+          for (const i of pool) { const sr = stableOf(i); roots.add(sr || i); }
+          if (roots.size > 1) return { ok: false, fatal: true, code: 'ambiguous_replies', replies: roots.size, error: "multiple different new model replies contain qualifying images; refusing to guess which one belongs to this run" };
+          if (roots.size !== 1) return { ok: false, fatal: true, code: 'attribution_unverified', error: "no single new model reply could be attributed to this run; refusing to pick an image" };
+          const target = pool[pool.length - 1];
           if (window.__geminiGenId !== EXPECTED) return { ok: false, fatal: true, code: 'genid', expected: EXPECTED, actual: window.__geminiGenId || null, error: "the page generation id changed while waiting; refusing to read another run's image" };
           try { await target.decode(); } catch (e) {}
           const c = document.createElement('canvas');
@@ -894,12 +1202,20 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
       return { ok: false, timedOut: true, code: 'timeout', stillRunning, attribution: unattributed ? 'unverified' : 'none' };
     })()`,
   }));
-  if (last && typeof last === "object" && last.ok) return { ok: true, w: last.w, h: last.h, len: last.len, genId: last.genId, attribution: last.attribution, waitedMs: Date.now() - t0, tabId, browser: BROWSER };
+  if (last && typeof last === "object" && last.ok) return { ok: true, w: last.w, h: last.h, len: last.len, genId: last.genId, attribution: last.attribution, waitedMs: Date.now() - t0, tabId, browser: BROWSER, toolPrefix: TOOL_PREFIX };
   if (last && typeof last === "object" && last.fatal) {
-    return { ok: false, stage: last.code === 'genid' ? 'genid_mismatch' : (last.code === 'origin' ? 'origin' : 'baseline'), error: last.error, expectedGenId: last.expected, actualGenId: last.actual, origin: last.origin, tabId, browser: BROWSER };
+    if (last.code === 'ambiguous_replies') return { ok: false, pending: false, terminal: true, stage: "attribution_unverified", code: "ambiguous_replies", attribution: "unverified", needsHuman: true, error: "multiple different new model replies contain qualifying images; refusing to guess which one belongs to this run — check the tab manually", replies: last.replies, waitedMs: Date.now() - t0, tabId, browser: BROWSER, toolPrefix: TOOL_PREFIX };
+    if (last.code === 'attribution_unverified') return { ok: false, pending: false, terminal: true, stage: "attribution_unverified", code: "unconfirmed_reply", attribution: "unverified", needsHuman: true, error: "no single new model reply could be attributed to this run (the pre-click reply baseline is missing or the image is not in a new post-click reply); refusing to guess — check the tab manually", waitedMs: Date.now() - t0, tabId, browser: BROWSER, toolPrefix: TOOL_PREFIX };
+    return { ok: false, stage: last.code === 'genid' ? 'genid_mismatch' : (last.code === 'origin' ? 'origin' : 'baseline'), error: last.error, expectedGenId: last.expected, actualGenId: last.actual, origin: last.origin, tabId, browser: BROWSER, toolPrefix: TOOL_PREFIX };
   }
   if (!last || typeof last !== "object" || last.err) {
-    const errText = String((last && last.err) || "unexpected evaluate result");
+    const rawErr = typeof last === "string" ? last : ((last && last.err) || "");
+    // A native JS dialog freezes the page; recognize the official JS_DIALOG protocol before any transient/pending
+    // classification and hand it to a human with a fixed code (never echo the dialog text or auto-accept it).
+    if (/JS_DIALOG/.test(rawErr)) {
+      return { ok: false, pending: false, terminal: true, stage: "needs_human", code: "dialog", needsHuman: true, error: "a native JavaScript dialog froze the page (JS_DIALOG); this stage does not auto-accept or dismiss it — read the dialog, confirm its consequences with the user, handle it manually, then verify the page", waitedMs: Date.now() - t0, tabId, browser: BROWSER, toolPrefix: TOOL_PREFIX };
+    }
+    const errText = String(rawErr || "unexpected evaluate result");
     // Real mcode-browser tool errors are classified before deciding whether waiting can continue. A closed tab, a
     // human handoff request or an explicit refusal to retry is TERMINAL and must never be reported as pending/transient
     // (re-running would wait forever); everything else (a short bridge/socket/connection error, an unparsable result, an
@@ -913,12 +1229,12 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
     ];
     const hit = TERMINAL.find((t) => t.re.test(errText));
     if (hit) {
-      return { ok: false, pending: false, terminal: true, transient: false, stage: hit.stage, code: hit.code, needsHuman: hit.code === "needs_human", error: errText.slice(0, 400), waitedMs: Date.now() - t0, tabId, browser: BROWSER };
+      return { ok: false, pending: false, terminal: true, transient: false, stage: hit.stage, code: hit.code, needsHuman: hit.code === "needs_human", error: errText.slice(0, 400), waitedMs: Date.now() - t0, tabId, browser: BROWSER, toolPrefix: TOOL_PREFIX };
     }
-    return { ok: false, pending: true, transient: true, error: errText, waitedMs: Date.now() - t0, tabId, browser: BROWSER };
+    return { ok: false, pending: true, transient: true, error: errText, waitedMs: Date.now() - t0, tabId, browser: BROWSER, toolPrefix: TOOL_PREFIX };
   }
 }
-return { ok: false, pending: true, code: "timeout", stillRunning: !!(last && last.stillRunning), attribution: (last && last.attribution) || "none", waitedMs: Date.now() - t0, tabId, browser: BROWSER };
+return { ok: false, pending: true, code: "timeout", stillRunning: !!(last && last.stillRunning), attribution: (last && last.attribution) || "none", waitedMs: Date.now() - t0, tabId, browser: BROWSER, toolPrefix: TOOL_PREFIX };
 ```
 
 若 `stillRunning: false` 且连续两次返回都没有新图（结果只带固定 `code: "timeout"` 与固定 `attribution`，不回传页面文本）：先 `snapshot` 判断是审核拒图还是页面异常。**任何新一轮生成都必须先取得用户明确确认**（说明目标站点、新提示词与额外额度消耗），不要自行重跑第 1 段。若返回 `terminal: true`（`stage` 为 `tab_missing` / `needs_human` / `retry_refused`，`pending: false`）：这是真实工具错误，不要当作可续等——`tab_missing` 说明标签已被关闭，核对用户是否需要重开；`needs_human` 按 `needsHuman` 交接用户处理扩展或浏览器；`retry_refused` 停止重试本标签并如实转述原因。
@@ -927,7 +1243,7 @@ return { ok: false, pending: true, code: "timeout", stillRunning: !!(last && las
 
 建议给 `run_code` 传 `timeout_ms: 360000`（2K/4K 大图 PNG 分片可能有几百片，默认 120 秒超时偏紧）。传入 `inputs: { tabId: 上面同一个tabId, outDir: 目标图片目录绝对路径, mode: "wechat", scriptPath: cover_tools.py 的绝对路径, genId: 第1段或第2段返回的genId, browser: 本轮browser（缺省 "chrome"） }`（`scriptPath` 从本 `SKILL.md` 所在目录拼出；`mode` 缺省 `"wechat"` 生成 `cover.png`、`cover.jpg`、`cover_900x383.jpg`；普通配图传 `"raw"` 只落 `cover.png`，可用 `prefix` 改文件名前缀——支持以连字符开头的 `prefix`（如 `"-poster"`）；**只有显式传 `overwrite: true` 才会覆盖已有输出**，默认遇到同名会让整组输出改用 `-N` 后缀，**实际路径以返回的 `result.files` 为准**，后续插图流程必须用这些实际路径）。**`genId` 必传**，读取元数据时校验一次、每读一片再校验一次，因此属于另一轮的图绝不会被落盘。工具失败一律返回 `ok: false` 并带上失败偏移与原因，**不再抛未捕获异常**；任何校验失败都不写盘。代码原样运行：
 
-第 3 段是跨平台的：它把一个短命的包装脚本 `.__gemini_cover_run_<id>.py`、一份 JSON 配置与一个小状态文件写进工作区根目录，包装脚本用 `subprocess` 以 **argv 数组**调用 `cover_tools.py`，因此完全不经过 shell 引号、任何值都不会被 shell 展开或执行。它需要 Python 3 + Pillow，以及可写的工作区根目录；先试 `python3`，只要 `--init` 失败（起不来、没装 Pillow 等）就自动回退 `python`。**对包装脚本与子进程会 import 的模块，工作区不参与模块查找**：包装脚本只用内置的 `sys` 模块，就把自己所在目录（`sys.path[0]`）、`sys.path` 里的空项／相对项、以及**按 inode 判定为同一目录的其它项**（例如 `PYTHONPATH=<工作区根>`，经符号链接解析到该目录、或在大小写不敏感文件系统上仅大小写不同的等价路径同样剔除）全部剔除，子进程则拿到一份已剔除工作区根目录的 `PYTHONPATH`，因此工作区里的 `json.py`、`PIL.py` 之类同名模块不可能遮蔽标准库或 Pillow（**故意不用 `python3 -I`**：它会连用户 site-packages 一起禁用，而本机 Pillow 可能就装在那里）。**不覆盖**解释器启动阶段、在我们的代码运行之前就导入的文件（例如工作区里的 `os.py`、`sitecustomize.py`／`usercustomize.py`）——当 `PYTHONPATH` 显式包含工作区根时它们仍会被执行。**同样不覆盖**：`PYTHONPATH` 指向**工作区的子目录**或**工作区内的 zip 文件**——那里的同名模块仍会被导入；包装脚本只按 inode 剔除「就是工作区根本身」的项，扩展到后代目录会误剔装在工作区子目录里的第三方依赖。base64 数据写进 `tempfile.mkdtemp()` 建的 **0700 私有目录**，不再用可预测的共享文件名；该目录在工作区之外，因此在 restrictive 权限模式下，往里写的那次 `tools.write` 可能需要你批准——被拒时本段返回 `write temp b64 failed`，批准后用同一 inputs 重跑即可；`--init` 若没能记录该目录会立即把它删掉（删不掉时输出 `residual` 行并以 `cleanupFailed: true` 上浮）；**所有早退路径**（临时文件写入失败、配置写入失败、包装脚本起不来）都会调用包装脚本的 `--cleanup` 模式，删除该私有目录、状态文件、配置与包装脚本自身。清理只信能核验的句柄：包装脚本只删「系统临时目录的直接子目录、带 `gemini_cover_` 前缀、且持有 `--init` 写入的 `.owner.json` 标记（token 与状态文件一致）」的目录；状态文件被替换、无法解析或不完整（缺 `tmpDir`）时 `--cleanup` 以 6 退出并输出 `residual` 提示、绝不删除任何无法核验的目录（状态文件、配置与包装脚本仍会移除；连目录都定位不到时提示会写明去系统临时目录下找 `gemini_cover_*`），本段随后返回 `cleanupFailed: true` 与该提示（按提示手动删除残留目录即可）。包装脚本以 `0600` 创建状态文件与 owner 标记（不依赖 umask），并在 `--run` 开始时把配置与包装脚本自身也收紧为 `0600`（文件系统支持时生效；目前只有 macOS 实测过），共享机器上的其它用户因此读不到 owner token。**同样不覆盖**：能改写本轮工作区 state 文件的攻击者（同一用户，或本就拥有该写权限的人）可以把句柄指向同一临时目录下他轮的 `gemini_cover_*` 目录——上面三项校验不区分轮次，那个目录会被删除。`--run` 自己清理时输出的 `residual` 行同样以 `cleanupFailed: true` 上浮；状态文件缺失只在「本轮从未成功 `--init`」时才视为无问题——一旦 `--init` 成功（`--run`/`--cleanup` 通过 hex 编码的 `--init-dir=` 参数拿到它的 tmpDir），状态文件缺失即视为初始化后丢失：**保留私有目录**并把缺失状态文件报成 `residual`（`--cleanup` 以 6 退出，`--run` 输出 residual 行），不再静默遗留；每次初始化尝试、运行与每次清理尝试的 residual 都收进同一个列表，回退解释器（`python3` → `python`）不会覆盖之前尝试报出的残留，全部合并进 `cleanupFailed: true` / `cleanupError`。清理会用每一个能启动包装脚本的解释器依次尝试，因此没装 Pillow 的 `python3` 回退到 `python` 后同样能清理干净。输出目录里还会为每个 prefix 保留一个隐藏锁文件 `.gemini-cover-<12hex>.lock`（权限 `0600`），由 `cover_tools.py` 用来串行化同一 `(outDir, prefix)` 输出组的写入；它按设计永不删除、不会出现在 `result.files` 中，可以直接忽略（确认该输出组当前没有写入时也可以安全删除）。**仍可能残留的情况**：`tools.bash` 调用本身抛异常、整个 `run_code` 被超时杀掉，或 `--run` 已输出 `residual` 行但在删除自身文件之前被强杀（此时没有任何代码能跑清理）——工作区根目录可能残留包装脚本、配置与状态文件，系统临时目录里可能残留含 base64 的私有目录，手动删除后重跑即可。`--run` 读不到配置（JSON 损坏或缺键）已不再属于这种情况：它会在自己的 `finally` 里清理干净并以 5 退出；`--run` 非零退出**且没有**输出 `residual` 行时 JS 才会再调一次 `--cleanup`（已输出的 residual 是最终结论、原样上浮，且此时包装脚本已自删，不再补调）。由于全程不依赖任何 shell 语法，它不绑定特定 shell，设计上在 macOS / Linux / Windows 上行为一致；目前只有 macOS 做过端到端实测。**中途失败可能留下半组输出**：若三张图中某一张写入失败（磁盘满／权限变化），已写成功的文件会留在盘上，下一轮在同目录就会整组改用 `-N` 后缀——删掉这批不完整文件后重跑即可。第 3 段不发送任何内容、不扣生图额度，因此第 3 段任何 `ok: false`（包装脚本／配置／临时文件写入失败、拿不到临时路径、`genId` 不符、非 Gemini 来源、分片读取失败）修好原因后用同一 inputs 重跑即可。
+第 3 段是跨平台的：它把一个短命的包装脚本 `.__gemini_cover_run_<id>.py`、一份 JSON 配置与一个小状态文件写进工作区根目录，包装脚本用 `subprocess` 以 **argv 数组**调用 `cover_tools.py`，因此完全不经过 shell 引号、任何值都不会被 shell 展开或执行。它需要 Python 3 + Pillow，以及可写的工作区根目录。写任何工作区文件之前先用 `python3 -I --version` 探测：能启动才写运行器并以 `-I` 执行 `--init`；只有在依赖或启动失败（退出码 3/127/9009 或明确缺 Pillow／无法执行文案）时才探测 `python -I --version` 并回退 `python` 重试；探测或 `--init` 被工具层拒绝是终止状态（不再探测另一个解释器，残留运行器以 `cleanupFailed` 上报）；两者都不可启动时工作区零写文件。**包装脚本与子进程一律以 `-I`（隔离模式）启动**：脚本目录、当前目录、`PYTHONPATH` 与用户 site-packages 在启动阶段全部被忽略，因此工作区里的 `json.py`、`PIL.py`、`os.py`、`sitecustomize.py`／`usercustomize.py` 都不可能遮蔽标准库或 Pillow。`-I` 同时会隐藏 Pillow 可能所在的用户 site-packages，所以包装脚本在启动后显式把 `site.getusersitepackages()` 追加到 `sys.path`（排除工作区本身），子进程通过一小段 `-I -c` 引导做同样的事再 `runpy.run_path` 执行 `cover_tools.py`。base64 数据写进 `tempfile.mkdtemp()` 建的 **0700 私有目录**，不再用可预测的共享文件名；该目录在工作区之外，因此在 restrictive 权限模式下，往里写的那次 `tools.write` 可能需要你批准——被拒时本段返回 `write temp b64 failed`，批准后用同一 inputs 重跑即可；`--init` 若没能记录该目录会立即把它删掉（删不掉时输出 `residual` 行并以 `cleanupFailed: true` 上浮）；**所有早退路径**（临时文件写入失败、配置写入失败、包装脚本起不来）都会调用包装脚本的 `--cleanup` 模式，删除该私有目录、状态文件、配置与包装脚本自身。清理只信能核验的句柄：包装脚本只删「系统临时目录的直接子目录、带 `gemini_cover_` 前缀、且持有 `--init` 写入的 `.owner.json` 标记（token 与状态文件一致）」的目录；状态文件被替换、无法解析或不完整（缺 `tmpDir`）时 `--cleanup` 以 6 退出并输出 `residual` 提示、绝不删除任何无法核验的目录（状态文件、配置与包装脚本仍会移除；连目录都定位不到时提示会写明去系统临时目录下找 `gemini_cover_*`），本段随后返回 `cleanupFailed: true` 与该提示（按提示手动删除残留目录即可）。包装脚本以 `0600` 创建状态文件与 owner 标记（不依赖 umask），并在 `--run` 开始时把配置与包装脚本自身也收紧为 `0600`（文件系统支持时生效；目前只有 macOS 实测过），共享机器上的其它用户因此读不到 owner token。**同样不覆盖**：能改写本轮工作区 state 文件的攻击者（同一用户，或本就拥有该写权限的人）可以把句柄指向同一临时目录下他轮的 `gemini_cover_*` 目录——上面三项校验不区分轮次，那个目录会被删除。`--run` 自己清理时输出的 `residual` 行同样以 `cleanupFailed: true` 上浮；状态文件缺失只在「本轮从未成功 `--init`」时才视为无问题——一旦 `--init` 成功（`--run`/`--cleanup` 通过 hex 编码的 `--init-dir=` 参数拿到它的 tmpDir），状态文件缺失即视为初始化后丢失：**保留私有目录**并把缺失状态文件报成 `residual`（`--cleanup` 以 6 退出，`--run` 输出 residual 行），不再静默遗留；每次初始化尝试、运行与每次清理尝试的 residual 都收进同一个列表，回退解释器（`python3` → `python`）不会覆盖之前尝试报出的残留，全部合并进 `cleanupFailed: true` / `cleanupError`。清理会用每一个能启动包装脚本的解释器依次尝试，因此没装 Pillow 的 `python3` 回退到 `python` 后同样能清理干净。输出目录里还会为每个 prefix 保留一个隐藏锁文件 `.gemini-cover-<12hex>.lock`（权限 `0600`），由 `cover_tools.py` 用来串行化同一 `(outDir, prefix)` 输出组的写入；它按设计永不删除、不会出现在 `result.files` 中，可以直接忽略（确认该输出组当前没有写入时也可以安全删除）。**仍可能残留的情况**：`tools.bash` 调用本身抛异常、整个 `run_code` 被超时杀掉，或 `--run` 已输出 `residual` 行但在删除自身文件之前被强杀（此时没有任何代码能跑清理）——工作区根目录可能残留包装脚本、配置与状态文件，系统临时目录里可能残留含 base64 的私有目录，手动删除后重跑即可。`--run` 读不到配置（JSON 损坏或缺键）已不再属于这种情况：它会在自己的 `finally` 里清理干净并以 5 退出；`--run` 非零退出**且没有**输出 `residual` 行时 JS 才会再调一次 `--cleanup`（已输出的 residual 是最终结论、原样上浮，且此时包装脚本已自删，不再补调）。由于全程不依赖任何 shell 语法，它不绑定特定 shell，设计上在 macOS / Linux / Windows 上行为一致；目前只有 macOS 做过端到端实测。**中途失败可能留下半组输出**：若三张图中某一张写入失败（磁盘满／权限变化），已写成功的文件会留在盘上，下一轮在同目录就会整组改用 `-N` 后缀——删掉这批不完整文件后重跑即可。第 3 段不发送任何内容、不扣生图额度，因此第 3 段任何 `ok: false`（包装脚本／配置／临时文件写入失败、拿不到临时路径、`genId` 不符、非 Gemini 来源、分片读取失败）修好原因后用同一 inputs 重跑即可。
 
 ```js
 const tabId = inputs.tabId;
@@ -941,7 +1257,24 @@ const BROWSER = inputs.browser || "chrome";
 if (!tabId || !outDir) return { ok: false, error: "inputs.tabId and inputs.outDir are required" };
 if (!scriptPath) return { ok: false, error: "inputs.scriptPath is required" };
 if (!GEN_ID || typeof GEN_ID !== "string") return { ok: false, error: "inputs.genId is required (use the genId this run's Stage 1 returned — a generation or a reference-image edit run)" };
-const mb = (n) => (args) => tools["mcp__mcode-browser__" + n]({ ...(args || {}), browser: BROWSER });
+// Resolve or reuse the confirmed mcode-browser binding (passed on from Stage 1/2); fail closed when ambiguous/missing.
+const REQUESTED_TOOL_PREFIX = typeof inputs.toolPrefix === "string" && inputs.toolPrefix ? inputs.toolPrefix : null;
+let TOOL_PREFIX = null;
+if (REQUESTED_TOOL_PREFIX) {
+  if (typeof tools[REQUESTED_TOOL_PREFIX + "evaluate"] !== "function") return { ok: false, stage: "tool_binding", error: "the toolPrefix passed from Stage 1/2 is not available in this session: " + REQUESTED_TOOL_PREFIX, toolPrefix: REQUESTED_TOOL_PREFIX, tabId, browser: BROWSER };
+  TOOL_PREFIX = REQUESTED_TOOL_PREFIX;
+} else {
+  let keys = [];
+  try { keys = Object.keys(tools || {}); } catch (e) { keys = []; }
+  const prefixes = new Set();
+  for (const k of keys) { const m = /^(.*mcode-browser[A-Za-z0-9_-]*__)(evaluate|group_status|tab_open|goto|snapshot|attach_files|click)$/.exec(String(k)); if (m) prefixes.add(m[1]); }
+  const arr = [...prefixes];
+  if (arr.length !== 1) return { ok: false, stage: "tool_binding", error: arr.length ? "more than one mcode-browser binding is registered in this session (" + arr.join(", ") + "); refusing to guess" : "no mcode-browser evaluate binding is registered in this session", toolPrefix: null, tabId, browser: BROWSER };
+  TOOL_PREFIX = arr[0];
+}
+const mb = (n) => (args) => tools[TOOL_PREFIX + n]({ ...(args || {}), browser: BROWSER });
+// tools.bash may reject (throw) instead of returning isError; capture that so no promise rejection escapes as an uncaught error.
+const callBash = async (args) => { try { return { caught: null, value: await tools.bash(args) }; } catch (e) { return { caught: String((e && e.message) || e), value: undefined }; } };
 // Never throws: a tool error becomes a structured value so every failure path can return ok:false with context.
 function unwrap(r) {
   if (!r || r.isError) return { __toolError: true, reason: (r && r.error && r.error.message) || String((r && r.output) || "tool error") };
@@ -988,56 +1321,32 @@ const CFG_REL = ".__gemini_cover_run_" + RUN_ID + ".json";
 const STATE_REL = ".__gemini_cover_run_" + RUN_ID + ".state.json";
 const RUNNER_SRC = [
   "import sys",
-  "# Isolate from the workspace before importing anything that a workspace file could shadow.",
-  "# sys.modules['os'] is the interpreter's own stdlib os (imported by site at start-up), so using it here",
-  "# cannot be redirected by a workspace os.py. Drop the script directory (sys.path[0]), every empty or",
-  "# relative entry, and any other entry that is the same directory by inode (realpath for symlinks,",
-  "# samefile for case variants), for example PYTHONPATH=<workspace root>. A workspace sitecustomize.py /",
-  "# usercustomize.py is imported by the interpreter before this code runs and is therefore out of scope.",
-  "_os = sys.modules.get('os')",
-  "_here = None",
-  "try:",
-  "    if _os is not None:",
-  "        _here = _os.path.realpath(_os.path.dirname(_os.path.abspath(__file__)))",
-  "except Exception:",
-  "    _here = None",
-  "def _drop(p):",
-  "    if p in ('', '.'):",
-  "        return True",
-  "    if _here is not None:",
-  "        try:",
-  "            if _os.path.realpath(p) == _here:",
-  "                return True",
-  "        except Exception:",
-  "            pass",
-  "        try:",
-  "            if _os.path.samefile(p, _here):",
-  "                return True",
-  "        except Exception:",
-  "            pass",
-  "    elif sys.path and p == sys.path[0]:",
-  "        return True",
-  "    return False",
-  "sys.path[:] = [p for p in sys.path if not _drop(p)]",
-  "import json, os, secrets, shutil, subprocess, tempfile",
+  "# The interpreter is started with -I (isolated mode): PYTHONPATH, the script directory and the user site",
+  "# directory are ignored at start-up, so workspace files such as os.py / sitecustomize.py never run. A trusted",
+  "# user site-packages directory is added explicitly after start-up so a Pillow installed there still imports.",
+  "import json, os, secrets, site, shutil, subprocess, tempfile",
   "",
-  "def _clean_path_entries(value, here):",
-  "    out = []",
-  "    for p in (value or '').split(os.pathsep):",
-  "        if not p or p == '.':",
+  "def _add_trusted_user_site(here):",
+  "    try:",
+  "        us = site.getusersitepackages()",
+  "    except Exception:",
+  "        return",
+  "    try:",
+  "        if us and os.path.isdir(us) and os.path.realpath(us) != os.path.realpath(here) and us not in sys.path:",
+  "            sys.path.append(us)",
+  "    except Exception:",
+  "        pass",
+  "",
+  "def _remove_workspace_files(paths):",
+  "    problems = []",
+  "    for p in paths:",
+  "        try:",
+  "            os.remove(p)",
+  "        except FileNotFoundError:",
   "            continue",
-  "        try:",
-  "            if os.path.realpath(p) == os.path.realpath(here):",
-  "                continue",
-  "        except Exception:",
-  "            pass",
-  "        try:",
-  "            if os.path.samefile(p, here):",
-  "                continue",
-  "        except Exception:",
-  "            pass",
-  "        out.append(p)",
-  "    return os.pathsep.join(out)",
+  "        except OSError as e:",
+  "            problems.append('could not remove workspace file ' + str(p) + ': ' + str(e))",
+  "    return problems",
   "",
   "def main():",
   "    here = os.path.dirname(os.path.abspath(__file__))",
@@ -1085,6 +1394,7 @@ const RUNNER_SRC = [
   "        except Exception as e:",
   "            return 'cleanup error: ' + str(e)",
   "    if mode == '--init':",
+  "        _add_trusted_user_site(here)",
   "        try:",
   "            import PIL  # noqa: F401",
   "        except Exception as e:",
@@ -1165,16 +1475,7 @@ const RUNNER_SRC = [
   "            err = _trusted_rmtree(handle)",
   "            if err and not err.startswith('missing handle'):",
   "                residual.append(err)",
-  "        for p in (state_path, cfg_path):",
-  "            try:",
-  "                if os.path.exists(p):",
-  "                    os.remove(p)",
-  "            except OSError:",
-  "                pass",
-  "        try:",
-  "            os.remove(os.path.abspath(__file__))",
-  "        except OSError:",
-  "            pass",
+  "        residual.extend(_remove_workspace_files((state_path, cfg_path, os.path.abspath(__file__))))",
   "        if residual:",
   "            sys.stderr.write('residual: ' + '; '.join(residual) + '\\n')",
   "            return 6",
@@ -1191,12 +1492,11 @@ const RUNNER_SRC = [
   "    try:",
   "        with open(cfg_path, encoding='utf-8') as f:",
   "            cfg = json.load(f)",
-  "        env = dict(os.environ)",
-  "        env['PYTHONPATH'] = _clean_path_entries(env.get('PYTHONPATH'), here)",
-  "        argv = [sys.executable, cfg['scriptPath'], '--b64=' + cfg['tmpB64'], '--out-dir=' + cfg['outDir'], '--mode=' + cfg['mode'], '--prefix=' + cfg['prefix']]",
+  "        bootstrap = \"import runpy, sys, site, os; us = site.getusersitepackages(); us and os.path.isdir(us) and us not in sys.path and sys.path.append(us); a = sys.argv[1:]; sys.argv = a; runpy.run_path(a[0], run_name='__main__')\"",
+  "        argv = [sys.executable, '-I', '-c', bootstrap, cfg['scriptPath'], '--b64=' + cfg['tmpB64'], '--out-dir=' + cfg['outDir'], '--mode=' + cfg['mode'], '--prefix=' + cfg['prefix']]",
   "        if cfg.get('overwrite'):",
   "            argv.append('--overwrite')",
-  "        p = subprocess.run(argv, capture_output=True, env=env)",
+  "        p = subprocess.run(argv, capture_output=True)",
   "        sys.stdout.buffer.write(p.stdout)",
   "        sys.stderr.buffer.write(p.stderr)",
   "        sys.stdout.buffer.flush()",
@@ -1212,37 +1512,43 @@ const RUNNER_SRC = [
   "            err = _trusted_rmtree(handle)",
   "            if err and not err.startswith('missing handle'):",
   "                sys.stderr.write('residual: ' + err + '\\n')",
-  "        for p2 in (state_path, cfg_path):",
-  "            try:",
-  "                if os.path.exists(p2):",
-  "                    os.remove(p2)",
-  "            except OSError:",
-  "                pass",
-  "        try:",
-  "            os.remove(os.path.abspath(__file__))",
-  "        except OSError:",
-  "            pass",
+  "        for p2 in _remove_workspace_files((state_path, cfg_path, os.path.abspath(__file__))):",
+  "            sys.stderr.write('residual: ' + p2 + '\\n')",
   "",
   "sys.exit(main())",
   "",
 ].join("\n");
+// Probe a launchable interpreter BEFORE writing anything to the workspace: when neither is available nothing is written.
+const probeInterpreter = async (cmd) => {
+  const call = await callBash({ command: cmd + " -I --version" });
+  if (call.caught) return { ok: false, declined: true, detail: String(call.caught).slice(0, 200) };
+  const r = call.value;
+  const text = String((r && (r.output || (r.error && r.error.message))) || "");
+  const code = r && r.data && typeof r.data.exitCode === "number" ? r.data.exitCode : null;
+  if (r && r.isError) return { ok: false, declined: true, detail: text.slice(0, 200) };
+  if (code === 0) return { ok: true };
+  return { ok: false, missing: true, detail: text.slice(0, 200) };
+};
+let py = "python3";
+let probeDetail = "";
+const probe3 = await probeInterpreter("python3");
+if (probe3.declined) return { ok: false, stage: "interpreter_probe", error: "checking python3 was refused or failed at the tool layer; nothing was written to the workspace and no second interpreter was tried", detail: probe3.detail || "", tabId, browser: BROWSER };
+let launchable = probe3.ok ? ["python3"] : [];
+if (!probe3.ok) {
+  probeDetail = probe3.detail || "";
+  const probeP = await probeInterpreter("python");
+  if (probeP.declined) return { ok: false, stage: "interpreter_probe", error: "checking python was refused or failed at the tool layer; nothing was written to the workspace and no second interpreter was tried", detail: probeP.detail || "", tabId, browser: BROWSER };
+  if (probeP.ok) { launchable.push("python"); py = "python"; }
+  else probeDetail = (probeDetail ? probeDetail + "; " : "") + (probeP.detail || "");
+}
+if (!launchable.length) return { ok: false, stage: "interpreter_probe", error: "no usable Python 3 interpreter could be started (python3 and python are both unavailable); nothing was written to the workspace", detail: probeDetail.slice(0, 300), tabId, browser: BROWSER };
 const wrRunner = await tools.write({ path: RUNNER_REL, content: RUNNER_SRC });
 if (wrRunner && wrRunner.isError) return { ok: false, error: "write runner failed (the workspace root must be writable)", detail: String(wrRunner.output || "").slice(0, 300), tabId, browser: BROWSER };
 // The command strings below contain no quotes and no shell metacharacters, so bash / PowerShell / cmd behave identically.
-// Interpreter fallback with a cleanup-capable list: an interpreter that can START the runner (any exit code) can also run
-// --cleanup later, so remember every such interpreter, not just the last one tried. Only an interpreter that cannot even be
-// launched (command not found / cannot execute) is dropped from the cleanup list.
-let py = "python3";
+// Only an interpreter that really ran the runner (a real exit code other than 127/9009, never a refused/permission tool
+// error) is remembered for --cleanup; a tool-layer refusal is terminal and is neither retried nor added to the list.
 const cleanupInterpreters = [];
-const interpreterStarted = (r) => {
-  if (!r) return false;
-  const text = String((r.output || (r.error && r.error.message)) || "");
-  const notFound = /not found|No such file|cannot execute|is not recognized|ENOENT/i.test(text);
-  const code = r.data && typeof r.data.exitCode === "number" ? r.data.exitCode : null;
-  // 127 (POSIX) and 9009 (cmd.exe) mean the command could not be launched at all; tools.bash reports a non-zero exit as
-  // isError:false + data.exitCode, so isError === false alone says nothing about whether the interpreter started.
-  return !(code === 127 || code === 9009) && !notFound;
-};
+const interpreterStarted = (r) => !!(r && !r.isError && r.data && typeof r.data.exitCode === "number" && r.data.exitCode !== 127 && r.data.exitCode !== 9009);
 // UTF-8 hex of the init tmpDir: passed as a plain ASCII argv token (no quotes, no shell syntax) so --run/--cleanup can
 // tell "never initialized" (no hint) from "initialized but the state file was lost" (hint present).
 const utf8Hex = (str) => {
@@ -1266,14 +1572,34 @@ const utf8Hex = (str) => {
   return bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
 };
 const initRuns = [];
-let init = await tools.bash({ command: py + " " + RUNNER_REL + " --init" });
+const initCall = await callBash({ command: py + " -I " + RUNNER_REL + " --init" });
+let init = initCall.caught ? { isError: true, output: initCall.caught } : initCall.value;
 initRuns.push({ py, r: init });
 if (interpreterStarted(init)) cleanupInterpreters.push(py);
-if (!init || init.isError || (init.data && init.data.exitCode !== 0)) {
-  py = "python";
-  init = await tools.bash({ command: py + " " + RUNNER_REL + " --init" });
-  initRuns.push({ py, r: init });
-  if (interpreterStarted(init)) cleanupInterpreters.push(py);
+let initDenied = !!(initCall.caught || (init && init.isError));
+const initExitCode = init && init.data && typeof init.data.exitCode === "number" ? init.data.exitCode : null;
+const initText = String((init && (init.output || (init.error && init.error.message))) || "");
+const initFailed = initDenied || !init || initExitCode === null || initExitCode !== 0;
+if (initFailed) {
+  const dependencyFailure = !initDenied && (initExitCode === 3 || initExitCode === 127 || initExitCode === 9009 || /No module named PIL|Pillow is required|not found|cannot execute|is not recognized/i.test(initText));
+  if (dependencyFailure && py === "python3") {
+    let fallbackOk = launchable.includes("python");
+    if (!fallbackOk) {
+      const probeP2 = await probeInterpreter("python");
+      if (probeP2.declined) {
+        return { ok: false, stage: "interpreter_probe", error: "checking the fallback interpreter was refused or failed at the tool layer; no fallback was attempted and cleanup was not run with it", detail: probeP2.detail || "", cleanupFailed: true, cleanupError: "workspace runner left behind (no permitted interpreter to clean up): " + RUNNER_REL, interpreter: py, tabId, browser: BROWSER };
+      }
+      fallbackOk = probeP2.ok;
+    }
+    if (fallbackOk) {
+      py = "python";
+      const initCall2 = await callBash({ command: py + " -I " + RUNNER_REL + " --init" });
+      init = initCall2.caught ? { isError: true, output: initCall2.caught } : initCall2.value;
+      initRuns.push({ py, r: init });
+      if (interpreterStarted(init)) cleanupInterpreters.push(py);
+      initDenied = !!(initCall2.caught || (init && init.isError));
+    }
+  }
 }
 const initLine = String((init && init.output) || "").split("\n").filter((l) => l.trim().startsWith("{")).pop() || "{}";
 let initObj = null;
@@ -1291,9 +1617,16 @@ const residualText = (text) => String(text || "").split(/\r?\n|(?=residual: )/).
 const residuals = [];
 for (const attempt of initRuns) { const t = residualText(String((attempt.r && attempt.r.output) || "")); if (t) residuals.push(t); }
 const cleanup = async () => {
+  if (!cleanupInterpreters.length) {
+    const msg = "workspace files not cleaned up (no permitted interpreter could run --cleanup): " + RUNNER_REL + ", " + CFG_REL + ", " + STATE_REL;
+    if (!residuals.includes(msg)) residuals.push(msg);
+    lastCleanupError = msg;
+    return false;
+  }
   for (const c of cleanupInterpreters) {
     try {
-      const r = await tools.bash({ command: c + " " + RUNNER_REL + " --cleanup" + expectArg });
+      const cCall = await callBash({ command: c + " -I " + RUNNER_REL + " --cleanup" + expectArg });
+      const r = cCall.caught ? { isError: true, output: cCall.caught } : cCall.value;
       if (r && !r.isError && !(r.data && r.data.exitCode !== 0)) { lastCleanupError = null; return true; }
       const msg = String((r && (r.output || (r.error && r.error.message))) || "").slice(0, 300);
       // A residual is final: the runner has already removed itself, so a later interpreter can only fail with "can't open file"
@@ -1329,7 +1662,8 @@ if (wrCfg && wrCfg.isError) {
   await cleanup();
   return { ok: false, error: "write runner config failed", detail: String(wrCfg.output || "").slice(0, 300), ...cleanupNote(), interpreter: py, tabId, browser: BROWSER };
 }
-const run = await tools.bash({ command: py + " " + RUNNER_REL + " --run" + expectArg });
+const runCall = await callBash({ command: py + " -I " + RUNNER_REL + " --run" + expectArg });
+const run = runCall.caught ? { isError: true, output: runCall.caught } : runCall.value;
 if (!run || run.isError) {
   await cleanup();
   return { ok: false, error: "the decode runner could not be started", detail: String((run && (run.output || (run.error && run.error.message))) || "").slice(0, 300), ...cleanupNote(), interpreter: py, tabId, browser: BROWSER };
@@ -1351,7 +1685,7 @@ let runCleanupNote = {};
 if (residualRun) { residuals.push(residualRun); lastCleanupError = residualRun; }
 if (!runOk && !residualRun) { await cleanup(); }
 runCleanupNote = cleanupNote();
-return { ok: runOk, result: parsed, charCount: full.length, ...runCleanupNote, interpreter: py, tabId, browser: BROWSER };
+return { ok: runOk, result: parsed, charCount: full.length, ...runCleanupNote, interpreter: py, toolPrefix: TOOL_PREFIX, tabId, browser: BROWSER };
 ```
 
 ## 视觉核对（必做）与写入文章
@@ -1379,6 +1713,7 @@ return { ok: runOk, result: parsed, charCount: full.length, ...runCleanupNote, i
 流程：在归属明确的 Chrome Gemini 会话标签页里跑。`inputs.tabId` 只能是：当前图片流程第 1 段返回并记录的 `tabId`、调用方已记录的工作台 `tabId`、或用户明确指定要修改的标签页 id——**不要**仅凭「组内某标签 URL 属于 Gemini」从共享组里挑标签改图（没有归属证据时如需新工作台，**不要**直接 `tab_open`，也不要在用户确认发送之前开页：先带本轮 `browser` 复用第 1 段的归属探测——`group_status({ task: <与第 1 段相同的 groupTask，默认 "Gemini cover">, autoCreate: false, browser })`；该任务没有组 → `group_status({ task: <同上>, autoCreate: true, browser })` 并使用它自带的 `about:blank` 标签；已有组且里面有空白标签或 URL 读不出来的标签 → 停下，请用户关掉或确认空闲后再显式作为 `inputs.tabId` 传入；探测通过后才 `tab_open` `https://gemini.google.com/image`——**绝不把 `tab_open` 成功当作新建了标签**：它会复用组内第一个未预留的空白标签并在同一次调用里导航它，这正是上面探测要排除的情况。把返回的 `tabId` 记为本轮标签，只传它。注意全新 `/image` 会话没有上一轮上下文，局部改字通常应沿用原会话标签）。第 1 段在参考图模式下开始与挂载参考图前一刻都会校验 `location.hostname === 'gemini.google.com'`，并在挂载前核对带本轮唯一标记的图片 `input` 控件仍存在；任一不符即中止、不调用 `attach_files`。参考图改图复用**第 1 段的同一个代码块**（不再有单独改图代码块），传 `refImagePath` 即进入改图模式，不新建标签组也不新建/导航标签页，依次跑：
 
 1. **改图准备与提交** `run_code`：原样运行**上面第 1 段的同一个代码块**，传入 `inputs: { tabId: 目标标签页id, refImagePath: 参考图绝对路径, prompt: "改图指令（如：保持这张封面版式、配色和其它文字完全不变，只把第 3 张卡片的数字 X 改为 Y，输出 16:9 图片）", browser: 本轮browser（缺省 "chrome"）, sendConfirmed: true }`。`refImagePath` 把该块切到参考图改图模式，`tabId` 必填（正整数），并跳过普通模式下的标签组探测/建组/导航。**`sendConfirmed: true` 必传**：不传时脚本会在上传参考图、触碰页面之前就停在 `stage: "await_send_confirm"`，并回传参考图路径、提示词摘要与额度消耗说明——把这些告诉用户，**用户明确确认后**再重跑。该模式会校验来源与带本轮唯一标记的上传控件、挂载参考图，只认可官方回执（首行 `Attached 1 file(s) to <ref>:` 里的 ref 必须正是本轮 `fileRef`，随后的 `- <路径>` 行必须精确等于本轮完整 `refImagePath`，且状态/警告行不含 `unconfirmed` 或提交期间跳转提示；数据行与路径本身绝不当协议标志），在具备明确输入区语义的容器内确认出现新的参考图预览后才写提示词并发送；所有返回分支均带 `referenceAttached` 与 `previewOk`（非改图模式 `previewOk` 为 `null`）。
+上传前还要求：提示框可定位、上传控件与其同处一个显式输入区、且输入区为空——缺提示框停在 `editor_missing`、输入区不可确认停在 `upload_area`、已有草稿或附件停在 `composer_not_empty`，这些情况均不上传、不写入、不发送并恢复 DOM。预览确认后绑定同一元素身份（本轮 token + 已记录的 src），发送前预览被替换或消失一律 `preview_lost`（绝不改认另一张新图），输入区旁多出未获准附件停在 `attachment_set` 且不点击发送；上传拒绝与未知结果只返回固定 `reason` 原因码，不回显工具原始文本或页面 URL。
 若返回 `ok: false`：先看 `stage`——`validate` 为 `inputs.tabId`（必须是正整数）／`refImagePath`／`prompt`／`browser` 缺失或非法（未触碰任何页面，补齐后重跑）；`await_send_confirm` 表示**参考图未上传、提示词未发送**：把参考图路径、提示词摘要与额度消耗告诉用户，用户明确确认后再用 `inputs.sendConfirmed: true` 重跑；`origin`／`unhide`／`pre_attach_check`／明确拒绝的 `attach` 表示目标标签当前不在 `https://gemini.google.com`（或挂载前来源／带标记文件控件丢失），或 `attach_files` 明确拒绝上传（例如 ref 错误、路径非法、本地文件不存在或上传控件被禁用），**参考图未上传、提示词未发送**（`referenceAttached: false`）：不要盲目重跑，先确认该 `tabId` 是否仍是用户指定的工作台；只有官方回执首行 `Attached 1 file(s) to <ref>:` 的 ref 等于本轮 `fileRef`、`- <路径>` 行精确等于本轮完整 `refImagePath`、且状态/警告行不含 `unconfirmed`/跳转提示才算已挂载（文件名或数据行里出现 `unconfirmed`、`not found` 等字样不算协议状态）；非错误的回执若与本轮不匹配一律算 `attach_unknown`（只有 `attach_files` 返回错误时才按明确拒绝处理），状态行里的措辞不会把可能已挂载的文件降级成「明确拒绝」；`attach_unknown` 表示上传结果**未知**（超时、断连、提交期间跳转、取消、阻塞或回执缺失/未确认）：此时 `referenceAttached: false`，脚本停在写提示词与点击发送之前，必须先 `snapshot` 核实参考图是否已挂上——绝不能对用户说「参考图未上传」，绝不盲目重跑；确认挂载之后的所有结果都带 `referenceAttached: true`——文件**已挂载**，绝不能对用户说「参考图未上传」、绝不盲目重跑（再跑一次会再挂一张图并重复扣费）；`preview_area` 表示无法确认输入区归属：公共祖先必须是显式输入区容器（`form`、composer、input-area 或 `text-input-field`），绝不接受 `body`／`html`／整页根，也不得包含模型回复——上传控件在输入区外时停在这里，而不是把整页延迟加载图当成预览，此时参考图已挂载但未写入未发送，先 `snapshot` 再决定；`thumb` 表示 15 秒内没出现新的参考图预览——只有**位于该显式输入区内**、**位于所有模型回复容器之外**（沿祖先链用完整回复选择器判定）、至少 100px 的新 `blob:` 图片元素才算数，历史回复或历史用户消息里延迟加载的图都不算；此时未写入也未发送，先 `snapshot` 核对文件格式再决定；`preview_lost` 表示发送前参考图预览已不在该输入区内（准备之后或兜底点击之前）：提示词**未发送**、未点击任何按钮——先核实页面以及参考图是否仍在，再决定是否重跑；`origin_after_attach` 表示参考图挂载**之后**、写提示词/准备/点击发送之前标签离开了 `https://gemini.google.com`：文件已在页面里、远端上传状态未知、提示词**未发送**——先核实页面（以及标签是否已回到空白输入框的 Gemini 页）再决定是否重跑；`editor_missing` 表示没找到 Gemini 提示输入框、脚本拒绝写入任意文本框；`type` 阶段参考图已挂但提示词读回不一致，脚本已拦截、**发送按钮未点击**——该分支只可能出现在本轮已带 `inputs.sendConfirmed: true` 的运行里，即本次改图已获授权：先 `snapshot` 再手动补输正确改图指令并发送，手动发送成功后若 `baselineReady: true` 则直接跑第 2 段与第 3 段（都传返回的 `tabId` 和 `genId`），若 `baselineReady: false` 则先恢复页面／连接并核实是否已出图；**任何进一步的新一轮改图仍需重新取得明确确认。**`prepare_unknown` 表示准备表达式失败或结果无法解析：未发送，且第 2 段基线可能没存上；`send_unknown`（`referenceAttached: true`）表示发送表达式失败、页面内直接点击的有界提交确认（8 秒内既无输入框清空、无生成状态、也无新回复内新图；输入框变成另一段非空文字不算提交证据）未通过或兜底点击失败，**点击是否生效未知**：发送前基线与 `genId` 已保留、没有再点第二次、也不得声称未扣额度，先核实页面；`genid` 表示发送或补点点击前页面生成标识已变：另一轮可能已接管该页，本轮未点击、也未进入补点——先核实标签归属再动作；`fallback_blocked` 表示快照兜底拒绝点击，本轮未点击任何发送，但要先核实页面是否已有生成在跑。任何情况下都不要盲目重跑本轮第 1 段（改图模式）以免重复挂图或重复扣费。
 
 2. **等图与落盘**：第 1 段本轮返回 `ok: true` 后，直接跑**第 2 段**（传同一个 `tabId`、本轮返回的 `genId` 与本轮 `browser`；若返回 `pending:true` 原样续跑）→ **第 3 段**（传 `tabId`、`outDir`、`scriptPath`、`genId: 本轮返回的genId` 与本轮 `browser`）。

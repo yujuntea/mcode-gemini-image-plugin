@@ -59,6 +59,7 @@ Exit code 0 and prints PASS summary on success; non-zero on failure.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -68,8 +69,25 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 from PIL import Image
+
+
+def _write_fake_interp(path: Path, py_exe: str, no_pillow: bool = False) -> None:
+    """Write a shell launcher that behaves like a python interpreter: --version passes through to py_exe (so the
+    interpreter probe sees a working interpreter); every other call optionally masks PIL to emulate a Python without
+    Pillow. The original interpreter path is exec'd directly, so virtualenv detection is preserved."""
+    q = chr(34)
+    lines = ["#!/bin/sh", 'for a in "$@"; do if [ "$a" = "--version" ]; then exec ' + q + py_exe + q + ' "$@"; fi; done']
+    if no_pillow:
+        inner = "import sys, runpy; sys.modules['PIL'] = None; a = [x for x in sys.argv[1:] if x != '-I']; sys.argv = a; runpy.run_path(a[0], run_name='__main__')"
+        lines.append("exec " + q + py_exe + q + " -c " + q + inner + q + " " + q + "$@" + q)
+    else:
+        lines.append("exec " + q + py_exe + q + " " + q + "$@" + q)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.chmod(0o755)
+
 
 COMMON_JS = r"""
 const fs = require('fs');
@@ -136,6 +154,12 @@ const tools = {
     bashCommands.push(command);
     const cmdMode = (c) => { const m = String(c).match(/ --(init|run|cleanup)(?: --init-dir=[0-9a-f]+)?$/); return m ? m[1] : null; };
     const cleanupsSoFar = bashCommands.filter((c) => cmdMode(c) === 'cleanup').length;
+    if (process.env.REG_BASH_DECLINED === '1' && String(command).startsWith('python')) {
+      return { isError: true, output: 'The user declined this command.' };
+    }
+    if (process.env.REG_INIT_DENIED === '1' && cmdMode(command) === 'init') {
+      return { isError: true, output: 'The user declined the bash command.' };
+    }
     if (cmdMode(command) === 'init' && process.env.REG_INIT_RESIDUAL === '1') {
       return { isError: false, output: 'could not prepare the private temp directory: simulated failure' + String.fromCharCode(10) + 'residual: private directory left behind after a failed --init: /tmp/gemini_cover_probe' + String.fromCharCode(10), data: { exitCode: 4 } };
     }
@@ -170,7 +194,8 @@ const tools = {
       }
     }
     if (cmdMode(command) === 'init' && command.startsWith('python3 ') && process.env.REG_INIT_FAIL_FIRST === '1') {
-      return { isError: false, output: 'could not prepare the private temp directory: simulated first failure' + String.fromCharCode(10) + 'residual: private directory left behind after a failed --init: /tmp/gemini_cover_first_probe' + String.fromCharCode(10), data: { exitCode: 4 } };
+      // simulate python3 starting the runner but import PIL failing (exit 3), with a residual from the failed --init
+      return { isError: false, output: 'Pillow is required by this runner: simulated first failure' + String.fromCharCode(10) + 'residual: private directory left behind after a failed --init: /tmp/gemini_cover_first_probe' + String.fromCharCode(10), data: { exitCode: 3 } };
     }
     try {
       const cp = require('child_process');
@@ -241,7 +266,7 @@ function makeTools(opts = {}) {
     ? { editor: 'Enter a prompt for Gemini', aspect: 'Aspect ratio', send: 'Send message', decoy: 'Search', domDecoy: 'Send feedback', snapDecoy: 'Send feedback' }
     : { editor: '为 Gemini 输入提示', aspect: '宽高比', send: '发送', decoy: '搜索', domDecoy: '发送反馈', snapDecoy: '发送反馈' };
   const sendLabel = opts.sendLabel || L.send;
-  const editorsByTab = { 901: makePromptEditor('OLD_PROMPT', L.editor), 902: makePromptEditor('OLD_PROMPT', L.editor) };
+  const editorsByTab = { 901: makePromptEditor(opts.initialDraft || '', L.editor), 902: makePromptEditor(opts.initialDraft || '', L.editor) };
   const decoysByTab = {};
   const winsByTab = {};
   const imgsByTab = {};
@@ -252,7 +277,7 @@ function makeTools(opts = {}) {
   const mkReplyNode = () => ({ matches: (sel) => /message-content|model-response|response-container|generated/.test(sel), parentElement: null });
 
   function getDomForTab(tabId, locObj) {
-    if (!editorsByTab[tabId]) editorsByTab[tabId] = makePromptEditor('OLD_PROMPT', L.editor);
+    if (!editorsByTab[tabId]) editorsByTab[tabId] = makePromptEditor(opts.initialDraft || '', L.editor);
     if (!decoysByTab[tabId]) decoysByTab[tabId] = makePromptEditor('DECOY_TEXT', L.decoy);
     if (!imgsByTab[tabId]) imgsByTab[tabId] = [];
     const editor = editorsByTab[tabId];
@@ -265,6 +290,36 @@ function makeTools(opts = {}) {
       });
     }
     const imgs = imgsByTab[tabId];
+    // The prompt editor lives inside an explicit prompt input area (never containing replies); draft checks only count
+    // attachments inside that area.
+    const fakeUploadInput = { accept: 'image/png', parentElement: null };
+    const editorArea = {
+      nodeType: 1,
+      parentElement: null,
+      matches: (sel) => /form|composer|input-area|text-input-field|inputbox|input-container/.test(sel),
+      contains: (x) => x === editor || x === fakeUploadInput || !!(x && x.__inArea === true),
+      querySelector: () => null,
+    };
+    fakeUploadInput.parentElement = editorArea;
+    if (opts.draftNestedArea) {
+      // The editor's nearest explicit-area ancestor is a small wrapper that does NOT hold the upload control or the
+      // attachment preview; the real prompt input area is one level higher (like Gemini's composer wrapping an inputbox).
+      const innerArea = {
+        nodeType: 1,
+        parentElement: editorArea,
+        matches: (sel) => /inputbox|input-container/.test(sel),
+        contains: (x) => x === editor,
+        querySelector: () => null,
+      };
+      editor.parentElement = innerArea;
+    } else {
+      editor.parentElement = editorArea;
+    }
+    if (opts.draftAreaDataAttachment) imgs.push({ isConnected: true, src: 'data:image/png;base64,AAAA', alt: '', naturalWidth: 1200, __inArea: true, parentElement: null });
+    if (opts.draftReplyBlob) {
+      const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode());
+      imgs.push({ isConnected: true, src: 'blob:reply-in-history', alt: '', naturalWidth: 1200, parentElement: rn });
+    }
     const menu = { open: false };
     let pollCalls = 0;
     const stopBtn = { offsetParent: {}, innerText: '', getAttribute: (k) => (k === 'aria-label' ? (en ? 'Stop response' : '停止回答') : null) };
@@ -318,6 +373,7 @@ function makeTools(opts = {}) {
         querySelectorAll: (sel) => {
           if (sel.indexOf('message-content') === 0) { const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode()); return [rn]; }
           if (sel === 'img') return imgs;
+          if (sel === 'input[type=file]') return opts.draftAreaMissing ? [] : [fakeUploadInput];
           if (sel === 'button') return opts.stopButtonPresent ? [stopBtn] : [];
           if (sel === 'button, [role=button]') {
             if (opts.revertDuringSendPoll) { pollCalls += 1; if (pollCalls >= 2) { sendBtn.disabled = false; setEditorText(editor, 'CHANGED_DURING_POLL'); } }
@@ -406,7 +462,7 @@ function makeTools(opts = {}) {
           ? { protocol: 'https:', hostname: 'accounts.google.com', origin: 'https://accounts.google.com', href: 'https://accounts.google.com/signin?continue=SECRET#frag' }
           : { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' };
       }
-      return { isError: false, output: 'Created tabId ' + id + ' in group "Shared".' };
+      return { isError: false, output: (opts.tabOpenDecoy ? 'Notice: tabId 77 belongs to another tool line\n' : '') + 'Created tabId ' + id + ' in group "Shared".' };
     },
     goto: async (a) => { rec('goto', a.tabId, { browser: a.browser, url: a.url }); await sleepNode(3); return { isError: false, output: 'navigated' }; },
     locate: async (a) => { state.locateCalls += 1; rec('locate', a.tabId, { query: a.query, browser: a.browser }); await sleepNode(2); return { isError: false, output: '[e1] textbox "' + L.editor + '"' }; },
@@ -436,6 +492,7 @@ function makeTools(opts = {}) {
     evaluate: async (a) => {
       const ex = a.expression || '';
       const isSleep = ex.startsWith('new Promise(r => setTimeout');
+      const isDraftCheck = ex.includes('draftLen') && !ex.includes("execCommand('insertText'");
       const isWrite = ex.includes("execCommand('insertText'");
       const isPrepare = ex.includes('__geminiBaseSrcs = new Set') && ex.includes('ratioOk');
       const isSend = ex.includes('sendBtn.click()');
@@ -447,6 +504,7 @@ function makeTools(opts = {}) {
       state.evaluatedKinds.push(kind);
       rec('evaluate', a.tabId, { kind, browser: a.browser });
       if (isSleep) return { isError: false, output: 'true' };
+      if (isDraftCheck && opts.draftCheckFails) return { isError: true, output: 'simulated draft check failure' };
       if (isBaselineSave) {
         if (opts.preSaveFails) return { isError: true, output: 'simulated baseline pre-save failure' };
         state.baselineWrites += 1;
@@ -455,7 +513,10 @@ function makeTools(opts = {}) {
       const loc = locByTab[a.tabId] || { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' };
       const { fakeDoc, editor, imgs } = getDomForTab(a.tabId, loc);
       const win = winsByTab[a.tabId] || (winsByTab[a.tabId] = {});
+      if (opts.fillDraftBeforeWrite && isWrite) setEditorText(editor, 'USER_DRAFT_BEFORE_WRITE');
       if (opts.writeToolFails && isWrite) return { isError: true, output: 'simulated write expression transport error' };
+      if (opts.evalThrowsOnWrite && isWrite) throw new Error('simulated bridge crash on write expression');
+      if (opts.evalThrowsOnSend && isSend) throw new Error('simulated bridge crash on send expression');
       if (opts.prepareFails && isPrepare) return { isError: true, output: 'simulated prepare evaluate failure' };
       if (opts.revertBeforePrepare && isPrepare) setEditorText(editor, 'STALE_AFTER_TYPE');
       if (opts.revertBeforeSend && isSend) setEditorText(editor, 'STALE_RIGHT_BEFORE_SEND');
@@ -475,7 +536,14 @@ function makeTools(opts = {}) {
       return { isError: false, output: typeof out === 'string' ? out : JSON.stringify(out) };
     },
   };
-  const tools = new Proxy({}, { get: (_, k) => mb[String(k).replace('mcp__mcode-browser__', '')] });
+  let tools = {};
+  if (opts.toolBinding === 'empty') {
+    tools = new Proxy({}, { get: (_, k) => mb[String(k).replace('mcp__mcode-browser__', '')], ownKeys: () => [] });
+  } else if (opts.toolBinding === 'two') {
+    for (const k of Object.keys(mb)) { tools['mcp__mcode-browser__' + k] = mb[k]; tools['mcp__mcode-browser-extra__' + k] = mb[k]; }
+  } else {
+    for (const k of Object.keys(mb)) { if (opts.toolBinding === 'missing' && k === 'tab_open') continue; tools['mcp__mcode-browser__' + k] = mb[k]; }
+  }
   return { tools, state, editorsByTab, decoysByTab };
 }
 const runner = new AsyncFunction('inputs', 'tools', code);
@@ -578,6 +646,20 @@ const CONF = { sendConfirmed: true };
   out.groupStatusUnparsable = await s({ groupStatusUnparsable: true }, { prompt: 'PROMPT_UNPARSED', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.explicitMemberTitleLooksLikeHeader = await s({ memberTitleLooksLikeHeader: true }, { prompt: 'PROMPT_MEMBER_LIKE', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.explicitOwnTabTitleLooksLikeHeader = await s({ ownTabsLookLikeHeader: [778] }, { prompt: 'PROMPT_OWN_LIKE', groupTask: 'SharedTask', tabId: 778, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.toolBindingEmpty = await s({ toolBinding: 'empty' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.toolBindingTwo = await s({ toolBinding: 'two' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.toolBindingMissing = await s({ toolBinding: 'missing' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftNotEmpty = await s({ initialDraft: 'USER_UNSENT_DRAFT' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.explicitDraftDataAttachment = await s({ draftAreaDataAttachment: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitReplyBlobAllowsReuse = await s({ draftReplyBlob: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftCheckError = await s({ draftCheckFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.tabOpenDecoyLine = await s({ tabOpenDecoy: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftOuterAttachment = await s({ draftNestedArea: true, draftAreaDataAttachment: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftAreaMissing = await s({ draftAreaMissing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.writeComposerNotEmpty = await s({ fillDraftBeforeWrite: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.evalThrowsOnWrite = await s({ evalThrowsOnWrite: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.evalThrowsOnSend = await s({ evalThrowsOnSend: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directGenerating = await s({ stopButtonPresent: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -598,7 +680,7 @@ const mkImg = (o) => {
   };
 };
 const mkTab = (label) => {
-  const editor = makePromptEditor('OLD_PROMPT');
+  const editor = makePromptEditor('');
   const oldImg = mkImg({ src: 'blob:old-' + label, w: 1200, h: 800 });
   const imgs = [oldImg];
   const win = {};
@@ -652,10 +734,15 @@ STAGE2_HARNESS = COMMON_JS + r"""
 const code = process.env.REG_STAGE2;
 // Each image gets ONE stable composer node and ONE stable reply node, like the real DOM: the reply node's identity is what
 // the candidate filter compares against the pre-send __geminiBaseResponses baseline.
-function mkNode(kind) {
+function mkNode(kind, stamp) {
+  const attrs = {};
+  if (stamp) attrs['data-gemini-gen-token'] = stamp;
   return {
     kind,
     parentElement: null,
+    attrs,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+    setAttribute(k, v) { attrs[k] = String(v); },
     matches: (sel) => {
       if (kind === 'stable') return /message-content|model-response|response-container|data-message-author-role/.test(sel);
       if (kind === 'generated') return /generated/.test(sel);
@@ -671,6 +758,7 @@ function mkImg(o) {
   let parent = null;
   if (o.inResponse || o.inOldReply) { stable = mkNode('stable'); parent = stable; }
   if (o.newStableReply) { stable = mkNode('stable'); parent = stable; }
+  if (o.stampedNew) { stable = mkNode('stable', 'g_stage2_1'); parent = stable; }
   if (o.onlyGeneratedWrapper) { parent = mkNode('generated'); }
   if (o.oldReplyNewWrapper) { stable = mkNode('stable'); const gw = mkNode('generated'); gw.parentElement = stable; parent = gw; }
   if (o.oldWrapperNewStable) { const ow = mkNode('generated'); stable = mkNode('stable'); stable.parentElement = ow; parent = stable; o.__ow = ow; }
@@ -701,6 +789,7 @@ async function scenario(kind) {
     __geminiBaseSrcs: new Set([oldSrc]),
     __geminiBaseImgs: new Set([oldImg]),
     __geminiBaseResponses: new Set(),
+    __geminiPreClickStable: new Set(),
     __geminiCoverPng: null,
     __geminiGenId: kind === 'genIdMismatch' ? 'other_run_gen' : 'g_stage2_1',
   };
@@ -751,6 +840,30 @@ async function scenario(kind) {
     imgs.push(owImg);
   }
   if (kind === 'newStableReply') imgs.push(mkImg({ src: 'blob:new-stable-reply', alt: '', w: 1344, h: 756, newStableReply: true }));
+  if (kind === 'ambiguousReplies') {
+    imgs.push(mkImg({ src: 'blob:amb-a', alt: ', AI generated', w: 1344, h: 756, newStableReply: true }));
+    imgs.push(mkImg({ src: 'blob:amb-b', alt: '', w: 1344, h: 756, newStableReply: true }));
+  }
+  if (kind === 'stampedPreferred') {
+    imgs.push(mkImg({ src: 'blob:stamped-first', alt: ', AI generated', w: 1344, h: 756, stampedNew: true }));
+    imgs.push(mkImg({ src: 'blob:unstamped-last', alt: '', w: 1344, h: 756, newStableReply: true }));
+  }
+  if (kind === 'stampedSingle') imgs.push(mkImg({ src: 'blob:stamped-single', alt: ', AI generated', w: 1344, h: 756, stampedNew: true }));
+  if (kind === 'twoStamped') {
+    imgs.push(mkImg({ src: 'blob:stamped-a', alt: ', AI generated', w: 1344, h: 756, stampedNew: true }));
+    imgs.push(mkImg({ src: 'blob:stamped-b', alt: ', AI generated', w: 1344, h: 756, stampedNew: true }));
+  }
+  if (kind === 'priorOnlyStamped') {
+    // a reply root that already existed right before the click (an earlier in-flight generation on a reused tab): even if it
+    // carries this run's token it can never be attributed to this run
+    const prior = mkImg({ src: 'blob:prior-generation', alt: ', AI generated', w: 1344, h: 756, stampedNew: true });
+    imgs.push(prior);
+    win.__geminiPreClickStable.add(prior.__stableNode);
+  }
+  if (kind === 'missingPreClick') {
+    imgs.push(mkImg({ src: 'blob:new-1', alt: ', AI generated', w: 1344, h: 756, stampedNew: true }));
+    delete win.__geminiPreClickStable;
+  }
   if (kind === 'selfMatchingGeneratedImgInOldReply' || kind === 'selfMatchingGeneratedImgNoContainer' || kind === 'selfMatchingGeneratedImgInNewReply') {
     // the image's own class contains generated (L2b-1 P2-L1): it must never count as its own reply container; the parent chain
     // holds an old (baselined), absent, or new stable reply respectively
@@ -769,6 +882,7 @@ async function scenario(kind) {
       toolErrDeclined: 'The user declined browser action "evaluate" on gemini.google.com. Do NOT call need_human; report this directly in chat.',
       toolErrTransient: 'bridge socket ECONNRESET while reading the evaluate response; temporary connection error',
       toolErrUnknown: 'something odd happened',
+      toolErrJsDialog: 'Error: JS_DIALOG: SECRET_DIALOG_TEXT blocked the page',
     };
     toolErr = M[kind] || 'odd';
   }
@@ -798,7 +912,7 @@ async function scenario(kind) {
 }
 (async () => {
   const out = {};
-  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrTransient', 'toolErrUnknown']) {
+  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'ambiguousReplies', 'stampedPreferred', 'stampedSingle', 'twoStamped', 'priorOnlyStamped', 'missingPreClick', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrTransient', 'toolErrUnknown', 'toolErrJsDialog']) {
     out[k] = await scenario(k);
   }
   console.log(JSON.stringify(out));
@@ -838,7 +952,7 @@ async function runScenario(cfg) {
   const L = en
     ? { editor: 'Enter a prompt for Gemini', send: 'Send message', decoy: 'Search', domDecoy: 'Send feedback', snapDecoy: 'Send feedback' }
     : { editor: '为 Gemini 输入提示', send: '发送', decoy: '搜索', domDecoy: '发送反馈', snapDecoy: '发送反馈' };
-  const editor = makePromptEditor('OLD_EDIT_PROMPT', L.editor);
+  const editor = makePromptEditor(cfg.initialDraft || '', L.editor);
   const decoy = makePromptEditor('DECOY_EDIT', L.decoy);
   // Composer input area: the ancestor container holding the aria-labelled prompt editor and the tagged upload input.
   // Only a new blob: preview inside this area can prove the upload; elements marked __inArea count as descendants.
@@ -862,18 +976,28 @@ async function runScenario(cfg) {
   const oldReplyNode = mkReplyNode('MESSAGE-CONTENT');
   const replyNodes = [oldReplyNode];
   const imgs = [];
-  const mkImg = (o) => ({
-    isConnected: o.isConnected !== false,
-    src: o.src || '',
-    naturalWidth: o.w || 0,
-    alt: o.alt || '',
-    __inArea: !!o.inArea,
-    parentElement: o.parentElement || null,
-    getBoundingClientRect: () => ({ width: o.rw || 256, height: o.rh || 256 }),
-    closest: () => null,
-  });
+  const mkImg = (o) => {
+    const attrs = {};
+    return {
+      isConnected: o.isConnected !== false,
+      src: o.src || '',
+      naturalWidth: o.w || 0,
+      alt: o.alt || '',
+      __inArea: !!o.inArea,
+      parentElement: o.parentElement || null,
+      attrs,
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+      removeAttribute(k) { delete attrs[k]; },
+      matches: (sel) => !!(o.inArea && /composer/.test(String(sel || '')) && o.parentElement) ? false : false,
+      getBoundingClientRect: () => ({ width: o.rw || 256, height: o.rh || 256 }),
+      closest: () => null,
+    };
+  };
   // An image element that already exists before the upload (for example an old reply image still waiting for its source)
   if (cfg.historyImgAtStart) imgs.push(mkImg({ isConnected: true, src: '', w: 0, alt: '', inArea: !!cfg.historyImgInArea }));
+  if (cfg.existingAttachmentInArea) imgs.push(mkImg({ isConnected: true, src: 'blob:existing-attachment', w: 512, alt: '', inArea: true, parentElement: composerArea }));
   let snapCalls = 0;
   const stopBtn = { offsetParent: {}, innerText: '', getAttribute: (k) => (k === 'aria-label' ? (en ? 'Stop response' : '停止回答') : null) };
   let loc = {
@@ -989,6 +1113,16 @@ async function runScenario(cfg) {
       if (cfg.revertBeforeSend && isSend) setEditorText(editor, 'STALE_EDIT_RIGHT_BEFORE_SEND');
       if (cfg.genIdDriftBeforeSend && isSend) win.__geminiGenId = 'other_run_gen';
       if (cfg.previewLostBeforeSend && isSend) dropUploadedPreview();
+      if (cfg.previewReplacedBeforePrepare && isPrepare) {
+        for (const im of imgs) { if (im.src && im.src.indexOf('blob:uploaded-ref-thumb') === 0) im.isConnected = false; }
+        imgs.push(mkImg({ src: 'blob:replaced-ref-preview', w: 512, alt: '预览图', inArea: true, parentElement: composerArea }));
+      }
+      if (cfg.extraAttachmentBeforePrepare && isPrepare) {
+        imgs.push(mkImg({ src: 'blob:extra-before-prepare', w: 512, alt: '', inArea: true, parentElement: composerArea }));
+      }
+      if (cfg.extraAttachmentBeforeSend && isSend) {
+        imgs.push(mkImg({ src: 'blob:extra-before-send', w: 512, alt: '', inArea: true, parentElement: composerArea }));
+      }
       if (isRecheck) {
         if (cfg.driftAtPreClickRecheck && state.rechecks >= 2) setEditorText(editor, 'DRIFTED_EDIT_BEFORE_CLICK');
         if (cfg.driftBeforeFallback) setEditorText(editor, 'DRIFTED_EDIT_BEFORE_FALLBACK');
@@ -1157,6 +1291,11 @@ async function runScenario(cfg) {
     attachDataLineRefusalWord: await runScenario({ originOkAtUnhide: true, attachOutputCustom: 'Attached 1 file(s) to e99:' + String.fromCharCode(10) + '- /tmp/not found cover.png' + String.fromCharCode(10) + 'settled' }),
     directClickChangesEditorText: await runScenario({ originOkAtUnhide: true, directClickChangesText: 'OTHER_NONEMPTY_TEXT' }),
     fallbackClickChangesEditorText: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, clickChangesText: 'OTHER_NONEMPTY_TEXT' }),
+    composerNotEmptyDraft: await runScenario({ originOkAtUnhide: true, initialDraft: 'USER_EDIT_DRAFT' }),
+    composerNotEmptyAttachment: await runScenario({ originOkAtUnhide: true, existingAttachmentInArea: true }),
+    previewReplacedBeforePrepare: await runScenario({ originOkAtUnhide: true, previewReplacedBeforePrepare: true }),
+    extraAttachmentBeforePrepare: await runScenario({ originOkAtUnhide: true, extraAttachmentBeforePrepare: true }),
+    extraAttachmentBeforeSend: await runScenario({ originOkAtUnhide: true, extraAttachmentBeforeSend: true }),
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -1203,19 +1342,19 @@ try {
   fs.writeFileSync(path.join(wsLink, PROBE_RUNNER), RUNNER_SRC);
   // cwd and PYTHONPATH use the logical (symlink) path; CPython resolves sys.path[0], so a path comparison that does not
   // resolve symlinks would keep the real workspace directory on sys.path and import the workspace json.py.
-  const r = spawnSync('python3', [PROBE_RUNNER, '--init'], { cwd: wsLink, encoding: 'utf8', env: childEnv(wsLink) });
+  const r = spawnSync('python3', ['-I', PROBE_RUNNER, '--init'], { cwd: wsLink, encoding: 'utf8', env: childEnv(wsLink) });
   const shadowed = (r.stderr || '').indexOf('SHADOWED_JSON') >= 0;
   const st1 = readState(wsLink);
-  const c1 = spawnSync('python3', [PROBE_RUNNER, '--cleanup'], { cwd: wsLink, encoding: 'utf8', env: childEnv(wsLink) });
+  const c1 = spawnSync('python3', ['-I', PROBE_RUNNER, '--cleanup'], { cwd: wsLink, encoding: 'utf8', env: childEnv(wsLink) });
   // Case-variant PYTHONPATH: realpath keeps the given spelling, so only an inode-level comparison drops it on a
   // case-insensitive filesystem (macOS/Windows default). On a case-sensitive filesystem the variant does not exist and
   // nothing can be shadowed, so "not shadowed" holds in both environments.
   const variant = path.join(base, 'WS_REAL');
   fs.writeFileSync(path.join(wsLink, PROBE_RUNNER), RUNNER_SRC); // --cleanup removed the runner itself
-  const r2 = spawnSync('python3', [PROBE_RUNNER, '--init'], { cwd: wsLink, encoding: 'utf8', env: childEnv(variant) });
+  const r2 = spawnSync('python3', ['-I', PROBE_RUNNER, '--init'], { cwd: wsLink, encoding: 'utf8', env: childEnv(variant) });
   const shadowedCase = (r2.stderr || '').indexOf('SHADOWED_JSON') >= 0;
   const st2 = readState(wsLink);
-  const c2 = spawnSync('python3', [PROBE_RUNNER, '--cleanup'], { cwd: wsLink, encoding: 'utf8', env: childEnv(variant) });
+  const c2 = spawnSync('python3', ['-I', PROBE_RUNNER, '--cleanup'], { cwd: wsLink, encoding: 'utf8', env: childEnv(variant) });
   Object.assign(out, {
     exit: r.status, shadowed, exitCase: r2.status, shadowedCaseVariant: shadowedCase,
     stderr: (r.stderr || '').trim().slice(0, 200), stderrCase: (r2.stderr || '').trim().slice(0, 200),
@@ -1608,7 +1747,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
     script_path = str(weird_script_dir / "cover tools.py")
 
     markers = [tmp / "PWN_BACKTICK_MARKER", tmp / "PWN_DOLLAR_MARKER"]
-    safe_cmd = re.compile(r"^python3? \.__gemini_cover_run_[0-9a-z_]+\.py --(init|run|cleanup)( --init-dir=[0-9a-f]+)?$")
+    safe_cmd = re.compile(r"^(?:python3? -I --version|python3? -I \.__gemini_cover_run_[0-9a-z_]+\.py --(?:init|run|cleanup)(?: --init-dir=[0-9a-f]+)?)$")
     bt = chr(96)
 
     def leftovers() -> list[str]:
@@ -1622,8 +1761,8 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         if not parsed.get("ok"):
             raise AssertionError(f"stage3 ({tag}) returned ok=false: {parsed}")
         cmds = res["bashCommands"]
-        if len(cmds) != 2 or not all(safe_cmd.match(c) for c in cmds):
-            raise AssertionError(f"stage3 ({tag}) must invoke python with a bare relative runner path and no shell syntax: {cmds}")
+        if len(cmds) != 3 or cmds[0] != "python3 -I --version" or not all(safe_cmd.match(c) for c in cmds):
+            raise AssertionError(f"stage3 ({tag}) must probe, then invoke python -I with a bare relative runner path and no shell syntax: {cmds}")
         if parsed.get("interpreter") not in ("python3", "python"):
             raise AssertionError(f"stage3 ({tag}) must report the interpreter it used: {parsed}")
         for m in markers:
@@ -1641,8 +1780,9 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         names = sorted(p.name for p in Path(out_dir).iterdir() if not p.name.startswith(".gemini-cover-"))
         locks = sorted(p.name for p in Path(out_dir).iterdir() if p.name.startswith(".gemini-cover-"))
         expected = sorted([f"{prefix}.png", f"{prefix}.jpg", f"{prefix}_900x383.jpg"])
-        if names != expected or len(locks) != 1 or not re.match(r"^\.gemini-cover-[0-9a-f]{12}\.lock$", locks[0]):
-            raise AssertionError(f"output names/lock mismatch ({tag}): {names} != {expected}; locks={locks}")
+        expected_locks = sorted(".gemini-cover-" + hashlib.sha256(("cover-target:" + unicodedata.normalize("NFC", n).casefold()).encode("utf-8")).hexdigest()[:12] + ".lock" for n in expected)
+        if names != expected or sorted(locks) != expected_locks:
+            raise AssertionError(f"output names/lock mismatch ({tag}): {names} != {expected}; locks={locks} != {expected_locks}")
         return len(written)
 
     n2 = run_case("-poster-2026", "hyphen")
@@ -1784,28 +1924,27 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
 
 
 def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dict:
-    """python3 unavailable, or present but without Pillow, must fall back to python and still finish shell-free.
-
-    The fallback interpreter is a launcher that execs the ORIGINAL sys.executable path, so the
-    original interpreter's virtualenv detection is preserved (a symlink would lose it).
-    """
+    """Probe-first interpreter selection: a missing/unlaunchable python3 (or one whose runner --init reports Pillow is
+    missing) falls back to python and still finishes shell-free; a python3 that starts the runner but lacks Pillow
+    while python is also unavailable fails yet cleans up with the interpreter that actually ran the runner; when
+    neither interpreter can start nothing is written to the workspace at all; a tool-layer refusal is terminal (no
+    fallback interpreter is probed, no cleanup is attempted with it) and its workspace files are reported as residual."""
     node = shutil.which("node")
     if not node:
         raise RuntimeError("node not found on PATH; required to test SKILL.md JS templates")
     blocks = skill_js_blocks(skill_dir)
-    safe_cmd = re.compile(r"^python3? \.__gemini_cover_run_[0-9a-z_]+\.py --(init|run|cleanup)( --init-dir=[0-9a-f]+)?$")
+    safe_cmd = re.compile(r"^(?:python3? -I --version|python3? -I \.__gemini_cover_run_[0-9a-z_]+\.py --(?:init|run|cleanup)(?: --init-dir=[0-9a-f]+)?)$")
     results = {}
-    for mode in ("python3_absent", "python3_without_pillow"):
+    for mode in ("python3_absent", "python3_probe_fails", "python3_without_pillow"):
         bindir = tmp / ("pyonly_bin_" + mode)
         bindir.mkdir(parents=True, exist_ok=True)
-        launcher = bindir / "python"
-        launcher.write_text('#!/bin/sh\nexec "' + sys.executable + '" "$@"\n', encoding="utf-8")
-        launcher.chmod(0o755)
-        if mode == "python3_without_pillow":
-            fake = bindir / "python3"
-            inner = "import sys, runpy; sys.modules['PIL'] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
-            fake.write_text('#!/bin/sh\nexec "' + sys.executable + '" -c "' + inner + '" "$@"\n', encoding="utf-8")
-            fake.chmod(0o755)
+        _write_fake_interp(bindir / "python", sys.executable)
+        if mode == "python3_probe_fails":
+            broken = bindir / "python3"
+            broken.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+            broken.chmod(0o755)
+        elif mode == "python3_without_pillow":
+            _write_fake_interp(bindir / "python3", sys.executable, no_pillow=True)
         out_dir = tmp / ("out_fallback_" + mode)
         inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
         env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(bindir)}
@@ -1816,8 +1955,12 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
         if parsed.get("interpreter") != "python":
             raise AssertionError(f"stage3 fallback ({mode}) must end up on python: {parsed}")
         cmds = res["bashCommands"]
-        if len(cmds) != 3 or not cmds[0].startswith("python3 ") or not all(c.startswith("python ") for c in cmds[1:]):
-            raise AssertionError(f"stage3 fallback ({mode}) must retry --init with python and then run with python: {cmds}")
+        if mode == "python3_without_pillow":
+            want_prefixes = ("python3 ", "python3 ", "python ", "python ", "python ")
+        else:
+            want_prefixes = ("python3 ", "python ", "python ", "python ")
+        if len(cmds) != len(want_prefixes) or any(not c.startswith(p) for c, p in zip(cmds, want_prefixes)):
+            raise AssertionError(f"stage3 fallback ({mode}) command sequence wrong: {cmds}")
         if not all(safe_cmd.match(c) for c in cmds):
             raise AssertionError(f"stage3 fallback ({mode}) commands must stay shell-free: {cmds}")
         if res["leftoverTemp"] or res["tmpDirLeft"]:
@@ -1826,14 +1969,11 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
         if not written or not all(p.is_file() for p in written):
             raise AssertionError(f"stage3 fallback ({mode}) must still write the image files: {parsed}")
         results[mode] = "python"
-    # python3 can start the runner but lacks Pillow, and python does not exist: the stage fails, yet the interpreter that
-    # already started the runner must run --cleanup so no runner/config/state file is left in the workspace.
+    # python3 starts the runner but lacks Pillow, and python does not exist: the stage fails with the Pillow cause, yet the
+    # interpreter that already started the runner must run --cleanup so no runner/config/state file is left behind.
     bindir = tmp / "pyonly_bin_python3_only_no_pillow"
     bindir.mkdir(parents=True, exist_ok=True)
-    fake = bindir / "python3"
-    inner = "import sys, runpy; sys.modules['PIL'] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
-    fake.write_text('#!/bin/sh\nexec "' + sys.executable + '" -c "' + inner + '" "$@"\n', encoding="utf-8")
-    fake.chmod(0o755)
+    _write_fake_interp(bindir / "python3", sys.executable, no_pillow=True)
     out_dir = tmp / "out_fallback_python3_only_no_pillow"
     inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
     env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(bindir)}
@@ -1842,16 +1982,50 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
     if parsed.get("ok") is not False or "Pillow" not in json.dumps(parsed):
         raise AssertionError(f"python3 without Pillow and no python must fail with the Pillow cause: {parsed}")
     cmds = res["bashCommands"]
-    if len(cmds) != 3 or not cmds[0].startswith("python3 ") or not cmds[1].startswith("python ") or not cmds[2].startswith("python3 ") or not re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", cmds[2]):
+    if (len(cmds) != 4 or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ")
+            or not cmds[2].startswith("python -I --version") or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", cmds[3])):
         raise AssertionError(f"cleanup must run with python3, the interpreter that started the runner: {cmds}")
     if not all(safe_cmd.match(c) for c in cmds):
         raise AssertionError(f"commands must stay shell-free: {cmds}")
     if res["leftoverTemp"] or res["tmpDirLeft"] or (out_dir.exists() and any(out_dir.iterdir())):
         raise AssertionError(f"the failed fallback must leave no runner/config/state file and no output: {res['leftoverTemp']} {res['tmpDirLeft']}")
-    return {"stage3InterpreterFallback": True, "stage3FallbackModes": results, "fallbackKeepsOriginalInterpreter": True, "fallbackCleanupWithStartedInterpreter": True}
-
-
-
+    # neither python3 nor python can start: ZERO workspace files are written and no runner is attempted
+    none_bin = tmp / "pyonly_bin_none"
+    none_bin.mkdir(parents=True, exist_ok=True)
+    none_cwd = tmp / "none_cwd"
+    none_cwd.mkdir()
+    out_dir = tmp / "out_fallback_none"
+    inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
+    env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(none_bin)}
+    res = run_node(node, NODE_HARNESS, env, tmp, "stage3_fallback_none", cwd=none_cwd)
+    parsed = res["result"]
+    if parsed.get("ok") is not False or parsed.get("stage") != "interpreter_probe":
+        raise AssertionError(f"no launchable interpreter must stop at stage=interpreter_probe: {parsed}")
+    if res["bashCommands"] != ["python3 -I --version", "python -I --version"] or res["writtenPaths"] or list(none_cwd.iterdir()):
+        raise AssertionError(f"no launchable interpreter must write nothing to the workspace: {res['bashCommands']} {res['writtenPaths']} {list(none_cwd.iterdir())}")
+    # tool-layer refusal while probing: terminal, no fallback probe, nothing written
+    res = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "REG_BASH_DECLINED": "1"}, tmp, "stage3_probe_declined", cwd=none_cwd)
+    parsed = res["result"]
+    if parsed.get("ok") is not False or parsed.get("stage") != "interpreter_probe" or res["bashCommands"] != ["python3 -I --version"] or res["writtenPaths"]:
+        raise AssertionError(f"a tool-layer probe refusal must stop at interpreter_probe with no fallback and zero writes: {parsed} {res['bashCommands']} {res['writtenPaths']}")
+    # tool-layer refusal on --init with a launchable python: no fallback interpreter is tried and the runner files are
+    # reported as a cleanup residual (no interpreter permission to remove them)
+    ok_bin = tmp / "pyonly_bin_init_denied"
+    ok_bin.mkdir(parents=True, exist_ok=True)
+    _write_fake_interp(ok_bin / "python3", sys.executable)
+    _write_fake_interp(ok_bin / "python", sys.executable)
+    cwd = tmp / "initdenied_cwd"
+    cwd.mkdir()
+    inputs = {"tabId": 123, "outDir": str(tmp / "out_fallback_init_denied"), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
+    res = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(ok_bin), "REG_INIT_DENIED": "1"}, tmp, "stage3_init_denied", cwd=cwd)
+    parsed = res["result"]
+    if parsed.get("ok") is not False or parsed.get("cleanupFailed") is not True or "workspace files not cleaned up" not in str(parsed.get("cleanupError", "")):
+        raise AssertionError(f"an --init tool-layer refusal must report the leftover runner as cleanupFailed: {parsed}")
+    if len(res["bashCommands"]) != 2 or not res["bashCommands"][0] == "python3 -I --version" or not res["bashCommands"][1].startswith("python3 -I ") or "--init" not in res["bashCommands"][1]:
+        raise AssertionError(f"an --init tool-layer refusal must not probe or call another interpreter: {res['bashCommands']}")
+    if not any(p.startswith(".__gemini_cover_run_") and p.endswith(".py") for p in [x.name for x in cwd.iterdir()]):
+        raise AssertionError(f"the refused --init should leave the runner file for the residual report: {list(cwd.iterdir())}")
+    return {"stage3InterpreterFallback": True, "stage3FallbackModes": results, "fallbackKeepsOriginalInterpreter": True, "fallbackCleanupWithStartedInterpreter": True, "noInterpreterZeroWrites": True, "probeRefusalTerminal": True, "initRefusalNoFallbackResidual": True}
 
 
 def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dict:
@@ -1865,14 +2039,12 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     blocks = skill_js_blocks(skill_dir)
     probe_tmp = tmp / "res_probe_tmp"
     probe_tmp.mkdir()
-    # two fake interpreters that both START the runner but lack Pillow (exit 3 on --init), so both join the cleanup list
+    # two fake interpreters that pass the --version probe and both START the runner but lack Pillow (exit 3 on --init), so
+    # both join the cleanup list
     bindir = tmp / "res_pyonly_bin"
     bindir.mkdir()
-    inner = "import sys, runpy; sys.modules['PIL'] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
     for name in ("python3", "python"):
-        fake = bindir / name
-        fake.write_text("#!/bin/sh" + chr(10) + "exec " + chr(34) + sys.executable + chr(34) + " -c " + chr(34) + inner + chr(34) + " " + chr(34) + "$@" + chr(34) + chr(10), encoding="utf-8")
-        fake.chmod(0o755)
+        _write_fake_interp(bindir / name, sys.executable, no_pillow=True)
 
     def case(tag: str, env_extra: dict) -> dict:
         cwd = tmp / f"res_cwd_{tag}"
@@ -1890,15 +2062,17 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     res = case("cleanup_residual", {"PATH": str(bindir), "REG_CLEANUP_RESIDUAL": "1"})
     r, cmds = res["result"], res["bashCommands"]
     cleanups = [c for c in cmds if re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", c)]
-    if r.get("ok") is not False or r.get("cleanupFailed") is not True or "residual: simulated leftover private dir" not in str(r.get("cleanupError", "")) or len(cleanups) != 1 or len(cmds) != 3:
-        raise AssertionError(f"a residual from --cleanup must be final and surfaced verbatim with no second cleanup attempt: {r} {cmds}")
+    if r.get("ok") is not False or r.get("cleanupFailed") is not True or "residual: simulated leftover private dir" not in str(r.get("cleanupError", "")) or len(cleanups) != 1 or len(cmds) != 5 or not cleanups[0].startswith("python3 "):
+        raise AssertionError(f"a residual from --cleanup must be final and surfaced verbatim with no second cleanup attempt (the first started interpreter, python3, runs cleanup first): {r} {cmds}")
     # (3) python3 lacks Pillow and python answers 127 in the real tools.bash form (isError:false + exitCode 127): python was
     #     invoked but not launched, so it must not run --cleanup, and the non-residual failure of the python3 cleanup must be
     #     reported as is instead of being overwritten by a later command-not-found message
     res = case("cleanup_fail_first", {"PATH": str(bindir), "REG_BASH_127": "1", "REG_CLEANUP_FAIL_FIRST": "1"})
     r, cmds = res["result"], res["bashCommands"]
     err = str(r.get("cleanupError", ""))
-    if r.get("cleanupFailed") is not True or "simulated cleanup failure" not in err or "not found" in err or len(cmds) != 3 or not cmds[0].startswith("python3 ") or not cmds[1].startswith("python ") or not re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", cmds[2]):
+    if (r.get("cleanupFailed") is not True or "simulated cleanup failure" not in err or "not found" in err or len(cmds) != 4
+            or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ") or not cmds[2].startswith("python -I --version")
+            or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", cmds[3])):
         raise AssertionError(f"only interpreters that actually launched may run --cleanup; a non-residual failure must not be overwritten: {r} {cmds}")
     # (4) --run fails AFTER its finally block removed the runner/config/state (the real runner does): the belt-and-braces
     #     --cleanup finds no runner, which means "already cleaned" and must NOT be reported as cleanupFailed
@@ -1938,9 +2112,7 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     ok_bindir = tmp / "res_ok_bin"
     ok_bindir.mkdir()
     for name in ("python3", "python"):
-        f = ok_bindir / name
-        f.write_text("#!/bin/sh" + chr(10) + "exec " + chr(34) + sys.executable + chr(34) + " " + chr(34) + "$@" + chr(34) + chr(10), encoding="utf-8")
-        f.chmod(0o755)
+        _write_fake_interp(ok_bindir / name, sys.executable)
     res = case("state_deleted_after_init", {"PATH": str(ok_bindir), "REG_DELETE_STATE_AFTER_INIT": "1"})
     r = res["result"]
     ce = str(r.get("cleanupError", ""))
@@ -2139,11 +2311,11 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             raise AssertionError(f"{key} must not open, navigate or touch any page: {item['state']['calls']}")
 
     ge = out["groupError"]
-    if ge["rg"].get("stage") != "group" or ge["rg"].get("needsHuman") is not True or "not connected" not in str(ge["rg"].get("detail", "")):
-        raise AssertionError(f"group failure must preserve the tool message and classify the real Browser not connected (ENOENT) text as needsHuman: {ge['rg']}")
+    if ge["rg"].get("stage") != "group" or ge["rg"].get("needsHuman") is not True or "withheld" not in str(ge["rg"].get("detail", "")) or "not connected" in str(ge["rg"].get("detail", "")) or "ENOENT" in json.dumps(ge["rg"]):
+        raise AssertionError(f"group failure must classify the real Browser not connected (ENOENT) text as needsHuman and withhold the raw tool text: {ge['rg']}")
     genh = out["groupErrorNeedsHuman"]
-    if genh["rg"].get("stage") != "group" or genh["rg"].get("needsHuman") is not True or "NEEDS_HUMAN" not in str(genh["rg"].get("detail", "")):
-        raise AssertionError(f"group failure must still classify NEEDS_HUMAN text as needsHuman: {genh['rg']}")
+    if genh["rg"].get("stage") != "group" or genh["rg"].get("needsHuman") is not True or "withheld" not in str(genh["rg"].get("detail", "")) or "NEEDS_HUMAN" in json.dumps(genh["rg"]):
+        raise AssertionError(f"group failure must still classify NEEDS_HUMAN text as needsHuman and withhold the raw tool text: {genh['rg']}")
 
     for key in ("invalidTabZero", "invalidTabText", "invalidTabFloat", "invalidBrowser"):
         item = out[key]
@@ -2304,8 +2476,8 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             raise AssertionError(f"{okey} must not navigate/open before refusing: {oitem['state']['calls']}")
 
     oth = out["explicitOtherGroupTitleLooksLikeHeader"]
-    if oth["res"].get("ok") is not False or oth["res"].get("stage") != "explicit_tab_not_in_group" or "2 group block(s)" not in str(oth["res"].get("error", "")):
-        raise AssertionError(f"another group's title that looks like a header must still be refused: {oth['res']}")
+    if oth["res"].get("ok") is not False or oth["res"].get("stage") != "explicit_tab_not_in_group" or "1 group block(s)" not in str(oth["res"].get("error", "")):
+        raise AssertionError(f"another group's bare title that looks like a header must never be parsed as a second group block: {oth['res']}")
 
     mt = out["explicitMemberTitleLooksLikeHeader"]
     mt_gotos = [c for c in mt["state"]["calls"] if c["op"] == "goto"]
@@ -2365,6 +2537,71 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
         raise AssertionError(f"Stage1: a contradictory probe (no-group first line + real group header) must prefer the header and keep the blank-tab guard: {cph}")
     if any(c["op"] == "group_status" and c.get("autoCreate") is True for c in cph["state"]["calls"]) or any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot") for c in cph["state"]["calls"]):
         raise AssertionError(f"Stage1 contradictory probe must stop before creating/opening/touching anything: {cph['state']['calls']}")
+    for key, needle in (("toolBindingEmpty", "no mcode-browser tool binding"), ("toolBindingTwo", "more than one mcode-browser tool binding"), ("toolBindingMissing", "missing required tools: tab_open")):
+        item = out[key]
+        if item["res"].get("stage") != "tool_binding" or item["res"].get("ok") is not False or item["state"]["calls"]:
+            raise AssertionError(f"{key} must fail closed at tool_binding with zero browser calls: {item}")
+    dne = out["explicitDraftNotEmpty"]
+    if (dne["res"].get("stage") != "composer_not_empty" or dne["res"].get("ok") is not False
+            or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in dne["state"]["calls"])
+            or dne["state"]["sendClicksTotal"] or dne["state"]["baselineWrites"]
+            or dne["editorText"] != "USER_UNSENT_DRAFT" or dne["res"].get("draftLen", 0) <= 0):
+        raise AssertionError(f"an explicit tab with an unsent draft must stop at composer_not_empty before goto/write/send and keep the draft: {dne}")
+    dce = out["explicitDraftCheckError"]
+    if (dce["res"].get("stage") != "composer_check" or dce["res"].get("ok") is not False
+            or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in dce["state"]["calls"])
+            or dce["state"]["sendClicksTotal"]):
+        raise AssertionError(f"an unverifiable draft check on a reused tab must stop at composer_check before goto/write/send: {dce}")
+    dda = out["explicitDraftDataAttachment"]
+    if (dda["res"].get("stage") != "composer_not_empty" or dda["res"].get("ok") is not False
+            or dda["res"].get("attachmentCount", 0) <= 0
+            or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in dda["state"]["calls"])
+            or dda["state"]["sendClicksTotal"] or dda["state"]["baselineWrites"]):
+        raise AssertionError(f"an attachment inside the prompt input area (any src, including data:) must stop at composer_not_empty before goto/write/send: {dda}")
+    dra = out["explicitReplyBlobAllowsReuse"]
+    if (not dra["res"].get("ok") or not dra["res"].get("submitted") or dra["res"].get("stage")):
+        raise AssertionError(f"a blob image inside an old reply is not a prompt-box attachment and must not block reuse: {dra}")
+    tod = out["tabOpenDecoyLine"]
+    if not tod["res"].get("ok") or tod["res"].get("tabId") != 1000:
+        raise AssertionError(f"tab_open must read only its structured id or its own tabId line, ignoring decoy tabId text: {tod}")
+    doa = out["explicitDraftOuterAttachment"]
+    if (doa["res"].get("stage") != "composer_not_empty" or doa["res"].get("ok") is not False
+            or doa["res"].get("attachmentCount", 0) <= 0
+            or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in doa["state"]["calls"])
+            or doa["state"]["sendClicksTotal"] or doa["state"]["baselineWrites"]):
+        raise AssertionError(f"an attachment in the higher prompt input area (not the editor's nearest wrapper) must still block reuse: {doa}")
+    dam = out["explicitDraftAreaMissing"]
+    if (dam["res"].get("stage") != "composer_check" or dam["res"].get("ok") is not False
+            or "input area" not in str(dam["res"].get("detail", ""))
+            or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in dam["state"]["calls"])
+            or dam["state"]["sendClicksTotal"] or dam["state"]["baselineWrites"]):
+        raise AssertionError(f"a reused tab whose prompt input area cannot be located must stop at composer_check with an input-area detail (not a tool-error detail): {dam}")
+    ewt = out["evalThrowsOnWrite"]
+    if (ewt["res"].get("stage") != "type" or ewt["res"].get("ok") is not False or ewt["res"].get("baselineReady") is not True
+            or ewt["state"]["sendClicksTotal"] or ewt["state"]["clickCalls"]):
+        raise AssertionError(f"#25: a rejecting write evaluate tool call must be caught and reported as stage=type without sending: {ewt}")
+    est = out["evalThrowsOnSend"]
+    if (est["res"].get("stage") != "send_unknown" or est["res"].get("submitState") != "unknown" or est["res"].get("ok") is not False
+            or est["state"]["sendClicksTotal"] or est["state"]["clickCalls"] or est["res"].get("baselineReady") is not True):
+        raise AssertionError(f"#25: a rejecting send evaluate tool call must be caught and reported as send_unknown without a second click: {est}")
+    dgn = out["directGenerating"]
+    if (dgn["res"].get("stage") != "fallback_blocked" or dgn["res"].get("submitted") or dgn["state"]["sendClicksTotal"] or dgn["state"]["clickCalls"]):
+        raise AssertionError(f"#24: while a generation is already running the direct send path must not click (stage fallback_blocked, zero clicks): {dgn}")
+    wcn = out["writeComposerNotEmpty"]
+    if (wcn["res"].get("stage") != "composer_not_empty" or wcn["res"].get("ok") is not False
+            or wcn["state"]["sendClicksTotal"] or wcn["state"]["baselineWrites"] or wcn["editorText"] != "USER_DRAFT_BEFORE_WRITE"):
+        raise AssertionError(f"a non-empty draft detected at write time must stop at composer_not_empty without clearing it or sending: {wcn}")
+    # #14: every default run probes/opens with its own unique group task token; explicit reuse keeps the caller task
+    probe_tasks = [c.get("task") for c in ia["state"]["calls"] if c["op"] == "group_status" and c.get("autoCreate") is False]
+    open_tasks = [c.get("task") for c in ia["state"]["calls"] if c["op"] == "tab_open"]
+    if (len(probe_tasks) != 2 or len(set(probe_tasks)) != 2 or len(open_tasks) != 2 or set(open_tasks) != set(probe_tasks)
+            or any((not str(t).endswith(" · SharedTask")) or len(str(t)) <= len(" · SharedTask") for t in probe_tasks)):
+        raise AssertionError(f"every default run must use its own unique tokenized group task for probe and tab_open: probes={probe_tasks} opens={open_tasks}")
+    if len(set(str(c.get("task")) for c in fg["state"]["calls"] if c["op"] in ("group_status", "tab_open"))) != 1 or not all(str(c.get("task", "")).endswith(" · SharedTask") for c in fg["state"]["calls"] if c["op"] in ("group_status", "tab_open")):
+        raise AssertionError(f"a fresh-group run must use one tokenized task for probe, create and tab_open: {fg['state']['calls']}")
+    if any(str(c.get("task")) != "SharedTask" for c in st_c["calls"] if c["op"] == "group_status"):
+        raise AssertionError(f"explicit tab reuse must probe with the caller groupTask (no run token): {st_c['calls']}")
+
     code_stages = set(re.findall(r'stage:\s*"([a-z_]+)"', blocks[0]))
     sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
     guide_cn = [ln for ln in sk_text.splitlines() if "若返回 " + bt + "ok: false" + bt + " 且带 " + bt + "stage" + bt + "（" in ln]
@@ -2489,6 +2726,35 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     sg = out["selfMatchingGeneratedImgInNewReply"]["result"]
     if not sg.get("ok") or sg.get("attribution") != "generated-alt" or sg.get("w") != 1344:
         raise AssertionError(f"stage2 must still accept an image whose own class matches respSel inside a NEW reply: {sg}")
+    amb = out["ambiguousReplies"]["result"]
+    if (amb.get("ok") is not False or amb.get("stage") != "attribution_unverified" or amb.get("code") != "ambiguous_replies"
+            or amb.get("terminal") is not True or amb.get("pending") is not False or amb.get("needsHuman") is not True
+            or out["ambiguousReplies"]["hasCoverPng"]):
+        raise AssertionError(f"#26: several unstamped new replies with qualifying images must fail closed as attribution_unverified/ambiguous_replies: {out['ambiguousReplies']}")
+    stp = out["stampedPreferred"]["result"]
+    if not stp.get("ok") or stp.get("attribution") != "generated-alt":
+        raise AssertionError(f"#26: an image in the reply root stamped by this run's submission confirmation must be preferred: {stp}")
+    sts = out["stampedSingle"]["result"]
+    if not sts.get("ok") or sts.get("attribution") != "generated-alt":
+        raise AssertionError(f"#26: a single stamped reply image must be accepted: {sts}")
+    ts = out["twoStamped"]["result"]
+    if (ts.get("ok") is not False or ts.get("stage") != "attribution_unverified" or ts.get("code") != "ambiguous_replies"
+            or ts.get("terminal") is not True or ts.get("pending") is not False or ts.get("needsHuman") is not True
+            or out["twoStamped"]["hasCoverPng"]):
+        raise AssertionError(f"#26: two stamped reply roots must fail closed as ambiguous_replies (not pick the last): {out['twoStamped']}")
+    po = out["priorOnlyStamped"]
+    if (po["result"].get("ok") is not False or po["hasCoverPng"] or po["result"].get("attribution") != "unverified"
+            or po["result"].get("pending") is not True):
+        raise AssertionError(f"#26: a stamped reply root that already existed before the click must never be taken as this run's result: {po}")
+    mpc = out["missingPreClick"]
+    if (mpc["result"].get("ok") is not False or mpc["result"].get("stage") != "attribution_unverified"
+            or mpc["result"].get("code") != "unconfirmed_reply" or mpc["result"].get("terminal") is not True
+            or mpc["result"].get("needsHuman") is not True or mpc["hasCoverPng"]):
+        raise AssertionError(f"#26: Stage 2 must fail closed when the pre-click reply baseline is missing: {mpc}")
+    jd = out["toolErrJsDialog"]["result"]
+    if (jd.get("ok") is not False or jd.get("stage") != "needs_human" or jd.get("code") != "dialog" or jd.get("needsHuman") is not True
+            or jd.get("terminal") is not True or jd.get("transient") is True or "SECRET_DIALOG_TEXT" in json.dumps(jd)):
+        raise AssertionError(f"#27/#28: a JS_DIALOG error must become a terminal needs_human/dialog state without echoing the dialog text: {jd}")
     return {
         "stage2OriginFatal": True,
         "stage2BaselineFatal": True,
@@ -2513,6 +2779,9 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
         "stage2GenIdChangeWhileWaitingFatal": True,
         "stage2TerminalToolErrorsNonPending": 4,
         "stage2TransientToolErrorsStayPending": 2,
+        "stage2AmbiguousRepliesFailClosed": True,
+        "stage2StampedRootPreferred": True,
+        "stage2JsDialogNeedsHuman": True,
     }
 
 
@@ -2560,11 +2829,17 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
     ad = out["attachErrorDefinite"]
     if ad["result"].get("ok") is not False or ad["result"].get("stage") != "attach" or ad["result"].get("referenceAttached") is not False or len(ad["state"]["attachCalls"]) != 1 or ad["state"]["sendClicks"] or ad["state"]["clicks"] or "write" in ad["state"]["evaluateKinds"] or "send" in ad["state"]["evaluateKinds"]:
         raise AssertionError(f"an explicit attach_files refusal must be stage=attach with referenceAttached=false and no prompt/send: {ad}")
+    if ad["result"].get("reason") != "file_input_rejected":
+        raise AssertionError(f"#4/#15: an attach refusal must return its fixed reason code, not the raw tool text: {ad['result']}")
     if ad["domAfter"] != expected_restored:
         raise AssertionError(f"attach refusal DOM restore incomplete: {ad['domAfter']}")
+    reason_expect = {"attachThrows": "tool_threw"}
+    allowed_reasons = {"receipt_unconfirmed", "interrupted", "disconnected", "no_receipt", "unknown", "tool_threw", "no_header", "header_mismatch", "path_mismatch", "unconfirmed"}
     for key in ("attachErrorTimeout", "attachErrorEmpty", "attachErrorMixedWording", "attachOutputUnconfirmed", "attachOutputEmpty", "attachOutputNoHeader", "attachOutputWrongPath", "attachOutputHeadUnconfirmed", "attachThrows"):
         item = out[key]
         rr = item["result"]
+        if rr.get("reason") not in allowed_reasons or (key in reason_expect and rr.get("reason") != reason_expect[key]):
+            raise AssertionError(f"#4/#15: {key} must return a fixed attach reason code ({reason_expect.get(key, 'any allowed')}): {rr}")
         if rr.get("stage") != "attach_unknown" or rr.get("ok") is not False or rr.get("referenceAttached") is not False or rr.get("previewOk") is not False or len(item["state"]["attachCalls"]) != 1 or item["state"]["sendClicks"] or item["state"]["clicks"] or "write" in item["state"]["evaluateKinds"] or "send" in item["state"]["evaluateKinds"]:
             raise AssertionError(f"{key}: an unconfirmed/lost attach receipt must be stage=attach_unknown with no referenceAttached boolean and no prompt/send: {item}")
         if item["domAfter"] != expected_restored:
@@ -2594,11 +2869,36 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
     if wpf["result"].get("baselineReady") is not False or wpf["state"]["sendClicks"] != 0:
         raise AssertionError(f"edit pre-save failure must report baselineReady=false: {wpf['result']}")
 
+    for key in ("composerNotEmptyDraft", "composerNotEmptyAttachment"):
+        item = out[key]
+        rr = item["result"]
+        if (rr.get("stage") != "composer_not_empty" or rr.get("ok") is not False or rr.get("referenceAttached") is not False
+                or rr.get("previewOk") is not False or item["state"]["attachCalls"] or item["state"]["sendClicks"]
+                or item["state"]["clicks"] or "write" in item["state"]["evaluateKinds"] or "send" in item["state"]["evaluateKinds"]
+                or item["domAfter"] != expected_restored):
+            raise AssertionError(f"#1/#5: an edit target whose prompt input area already holds a draft or attachment must stop at composer_not_empty before any upload/write/send: {item}")
+    prp = out["previewReplacedBeforePrepare"]
+    if (prp["result"].get("stage") != "preview_lost" or prp["result"].get("ok") is not False or prp["result"].get("referenceAttached") is not True
+            or prp["result"].get("previewOk") is not False or prp["state"]["sendClicks"] or prp["state"]["clicks"] or len(prp["state"]["attachCalls"]) != 1):
+        raise AssertionError(f"#2: a replaced preview before sending must never fall back to the new image; it stops at preview_lost with no click: {prp}")
+    for key in ("extraAttachmentBeforePrepare", "extraAttachmentBeforeSend"):
+        item = out[key]
+        rr = item["result"]
+        if (rr.get("stage") != "attachment_set" or rr.get("ok") is not False or rr.get("referenceAttached") is not True
+                or (rr.get("extraAttachments") or 0) < 1 or item["state"]["sendClicks"] or item["state"]["clicks"]):
+            raise AssertionError(f"#2/#5: an unapproved extra attachment beside the confirmed preview must stop at attachment_set with no send click: {item}")
+        if key == "extraAttachmentBeforePrepare" and "send" in item["state"]["evaluateKinds"]:
+            raise AssertionError(f"#2: an extra attachment must already block at prepare, before the send expression runs: {item['state']['evaluateKinds']}")
+        if key == "extraAttachmentBeforeSend" and "send" not in item["state"]["evaluateKinds"]:
+            raise AssertionError(f"#2: the send expression must perform the last-moment extra-attachment check: {item['state']['evaluateKinds']}")
+
     em = out["editorMissing"]
-    # With the prompt editor missing, the merged template cannot confirm a common input-area ancestor (the editor is
-    # one of the two required endpoints), so it stops at preview_area before ever writing or sending.
-    if em["result"].get("stage") != "preview_area" or em["state"]["sendClicks"] or em["state"]["baselineWrites"] or em["result"].get("referenceAttached") is not True:
-        raise AssertionError(f"a missing Gemini prompt box must abort without writing or sending: {em}")
+    # With the prompt editor missing, upload preparation stops at editor_missing BEFORE any attach_files call: nothing is
+    # uploaded, written or sent, and the DOM is restored.
+    if (em["result"].get("stage") != "editor_missing" or em["result"].get("ok") is not False or em["state"]["attachCalls"]
+            or em["state"]["sendClicks"] or em["state"]["baselineWrites"] or em["result"].get("referenceAttached") is not False
+            or em["result"].get("previewOk") is not False or em["domAfter"] != expected_restored):
+        raise AssertionError(f"a missing Gemini prompt box must abort at editor_missing without uploading, writing or sending: {em}")
 
     pf = out["prepareFails"]
     if pf["result"].get("stage") != "prepare_unknown" or pf["state"]["sendClicks"] or pf["state"]["clicks"]:
@@ -2669,7 +2969,7 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
                 raise AssertionError(f"edit {ekey} lost the browser binding: {st3['browsers']}")
 
     # referenceAttached: false before attach_files, true from the thumbnail check onwards; origin after attach is its own stage
-    for key in ("nonGemini", "navigatedBeforeAttach", "missingTaggedInput", "attachErrorDefinite"):
+    for key in ("nonGemini", "navigatedBeforeAttach", "missingTaggedInput", "attachErrorDefinite", "editorMissing", "uploadOutsideArea", "noInputAreaSemantics", "areaIsBody", "areaIsHtml", "areaContainsReply", "composerNotEmptyDraft", "composerNotEmptyAttachment"):
         if out[key]["result"].get("referenceAttached") is not False:
             raise AssertionError(f"{key} failed before/at attach_files and must report referenceAttached=false: {out[key]['result']}")
     for key, item in out.items():
@@ -2738,8 +3038,10 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
     for key in ("uploadOutsideArea", "noInputAreaSemantics", "areaIsBody", "areaIsHtml", "areaContainsReply"):
         item = out[key]
         rr = item["result"]
-        if rr.get("stage") != "preview_area" or rr.get("ok") is not False or rr.get("referenceAttached") is not True or rr.get("previewOk") is not False or len(item["state"]["attachCalls"]) != 1 or item["state"]["sendClicks"] or item["state"]["clicks"] or "write" in item["state"]["evaluateKinds"] or "send" in item["state"]["evaluateKinds"]:
-            raise AssertionError(f"edit {key}: an upload control outside an explicit input area must stop at preview_area before writing/sending: {item}")
+        if (rr.get("stage") != "upload_area" or rr.get("ok") is not False or rr.get("referenceAttached") is not False or rr.get("previewOk") is not False
+                or item["state"]["attachCalls"] or item["state"]["sendClicks"] or item["state"]["clicks"]
+                or "write" in item["state"]["evaluateKinds"] or "send" in item["state"]["evaluateKinds"] or item["domAfter"] != expected_restored):
+            raise AssertionError(f"edit {key}: an upload control outside a confirmable explicit input area must stop at upload_area BEFORE any upload/write/send with the DOM restored: {item}")
     tfa = out["textInputFieldArea"]
     if not tfa["result"].get("ok") or tfa["state"]["sendClicks"] != 1:
         raise AssertionError(f"edit: a text-input-field container must be accepted as the input area: {tfa}")
@@ -2768,6 +3070,9 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
         "editInputAreaSemanticsEnforced": 6,
         "editReceiptLineStructureParsed": 6,
         "editEditorTextChangeNotSendSignal": 2,
+        "editComposerDraftOrAttachmentBlocked": 2,
+        "editPreviewIdentityNeverFallsBack": True,
+        "editExtraAttachmentsBlocked": 2,
         "editGateLeavesDomUntouched": True,
         "editInvalidTabIdRejected": True,
         "nonGeminiStopped": True,
@@ -2989,7 +3294,7 @@ def run_type_abort_stage2_recovery_check(skill_dir: Path, tmp: Path) -> dict:
     r1, r2, rneg = out["r1"], out["r2"], out["rNeg"]
     if r1.get("ok") is not False or r1.get("stage") != "type" or r1.get("baselineReady") is not True or not r1.get("genId") or not out["baseOk"] or out["winGenId"] != r1["genId"]:
         raise AssertionError(f"stage1 type abort did not verify+pre-save baseline/genId: {out}")
-    if not r1.get("tabId") or r1.get("tabId") == 901 or r2.get("tabId") != r1.get("tabId") or out["tab901Editor"] != "OLD_PROMPT":
+    if not r1.get("tabId") or r1.get("tabId") == 901 or r2.get("tabId") != r1.get("tabId") or out["tab901Editor"] != "":
         raise AssertionError(f"cross-stage recovery must stay on the same r1.tabId and not touch group tab 901: {out}")
     if not r2.get("ok") or r2.get("genId") != r1["genId"] or out["coverGenId"] != r1["genId"]:
         raise AssertionError(f"stage2 after a manual send on the type-abort baseline failed or genId mismatch: {out}")
@@ -3281,7 +3586,11 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
         if rc0 != 0:
             raise AssertionError(f"initial plain run before lock test failed: {so0!r}")
         before_bytes = (lock_dir / "cover.png").read_bytes()
-        lname = ".gemini-cover-" + hashlib.sha256("cover".encode("utf-8")).hexdigest()[:12] + ".lock"
+        lname = mod._lock_name("cover.png")
+        if mod._lock_name("Cover.PNG") != lname:
+            raise AssertionError("case-variant target names (cover.png / Cover.PNG) must share one lock name")
+        if mod._lock_name("café.png") != mod._lock_name("cafe\u0301.png"):
+            raise AssertionError("Unicode NFC/NFD variant target names must share one lock name")
         lock_path = lock_dir / lname
         ready = tmp / "group_lock_ready"
         holder_src = ("import fcntl,os,sys,time\n"
@@ -3352,7 +3661,7 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
                 def _fake_flock(fd, op, _eno=eno):
                     raise OSError(_eno, "simulated lock error")
                 mod.fcntl.flock = _fake_flock
-                gl = mod._GroupLock(lock_unit_dir, "cover", "tok")
+                gl = mod._TargetLock(lock_unit_dir, "cover.png", "tok")
                 try:
                     gl.acquire()
                     raise AssertionError(f"acquire must fail when flock raises errno {eno}")
@@ -3384,7 +3693,7 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
         edeadlock = getattr(_errno, "EDEADLOCK", _errno.EACCES)
         for eno, expect_locked in ((_errno.EACCES, True), (edeadlock, True), (_errno.EINVAL, False)):
             mod.msvcrt = _FakeMsvcrt(eno)
-            gl = mod._GroupLock(lock_unit_dir, "cover", "tok")
+            gl = mod._TargetLock(lock_unit_dir, "cover.png", "tok")
             try:
                 gl.acquire()
                 raise AssertionError(f"acquire must fail when msvcrt.locking raises errno {eno}")
@@ -3416,6 +3725,106 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
     if rc != 1 or rm.get("ok") is not False or "prefix" not in str(rm.get("error", "")) or (ep_dir / "cover.png").read_bytes() != before:
         raise AssertionError(f"an explicit empty prefix with overwrite must be refused and leave the existing cover.png unchanged: rc={rc} {rm}")
 
+    # #3/#8/#9: one OS lock per FINAL target name (including -N and derived JPG names); lock files are pure mutexes that
+    # are never truncated, written or unlinked; a symlink or hard-linked lock is refused untouched; an auto-renamed group
+    # and an explicit --prefix=<name>-N run cannot interleave.
+    lock_names_dir = tmp / "lock_names_dir"
+    rc_ln, so_ln, _ = run([f"--png={src_a}", f"--out-dir={lock_names_dir}", "--mode=wechat"])
+    r_ln = json.loads(so_ln.decode("ascii"))
+    want_locks = sorted(mod._lock_name(n) for n in ("cover.png", "cover.jpg", "cover_900x383.jpg"))
+    got_locks = sorted(p.name for p in lock_names_dir.iterdir() if p.name.startswith(".gemini-cover-"))
+    if rc_ln != 0 or not r_ln.get("ok") or got_locks != want_locks:
+        raise AssertionError(f"each final target name must get its own lock file: rc={rc_ln} {got_locks} != {want_locks}")
+    if any(Path(r_ln["files"][i]["file"]).name in got_locks for i in range(3)):
+        raise AssertionError("lock file names must never collide with output file names")
+    # the per-target lock files remain on disk after the run and are 0600 regular files
+    for ln in got_locks:
+        st_ln = os.lstat(lock_names_dir / ln)
+        if not stat.S_ISREG(st_ln.st_mode) or stat.S_IMODE(st_ln.st_mode) != 0o600:
+            raise AssertionError(f"lock files must be private 0600 regular files: {ln} {oct(st_ln.st_mode)}")
+    # lock file content is never truncated/written
+    sentinel_lock = lock_names_dir / mod._lock_name("sentinel.png")
+    sentinel_lock.write_bytes(b"SENTINEL-LOCK-CONTENT")
+    sentinel_lock.chmod(0o600)
+    rc_sl, so_sl, _ = run([f"--png={src_b}", f"--out-dir={lock_names_dir}", "--mode=raw", "--prefix=sentinel"])
+    if rc_sl != 0 or sentinel_lock.read_bytes() != b"SENTINEL-LOCK-CONTENT":
+        raise AssertionError(f"a lock file must never be truncated or written: rc={rc_sl} content={sentinel_lock.read_bytes()!r}")
+    # hard-linked lock file is refused untouched: the linked outside file must not be modified
+    hl_outside = tmp / "hardlink_lock_target.bin"
+    hl_outside.write_bytes(b"HARDLINK-TARGET-DO-NOT-TOUCH")
+    hl_dir = tmp / "hardlink_lock_dir"
+    hl_dir.mkdir()
+    hl_lock = hl_dir / mod._lock_name("cover.png")
+    os.link(hl_outside, hl_lock)
+    rc_hl, so_hl, _ = run([f"--png={src_a}", f"--out-dir={hl_dir}", "--mode=raw"])
+    r_hl = json.loads(so_hl.decode("ascii"))
+    if rc_hl != 1 or r_hl.get("ok") is not False or "hard-linked" not in str(r_hl.get("error", "")) or hl_outside.read_bytes() != b"HARDLINK-TARGET-DO-NOT-TOUCH":
+        raise AssertionError(f"a hard-linked lock file must be refused without touching the linked file: rc={rc_hl} {r_hl} outside={hl_outside.read_bytes()!r}")
+    if (hl_dir / "cover.png").exists():
+        raise AssertionError("a refused hard-linked lock must not create any output file")
+    # symlink lock file is refused untouched
+    sl_outside = tmp / "symlink_lock_target.bin"
+    sl_outside.write_bytes(b"SYMLINK-TARGET-DO-NOT-TOUCH")
+    sl_dir = tmp / "symlink_lock_dir"
+    sl_dir.mkdir()
+    os.symlink(sl_outside, sl_dir / mod._lock_name("cover.png"))
+    rc_sl2, so_sl2, _ = run([f"--png={src_a}", f"--out-dir={sl_dir}", "--mode=raw"])
+    r_sl2 = json.loads(so_sl2.decode("ascii"))
+    if rc_sl2 != 1 or r_sl2.get("ok") is not False or sl_outside.read_bytes() != b"SYMLINK-TARGET-DO-NOT-TOUCH":
+        raise AssertionError(f"a symlink lock file must be refused without following it: rc={rc_sl2} {r_sl2}")
+    if (sl_dir / "cover.png").exists():
+        raise AssertionError("a refused symlink lock must not create any output file")
+    # auto-rename cover-1 vs explicit --prefix=cover-1 interleaving: while an explicit cover-1 run holds its target lock,
+    # a plain cover run (where cover.png is already taken) must fail locked instead of writing over cover-1's group
+    if has_flock:
+        inter_dir = tmp / "interleave_lock"
+        inter_dir.mkdir()
+        run([f"--png={src_a}", f"--out-dir={inter_dir}", "--mode=raw"])
+        inter_ready = tmp / "interleave_ready"
+        inter_lock = inter_dir / mod._lock_name("cover-1.png")
+        holder2 = subprocess.Popen([sys.executable, "-c", holder_src, str(inter_lock), str(inter_ready)])
+        try:
+            import time as _time2
+            for _ in range(100):
+                if inter_ready.exists():
+                    break
+                _time2.sleep(0.05)
+            if not inter_ready.exists():
+                raise AssertionError("interleave lock holder did not start")
+            rc_i, so_i, _ = run([f"--png={src_b}", f"--out-dir={inter_dir}", "--mode=raw"])
+            r_i = json.loads(so_i.decode("ascii"))
+            if rc_i != 1 or r_i.get("ok") is not False or r_i.get("code") != "locked" or (inter_dir / "cover-1.png").exists():
+                raise AssertionError(f"a plain cover run that resolves to cover-1 must not interleave with a locked cover-1 target: rc={rc_i} {r_i}")
+        finally:
+            holder2.terminate()
+            try:
+                holder2.wait(timeout=5)
+            except Exception:
+                holder2.kill()
+            try:
+                inter_ready.unlink()
+            except OSError:
+                pass
+    # #10: a reserved placeholder replaced by another file right before the commit is refused (expected_owner mismatch)
+    po_dir = tmp / "placeholder_owner_unit"
+    po_dir.mkdir()
+    po_target = po_dir / "x.png"
+    owner = mod._reserve(po_target)
+    if owner is None:
+        raise AssertionError("test setup: placeholder reservation failed")
+    po_target.unlink()
+    po_target.write_bytes(b"OTHER-TASK-REPLACED-ME")
+    try:
+        mod.safe_save(Image.new("RGB", (8, 8), (1, 2, 3)), po_target, "PNG", expected_owner=owner)
+        raise AssertionError("safe_save must refuse to commit over a placeholder replaced by another file")
+    except ValueError as ex:
+        if "was replaced by another file" not in str(ex):
+            raise AssertionError(f"placeholder ownership failure must explain the takeover: {ex}")
+    if po_target.read_bytes() != b"OTHER-TASK-REPLACED-ME":
+        raise AssertionError("the other task's file at the placeholder path must survive the refused commit")
+    if [p.name for p in po_dir.iterdir() if p.name != "x.png"]:
+        raise AssertionError(f"a refused commit must not leave a temp file behind: {list(po_dir.iterdir())}")
+
     return {
         "outputNamesReservedNotOverwritten": True,
         "parallelRoundsIsolated": True,
@@ -3437,11 +3846,18 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
         "argparseErrorsStayJsonExit1": True,
         "emptyPrefixOverwriteLeavesOldFileUntouched": True,
         "lockNonContentionNotReportedAsLocked": True,
+        "perTargetLocksForFinalNames": True,
+        "lockFilesNeverWritten": True,
+        "hardLinkedLockRefused": True,
+        "symlinkLockRefused": True,
+        "autoRenameAndExplicitPrefixCannotInterleave": True,
+        "replacedPlaceholderCommitRefused": True,
     }
 
 
 def run_static_gate_text_check(skill_dir: Path) -> dict:
     sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    ct_text = (skill_dir / "scripts" / "cover_tools.py").read_text(encoding="utf-8")
     blocks = skill_js_blocks(skill_dir)
     joined = "\n".join(blocks)
     # the reply-container selector must be spelled identically wherever it is baselined or matched (backslashes stripped: the
@@ -3458,13 +3874,14 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("per-slice genId check in Stage 3", "genId changed while reading slices" in blocks[2]),
         ("Stage 3 unwrap never throws", "throw new Error" not in blocks[2]),
         ("structured slice error", "reading an image slice failed" in blocks[2]),
-        ("runner module isolation", "sys.path[:] = [p for p in sys.path if not _drop(p)]" in blocks[2] and "sys.modules.get('os')" in blocks[2]),
-        ("child PYTHONPATH sanitised", "_clean_path_entries" in blocks[2]),
-        ("runner drops entries resolving to the script dir", "_os.path.realpath(p) == _here" in blocks[2] and "_os.path.samefile(p, _here)" in blocks[2]),
+        ("runner isolation via -I on every invocation and the child interpreter", ' + " -I " + RUNNER_REL + " --init"' in blocks[2] and ' + " -I " + RUNNER_REL + " --run"' in blocks[2] and ' + " -I " + RUNNER_REL + " --cleanup"' in blocks[2] and 'cmd + " -I --version"' in blocks[2] and "[sys.executable, '-I', '-c', bootstrap" in blocks[2]),
+        ("no PYTHONPATH scrubbing leftover", "_clean_path_entries" not in blocks[2] and "sys.path[:] =" not in blocks[2]),
+        ("trusted user site added explicitly after isolated start-up", "def _add_trusted_user_site(here):" in blocks[2] and "site.getusersitepackages()" in blocks[2] and "_add_trusted_user_site(here)" in blocks[2]),
+        ("interpreter probe happens before any workspace write", blocks[2].index('probeInterpreter("python3")') < blocks[2].index('tools.write({ path: RUNNER_REL')),
         ("snapshot fallback uses the interactive filter", blocks[0].count('filter: "interactive"') >= 2),
         ("private temp dir", "tempfile.mkdtemp" in blocks[2]),
         ("cleanup mode", "--cleanup" in blocks[2]),
-        ("no -I isolation", "python3 -I" not in joined),
+        ("-I isolation documented and used", "-I" in blocks[2] and "-I --version" in blocks[2]),
         ("snapshot fallback matches 发送消息", "发送消息|发送|Send" in blocks[0]),
         ("single prompt read-back definition", blocks[0].count("const READ_PROMPT_EXPR") == 1),
         ("write expression reuses the shared read-back", "const read = () =>" not in blocks[0] and blocks[0].count("(${READ_PROMPT_EXPR}).ok") == 2),
@@ -3477,7 +3894,7 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("portrait-friendly size filter", "Math.max(i.naturalWidth || 0, i.naturalHeight || 0) >= 800" in blocks[1]),
         ("attribution signal", "AI\\\\s*generated|AI\\\\s*生成" in blocks[1]),
         ("element-identity baseline", "__geminiBaseImgs" in blocks[1] and "__geminiBaseImgs" in blocks[0]),
-        ("ownership probe before creating", 'mb("group_status")({ task: GROUP_TASK, autoCreate: false })' in blocks[0]),
+        ("ownership probe before creating", 'mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false })' in blocks[0]),
         ("blank tab in group guard", "open_blank_tab_in_group" in blocks[0]),
         ("runner --run cleans up when the config cannot be read", "runner --run failed before the decode started" in blocks[2]),
         ("cleanup verifies the owner marker", ".owner.json" in blocks[2] and "secrets.token_hex" in blocks[2] and "_trusted_rmtree" in blocks[2]),
@@ -3490,8 +3907,8 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("fallback: pre-click re-check before the ref click", blocks[0].count("FALLBACK_CHECK_EXPR") >= 4 and blocks[0].count("pre_click_recheck_failed") == 1),
         ("run residual surfaced to the caller", 'startsWith("residual: ")' in blocks[2]),
         ("cleanup reports an unreadable, non-object or tmpDir-less state file", "state file unreadable" in blocks[2] and "state file is not a JSON object" in blocks[2] and "state file has no tmpDir" in blocks[2]),
-        ("interpreter start judged by exit code; a residual is never overwritten", "code === 127" in blocks[2] and "code === 9009" in blocks[2] and 'startsWith("residual: ")' in blocks[2] and "residualText(msg)" in blocks[2] and "if (residualRun) { residuals.push(residualRun); lastCleanupError = residualRun; }" in blocks[2]),
-        ("unified template: every return carries referenceAttached/previewOk via ret", "const ret = (o) => ({ ...o, referenceAttached, previewOk });" in blocks[0] and blocks[0].count("return ret(") >= 50 and "let referenceAttached = false;" in blocks[0] and "let previewOk = HAS_REF ? false : null;" in blocks[0]),
+        ("interpreter start judged by exit code; a residual is never overwritten", "r.data.exitCode !== 127" in blocks[2] and "r.data.exitCode !== 9009" in blocks[2] and 'startsWith("residual: ")' in blocks[2] and "residualText(msg)" in blocks[2] and "if (residualRun) { residuals.push(residualRun); lastCleanupError = residualRun; }" in blocks[2]),
+        ("unified template: every return carries referenceAttached/previewOk/toolPrefix via ret", "const ret = (o) => ({ ...o, referenceAttached, previewOk, ...(TOOL_PREFIX ? { toolPrefix: TOOL_PREFIX } : {}) });" in blocks[0] and blocks[0].count("return ret(") >= 50 and "let referenceAttached = false;" in blocks[0] and "let previewOk = HAS_REF ? false : null;" in blocks[0]),
         ("reference edit mode skips group probe/navigation and requires tabId", "if (HAS_REF && !EXPLICIT_TAB_ID)" in blocks[0] and "if (HAS_REF) {" in blocks[0] and "if (!HAS_REF) await sleepInPage(1500);" in blocks[0]),
         ("origin after attach is its own stage", "origin_after_attach" in blocks[0] and 'stage: "origin"' not in blocks[0] and "const originStage = () => (referenceAttached ? \"origin_after_attach\" : \"origin\");" in blocks[0].replace(chr(92) + chr(34), chr(34))),
         ("reference preview proof requires explicit input-area semantics and rejects page roots", "__preUploadImgs" in blocks[0] and "PREVIEW_FINDER_FN_JS" in blocks[0] and "__geminiEditUploadInput" in blocks[0] and "__geminiEditThumb" in blocks[0] and "THUMB_RESP_SEL" not in blocks[0] and "text-input-field" in blocks[0] and "const isPageRoot = (n) =>" in blocks[0] and "n === document.body" in blocks[0] and "n === document.documentElement" in blocks[0] and "!containsReply(n)" in blocks[0] and "no_input_area" in blocks[0] and "preview_area" in blocks[0]),
@@ -3502,6 +3919,30 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("fallback and direct click share one bounded submit verify", blocks[0].count("SUBMIT_VERIFY_EXPR") >= 4 and blocks[0].count("expression: SUBMIT_VERIFY_EXPR") >= 2 and "FALLBACK_VERIFY_EXPR" not in blocks[0]),
         ("runner state and owner marker are created 0600; config and runner tightened best effort", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600" in blocks[2] and blocks[2].count("os.chmod(p3, 0o600)") == 2 and "os.open(state_path" in blocks[2]),
         ("stage 2 reply container walks parentElement ancestors with a stable root (an img matching respSel itself is not its own container)", "const respSel = " in blocks[1] and "const respChain = (el) =>" in blocks[1] and "el.parentElement" in blocks[1] and "const STABLE_SEL = " in blocks[1] and "const stableOf = (el) =>" in blocks[1] and "el.parentElement.closest(respSel)" not in blocks[1]),
+        ("#12 runtime tool binding: one mcode-browser prefix resolved from Object.keys(tools), fail-closed on zero/many", "Object.keys(tools || {})" in blocks[0] and "stage: \"tool_binding\"" in blocks[0] and "TOOL_PREFIXES.length !== 1" in blocks[0] and "const mb = (n) => (args) => tools[TOOL_PREFIX + n]" in blocks[0] and blocks[0].count("TOOL_PREFIX + n") == 1 and "toolPrefix: TOOL_PREFIX" in blocks[0]),
+        ("#12 stage 2/3 reuse the confirmed toolPrefix or resolve exactly one", "REQUESTED_TOOL_PREFIX" in blocks[1] and "REQUESTED_TOOL_PREFIX" in blocks[2] and blocks[1].count("toolPrefix: TOOL_PREFIX") >= 6 and blocks[2].count("tool_binding") >= 2),
+        ("#13 strict group header block parser (no fallback regex over other groups)", "const GROUP_HEADER_RE = /^Your MiniMax Code tab group" in blocks[0] and "groupId" in blocks[0] and "gmFallback" not in blocks[0] and "const gsBlocks = [];" in blocks[0] and "probeHasGroupHeader" in blocks[0]),
+        ("#14 per-run unique group task token for every default run", "const GROUP_RUN_TOKEN = Date.now().toString(36)" in blocks[0] and 'GROUP_RUN_TOKEN + " · " + GROUP_TASK' in blocks[0] and "const GROUP_PROBE_TASK = EXPLICIT_TAB_ID ? GROUP_TASK :" in blocks[0] and 'task: GROUP_PROBE_TASK' in blocks[0]),
+        ("#1 upload preparation refuses before attach: editor, explicit upload area, unsent draft/attachments", "code: 'editor_missing'" in blocks[0] and "code: 'upload_area'" in blocks[0] and "code: 'composer_not_empty'" in blocks[0] and 'stage: \"composer_not_empty\"' in blocks[0] and 'code === \"upload_area\"' in blocks[0].replace(chr(92) + chr(34), chr(34))),
+        ("#1 write refuses a non-empty draft without clearing it", "code: 'composer_not_empty', draftLen: norm0(raw0).length" in blocks[0] and "document.execCommand('selectAll'" in blocks[0]),
+        ("#2 preview identity token and unapproved-extra-attachment count", "data-gemini-ref-preview" in blocks[0] and "__geminiEditPreviewEl" in blocks[0] and "__geminiEditPreviewSrc" in blocks[0] and "__geminiExtraAttachments" in blocks[0] and 'stage: \"attachment_set\"' in blocks[0] and blocks[0].count("extraAttachments") >= 6),
+        ("#4/#15 attach refusal/unknown return fixed reason codes, never raw tool text", "const refusalReason = (t) =>" in blocks[0] and "const unknownReason = (t) =>" in blocks[0] and "reason: attachReason" in blocks[0] and "attachErr\"" not in blocks[0]),
+        ("#6/#7/#30 probe-first interpreter selection, dependency-only fallback, refusal terminal", 'const probe3 = await probeInterpreter("python3")' in blocks[2] and "stage: \"interpreter_probe\"" in blocks[2] and "probe3.declined" in blocks[2] and "initDenied" in blocks[2] and "dependencyFailure" in blocks[2] and "if (fallbackOk) {" in blocks[2]),
+        ("#16 baseline save checks origin and reports originStage", "if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, code: 'origin', origin: location.origin };" in blocks[0] and 'const originStage = () =>' in blocks[0] and blocks[0].count("originStage()") >= 4),
+        ("#17-20 draft check before goto with composer_check/composer_not_empty", "DRAFT_CHECK_EXPR" in blocks[0] and blocks[0].count("DRAFT_CHECK_EXPR") >= 2 and 'stage: \"composer_check\"' in blocks[0] and "composer_not_empty" in blocks[0] and blocks[0].count("composer_not_empty") >= 3),
+        ("#24 send refuses while generating before click and records pre-click generating state", "const generatingBefore =" in blocks[0] and "if (generatingBefore) return { ok: true, sent: false" in blocks[0] and "window.__geminiPreClickGenerating =" in blocks[0] and "const generating = generatingNow && !preGen;" in blocks[0]),
+        ("#25 send/fallback/verify tool calls wrapped so a thrown tool error becomes send_unknown", "const callTool = async (fn) =>" in blocks[0] and blocks[0].count("callTool(() =>") >= 8 and blocks[0].count("Call.caught") >= 6),
+        ("#26 submission confirmation stamps new stable replies; Stage 2 prefers stamped roots and fails closed on ambiguous replies", "data-gemini-gen-token" in blocks[0] and "data-gemini-gen-token" in blocks[1] and "stampedRoot" in blocks[1] and "code: 'ambiguous_replies'" in blocks[1] and 'stage: \"attribution_unverified\"' in blocks[1]),
+        ("#26 pre-click reply baseline recorded before both click paths and enforced in verify + stage 2", "window.__geminiPreClickStable = new Set" in blocks[0] and blocks[0].count("window.__geminiPreClickStable = new Set") >= 3 and "new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]); } catch (e)" in blocks[0] and "new Set([...document.querySelectorAll(stableSel)]); } catch (e)" in blocks[0] and "preClickStable.has(sr)" in blocks[0] and "preClickStable.has(el)" in blocks[0] and "window.__geminiPreClickStable instanceof Set" in blocks[1] and "preClickStable.has(sr)" in blocks[1] and "if (roots.size > 1)" in blocks[1] and "if (roots.size !== 1)" in blocks[1] and "code: 'attribution_unverified'" in blocks[1]),
+        ("#13/#P2-1 tab_open tab id from structured data or its own tabId line, never a loose scan", "openedTabId" in blocks[0] and "od.tabId" in blocks[0] and ".match(/tabId[\":\\s]+(\\d+)/)" not in blocks[0]),
+        ("#P2-3 failure details never echo raw browser tool text (outputs or thrown exceptions)", "group_status tool error (raw tool text withheld" in blocks[0] and "goto tool error (raw tool text withheld)" in blocks[0] and "snapshot tool error (raw tool text withheld)" in blocks[0] and "click tool error (raw tool text withheld)" in blocks[0] and "msg.slice(0, 400)" not in blocks[0] and "String(sndCall.caught)" not in blocks[0] and "String(verCall.caught)" not in blocks[0] and "String(chkCall.caught)" not in blocks[0] and "String(chk2Call.caught)" not in blocks[0] and "String(clickCall.caught)" not in blocks[0] and "String(verCall2.caught)" not in blocks[0] and "toolThrew: true" in blocks[0] and re.search(r"detail:\s*[^\n]*caught", blocks[0]) is None),
+        ("#P2-2 draft check attachment scope: same explicit input area as the edit-mode check (editor + image input), any src, never replies", "area.contains(i) && !inReply(i)" in blocks[0] and "i.src.startsWith('blob:')`" not in blocks[0] and blocks[0].count("const findArea = (inp)") >= 2 and "document.querySelectorAll('input[type=file]')" in blocks[0] and "dchk.code === \"area_missing\"" in blocks[0] and "the prompt input area could not be located" in blocks[0]),
+        ("#P2-A type-abort refreshes the pre-click reply baseline before returning (manual-send window narrowed)", "const refreshPreClickStable = async () =>" in blocks[0] and blocks[0].count("await refreshPreClickStable()") >= 2),
+        ("#P2-7 fallback checks snapshot/click binding availability before use", 'tools[TOOL_PREFIX + "snapshot"] !== "function"' in blocks[0] and 'tools[TOOL_PREFIX + "click"] !== "function"' in blocks[0]),
+        ("#27/#28 JS_DIALOG yields needs_human dialog without echoing the dialog text", "JS_DIALOG" in blocks[1] and 'code: \"dialog\"' in blocks[1] and "stage: \"needs_human\"" in blocks[1]),
+        ("#29 runner finally reports residual workspace-removal errors", "for p2 in _remove_workspace_files((state_path, cfg_path, os.path.abspath(__file__))):" in blocks[2] and "could not remove workspace file" in blocks[2]),
+        ("#3/#10 lock by final target name, lock file never written/truncated, placeholder inode re-checked before commit", "def _lock_name(target_name: str)" in ct_text and "unicodedata.normalize(\"NFC\", target_name).casefold()" in ct_text and "class _TargetLock" in ct_text and "st.st_nlink != 1" in ct_text and "was replaced by another file" in ct_text and "for name in sorted(set(target_names))" in ct_text and "os.O_TRUNC" not in ct_text and "flags = os.O_CREAT | os.O_RDWR" in ct_text and "os.unlink(self.path)" not in ct_text),
+        ("stage 1 template files are not interpolated into shell", "`--init-dir=`" in sk_text or "--init-dir=" in blocks[2]),
     ]
     missing = [name for name, ok in required if not ok]
     if missing:

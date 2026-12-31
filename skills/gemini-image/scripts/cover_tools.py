@@ -7,21 +7,26 @@ Usage:
 Prints one ASCII-only JSON object to stdout; exits 1 on failure (argument errors included).
 
 Output safety:
-  * Both the ordinary and the explicit-overwrite mode take the same exclusive lock on one
-    (output directory, prefix) output group for the whole run, so an overwrite run can never
-    take over a placeholder another run is still writing and no two runs of the same group
-    interleave. The lock is an OS file lock (released automatically if the process dies) kept
-    on a hidden 0600 file ".gemini-cover-<hash>.lock" in the target directory; the lock file
-    itself is never unlinked (unlinking a lock file another process already opened would let
-    two processes hold the same lock on different inodes). A second run of the same group in
-    the same directory fails with a JSON error (ok=false, code="locked") and writes nothing; only real lock
-     contention (EAGAIN/EWOULDBLOCK, or EACCES/EDEADLOCK on Windows) is reported as code="locked", any other
-     lock error (for example a filesystem that does not support flock) is reported as a plain failure.
+  * Every final resolved output name (including an auto-assigned "-N" suffix and the derived
+    JPG names) has its own exclusive OS lock. A run acquires the locks of all its final target
+    names (in sorted order) before reserving or replacing anything, so ordinary and
+    explicit-overwrite runs, auto-suffixed runs and runs with another prefix that resolves to
+    the same final name can never interleave or take over a placeholder another run is still
+    writing. Lock files are hidden 0600 files ".gemini-cover-<hash>.lock" in the target
+    directory, one per locked final file name, and are OS mutexes only: they are never
+    truncated, written or unlinked. A symlink, a non-regular file or a hard-linked lock file
+    (st_nlink != 1) is refused untouched. A run whose target lock is held by another process
+    fails with a JSON error (ok=false, code="locked") and writes nothing; only real lock
+    contention (EAGAIN/EWOULDBLOCK, or EACCES/EDEADLOCK on Windows) is reported as
+    code="locked", any other lock error (for example a filesystem that does not support
+    flock) is reported as a plain failure.
   * In the ordinary mode every planned output name is reserved exclusively (O_CREAT|O_EXCL)
     inside the target directory before anything is written. When a name is already taken the
     whole group is renamed with a "-N" suffix and the actual paths are returned in "files".
-    Each placeholder records its (st_dev, st_ino) from the open descriptor, and a release only
-    unlinks a placeholder whose inode is still this run's placeholder.
+    Each placeholder records its (st_dev, st_ino) from the open descriptor; a release only
+    unlinks a placeholder whose inode is still this run's placeholder, and the commit of a
+    reserved target re-checks the same (st_dev, st_ino) record right before it replaces the
+    placeholder — a placeholder another task replaced makes the run refuse to write over it.
   * Bytes are written to an exclusive temp file inside the target directory, handed to Pillow
     as a file object, then moved into place with os.replace, which never follows a symlink at
     the destination.
@@ -42,6 +47,7 @@ import os
 import stat
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 try:
@@ -98,31 +104,47 @@ def _reserve(path: Path):
     return (st.st_dev, st.st_ino)
 
 
-def _lock_name(prefix: str) -> str:
-    digest = hashlib.sha256(prefix.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+def _lock_name(target_name: str) -> str:
+    """Lock file name for one final output file name (the OS mutex key is the resolved target, never the input prefix).
+
+    Normalized to Unicode NFC and case-folded so on case-insensitive / normalizing filesystems (macOS APFS default) names
+    that address the same physical file (cover.png / Cover.png, or café vs cafe + combining acute) share one OS lock;
+    on case-sensitive filesystems this only serializes those variants.
+    """
+    normalized = unicodedata.normalize("NFC", target_name).casefold()
+    digest = hashlib.sha256(("cover-target:" + normalized).encode("utf-8", "surrogatepass")).hexdigest()[:12]
     return f".gemini-cover-{digest}.lock"
 
 
-class _GroupLock:
-    """Exclusive, non-blocking OS lock on one (output directory, prefix) output group.
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
-    Ordinary and explicit-overwrite runs take this same lock, so an overwrite run can never replace a placeholder
-    another run is still writing, and a plain run never races an overwrite. The OS releases the lock when the
-    process exits, so a crashed run leaves no stale lock. The lock file is deliberately never unlinked: another
-    process may already have opened it, and unlinking it would let two processes hold the "same" lock on different
-    inodes. The file is empty apart from a best-effort owner token and is excluded from all output-name planning.
+
+def _is_reparse(st) -> bool:
+    return bool(getattr(st, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+class _TargetLock:
+    """Exclusive, non-blocking OS lock on ONE final output file name.
+
+    The lock file is a pure OS mutex: it is opened without O_TRUNC and nothing is ever written to or truncated from
+    it, so pointing the lock path at a hard link can never modify the linked file. A symlink, a non-regular file, a
+    Windows reparse point or a hard-linked file (st_nlink != 1) is refused untouched; after locking, the path is
+    re-checked against the open descriptor so a file swapped in during the open is caught. The OS releases the lock
+    when the process exits. The lock file is never unlinked (another process may already hold the same inode).
     """
 
-    def __init__(self, out_dir: Path, prefix: str, token: str):
-        self.path = out_dir / _lock_name(prefix)
-        self.prefix = prefix
-        self.token = token
+    def __init__(self, out_dir: Path, target_name: str, prefix_label: str):
+        self.path = out_dir / _lock_name(target_name)
+        self.out_dir = out_dir
+        self.target_name = target_name
+        self.prefix_label = prefix_label
         self.fd = None
 
     def _locked_error(self, cause: OSError) -> ValueError:
         return ValueError(
             "another cover_tools run is writing this output group (directory "
-            + str(self.path.parent) + ", prefix " + repr(self.prefix) + "); nothing was written — retry after it finishes"
+            + str(self.out_dir) + ", prefix " + repr(self.prefix_label) + ", target " + repr(self.target_name)
+            + "); nothing was written — retry after it finishes"
         )
 
     def acquire(self) -> None:
@@ -136,6 +158,19 @@ class _GroupLock:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"refusing to use a non-regular output-group lock: {self.path}")
+            if _is_reparse(st):
+                raise ValueError(f"refusing to use a symlink / reparse-point output-group lock: {self.path}")
+            if st.st_nlink != 1:
+                raise ValueError(
+                    f"refusing to use a hard-linked output-group lock (link count {st.st_nlink}): {self.path}"
+                )
+            # The path must still name the very inode we opened: a file swapped in before the lock is not used.
+            try:
+                lst = os.lstat(self.path)
+            except OSError as e:
+                raise ValueError(f"cannot verify the output-group lock {self.path}: {e}") from e
+            if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISREG(lst.st_mode) or _is_reparse(lst):
+                raise ValueError(f"the output-group lock changed while it was being opened: {self.path}")
             try:
                 if fcntl is not None:
                     try:
@@ -158,11 +193,6 @@ class _GroupLock:
                 raise ValueError(f"cannot lock the output-group lock {self.path}: {e}") from e
             self.fd = fd
             ok = True
-            try:
-                os.ftruncate(fd, 0)
-                os.write(fd, json.dumps({"token": self.token, "pid": os.getpid()}).encode("ascii"))
-            except OSError:
-                pass
         finally:
             if not ok:
                 try:
@@ -170,7 +200,10 @@ class _GroupLock:
                         fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
                     pass
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def release(self) -> None:
         fd, self.fd = self.fd, None
@@ -188,6 +221,30 @@ class _GroupLock:
             os.close(fd)
         except OSError:
             pass
+
+
+def _acquire_locks(out_dir: Path, target_names: list[str], prefix_label: str) -> list["_TargetLock"]:
+    """Acquire one lock per final output file name, in sorted order; release all on any failure."""
+    locks: list[_TargetLock] = []
+    try:
+        for name in sorted(set(target_names)):
+            lk = _TargetLock(out_dir, name, prefix_label)
+            lk.acquire()
+            locks.append(lk)
+        return locks
+    except BaseException:
+        for lk in reversed(locks):
+            lk.release()
+        raise
+
+
+def _release_locks(locks: list["_TargetLock"]) -> None:
+    for lk in reversed(locks):
+        try:
+            lk.release()
+        except Exception:
+            pass
+    locks.clear()
 
 
 class _NameTaken(Exception):
@@ -219,11 +276,13 @@ def _release(owned) -> None:
 
 
 def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bool):
-    """Return ([(path, kind, reserved)], suffix) for a name group that is free (or explicitly overwritten).
+    """Return ([(path, kind, reserved, owner)], suffix, locks) for a name group free or explicitly overwritten.
 
-    Every target must be a direct child of the resolved out_dir: a prefix with path or drive semantics must never
-    escape the directory the caller chose. A group is reserved atomically: if any placeholder cannot be created, the
-    ones already created in this attempt are released before the next attempt (or before raising).
+    The locks of every FINAL resolved target name (including the "-N" suffix and the derived JPG names) are acquired
+    in sorted order before anything is reserved or replaced, and stay held until the run finishes. Every target must
+    be a direct child of the resolved out_dir: a prefix with path or drive semantics must never escape the directory
+    the caller chose. A group is reserved atomically: if any placeholder cannot be created, the ones already created
+    and the candidate locks are released before the next attempt (or before raising).
     """
 
     def names(k: int):
@@ -240,41 +299,57 @@ def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bo
         return p
 
     if overwrite:
-        targets = []
-        for name, kind in names(0):
-            p = checked(out_dir / name)
-            if os.path.lexists(p):
-                st = os.lstat(p)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    raise ValueError(f"refusing to overwrite a non-regular file: {p}")
-            targets.append((p, kind, False, None))
-        return targets, ""
+        group = names(0)
+        for name, _kind in group:
+            checked(out_dir / name)
+        locks = _acquire_locks(out_dir, [name for name, _kind in group], prefix)
+        try:
+            targets = []
+            for name, kind in group:
+                p = checked(out_dir / name)
+                if os.path.lexists(p):
+                    st = os.lstat(p)
+                    if stat.S_ISLNK(st.st_mode) or _is_reparse(st) or not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"refusing to overwrite a non-regular file: {p}")
+                targets.append((p, kind, False, None))
+            return targets, "", locks
+        except BaseException:
+            _release_locks(locks)
+            raise
 
     for k in range(0, 10000):
+        group = names(k)
+        for name, _kind in group:
+            checked(out_dir / name)
+        locks = _acquire_locks(out_dir, [name for name, _kind in group], prefix)
         reserved = []
         try:
-            for name, kind in names(k):
+            for name, kind in group:
                 p = checked(out_dir / name)
                 owner = _reserve(p)
                 if owner is None:
                     raise _NameTaken()
                 reserved.append((p, kind, True, owner))
-            return reserved, ("" if k == 0 else f"-{k}")
+            return reserved, ("" if k == 0 else f"-{k}"), locks
         except _NameTaken:
             _release([(p, owner) for p, _k, _r, owner in reserved if owner is not None])
+            _release_locks(locks)
         except BaseException:
             # An unexpected failure (OSError, a target escaping out_dir, ...) must not leave placeholders behind.
             _release([(p, owner) for p, _k, _r, owner in reserved if owner is not None])
+            _release_locks(locks)
             raise
     raise ValueError(f"could not reserve free output names in {out_dir}")
 
 
-def safe_save(im: Image.Image, target: Path, fmt: str, keep_mode: bool = False, **kw) -> None:
+def safe_save(im: Image.Image, target: Path, fmt: str, keep_mode: bool = False, expected_owner=None, **kw) -> None:
     """Write through an exclusive temp file in the target directory, then atomically replace.
 
     Permissions: a NEW file (including one that replaces this run's own 0-byte placeholder) stays 0600 — private, and never
     wider than any umask; only an explicit --overwrite of an existing file keeps that file's mode, so an overwrite can never
-    widen access.
+    widen access. For a reserved target, expected_owner is the (st_dev, st_ino) record of this run's placeholder: right
+    before the atomic replace the path must still be that very inode, otherwise the commit is refused and the temp file is
+    removed (another task replaced the placeholder in the meantime).
     """
     fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix="." + target.name + ".", suffix=".part")
     try:
@@ -287,6 +362,15 @@ def safe_save(im: Image.Image, target: Path, fmt: str, keep_mode: bool = False, 
                 os.chmod(tmp, stat.S_IMODE(os.lstat(target).st_mode))
             except OSError:
                 pass
+        if expected_owner is not None:
+            try:
+                cur = os.lstat(target)
+            except OSError as e:
+                raise ValueError(f"the reserved placeholder {target} disappeared before it could be committed: {e}") from e
+            if not stat.S_ISREG(cur.st_mode) or _is_reparse(cur) or (cur.st_dev, cur.st_ino) != tuple(expected_owner):
+                raise ValueError(
+                    f"the reserved placeholder {target} was replaced by another file; refusing to write over it"
+                )
         os.replace(tmp, target)
     except BaseException:
         try:
@@ -317,7 +401,7 @@ def main() -> int:
 
     reserved: list[tuple[Path, tuple]] = []
     pending: set[str] = set()
-    lock = None
+    locks: list[_TargetLock] = []
     try:
         if not math.isfinite(args.aspect) or not (0.2 <= args.aspect <= 10):
             raise ValueError("--aspect must be a finite number between 0.2 and 10")
@@ -360,24 +444,23 @@ def main() -> int:
                 raise ValueError(f"crop dimensions invalid for --aspect {args.aspect}: {crop.size}, h900={h900}, hbig={hbig}")
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        lock = _GroupLock(out_dir, prefix, os.urandom(8).hex())
-        lock.acquire()
-        targets, suffix = plan_targets(out_dir, prefix, args.mode, h900, args.overwrite)
+        targets, suffix, locks = plan_targets(out_dir, prefix, args.mode, h900, args.overwrite)
         reserved = [(p, owner) for p, _kind, is_reserved, owner in targets if is_reserved and owner is not None]
         pending = {str(p) for p, _k, is_reserved, _o in targets if is_reserved}
         written = []
-        for path, kind, is_reserved, _owner in targets:
+        for path, kind, is_reserved, owner in targets:
             keep_mode = not is_reserved
+            expected_owner = owner if is_reserved else None
             if kind == "png":
-                safe_save(im, path, "PNG", keep_mode=keep_mode)
+                safe_save(im, path, "PNG", keep_mode=keep_mode, expected_owner=expected_owner)
                 written.append({"file": str(path), "w": w, "h": h})
             elif kind == "jpg900":
-                safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", keep_mode=keep_mode, quality=92)
+                safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", keep_mode=keep_mode, expected_owner=expected_owner, quality=92)
                 written.append({"file": str(path), "w": 900, "h": h900})
             else:
                 wbig = 2400
                 hbig = max(1, round(wbig / args.aspect))
-                safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", keep_mode=keep_mode, quality=92)
+                safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", keep_mode=keep_mode, expected_owner=expected_owner, quality=92)
                 written.append({"file": str(path), "w": wbig, "h": hbig})
             # This file is complete: it is no longer a placeholder to release on a later failure.
             pending.discard(str(path))
@@ -409,8 +492,7 @@ def main() -> int:
         print(json.dumps(out, ensure_ascii=True))
         return 1
     finally:
-        if lock is not None:
-            lock.release()
+        _release_locks(locks)
 
 
 if __name__ == "__main__":
