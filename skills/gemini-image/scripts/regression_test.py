@@ -1203,6 +1203,14 @@ async function runScenario(cfg) {
           cards.push(mkCardEl('attachment-name', card));
           if (cfg.previewCardShape === 'withRemove') cards.push(mkCardEl('file-chip-remove', card));
         }
+        if (cfg.previewCardNestedThumb) {
+          const card = mkCardEl('attachment-card', composerArea, (x) => x === __pv);
+          const thumb = mkCardEl('attachment-thumb', card, (x) => x === card || x === thumb || x === __pv);
+          thumb.querySelector = (sel) => (/img|input\[type=file\]/.test(String(sel || '')) ? { tagName: 'IMG' } : null);
+          card.contains = (x) => x === card || x === thumb || x === __pv;
+          __pv.parentElement = card;
+          cards.push(card, thumb);
+        }
         if (cfg.outerSiblingCard) {
           const outer = mkCardEl('attachment-list', composerArea, null);
           const innerCard = mkCardEl('attachment-card', outer, (x) => x === __pv);
@@ -1356,6 +1364,7 @@ async function runScenario(cfg) {
     smallExtraBeforeSend: await runScenario({ originOkAtUnhide: true, smallExtraBeforeSend: true }),
     previewCardNestedOnly: await runScenario({ originOkAtUnhide: true, previewCardShape: 'nestedOnly' }),
     previewCardWithRemove: await runScenario({ originOkAtUnhide: true, previewCardShape: 'withRemove' }),
+    previewCardNestedThumb: await runScenario({ originOkAtUnhide: true, previewCardNestedThumb: true }),
     outerSiblingCard: await runScenario({ originOkAtUnhide: true, outerSiblingCard: true }),
     outerSiblingCardDirect: await runScenario({ originOkAtUnhide: true, outerSiblingCardDirect: true }),
   }));
@@ -3009,7 +3018,7 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
         if (rr.get("stage") != "attachment_set" or rr.get("ok") is not False or rr.get("referenceAttached") is not True
                 or (rr.get("extraAttachments") or 0) < 1 or item["state"]["sendClicks"] or item["state"]["clicks"]):
             raise AssertionError(f"P1-F2: an unapproved extra attachment added after the preview ({key}) must stop at attachment_set without clicking send: {item}")
-    for key in ("previewCardNestedOnly", "previewCardWithRemove"):
+    for key in ("previewCardNestedOnly", "previewCardWithRemove", "previewCardNestedThumb"):
         item = out[key]
         rr = item["result"]
         if (rr.get("ok") is not True or rr.get("submitted") is not True or rr.get("stage") is not None
