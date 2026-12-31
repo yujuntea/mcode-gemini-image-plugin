@@ -269,6 +269,10 @@ def _release(owned) -> None:
             continue
         if (st.st_dev, st.st_ino) != owner:
             continue
+        # #14: only an EMPTY, singly-linked placeholder may be released. Content another program wrote into the
+        # placeholder (or a file it hard-linked elsewhere) is never deleted.
+        if st.st_size != 0 or st.st_nlink != 1:
+            continue
         try:
             os.unlink(p)
         except OSError:
@@ -371,6 +375,12 @@ def safe_save(im: Image.Image, target: Path, fmt: str, keep_mode: bool = False, 
                 raise ValueError(
                     f"the reserved placeholder {target} was replaced by another file; refusing to write over it"
                 )
+            # #14: inode identity alone is not enough — a different program may have written into our placeholder or
+            # hard-linked it. Refuse the commit instead of overwriting (or later deleting) that content.
+            if cur.st_size != 0:
+                raise ValueError(f"the reserved placeholder {target} is no longer empty; refusing to overwrite another program's content")
+            if cur.st_nlink != 1:
+                raise ValueError(f"the reserved placeholder {target} has {cur.st_nlink} hard links; refusing to write over it")
         os.replace(tmp, target)
     except BaseException:
         try:
@@ -402,6 +412,8 @@ def main() -> int:
     reserved: list[tuple[Path, tuple]] = []
     pending: set[str] = set()
     locks: list[_TargetLock] = []
+    written = []
+    suffix = None
     try:
         if not math.isfinite(args.aspect) or not (0.2 <= args.aspect <= 10):
             raise ValueError("--aspect must be a finite number between 0.2 and 10")
@@ -447,7 +459,6 @@ def main() -> int:
         targets, suffix, locks = plan_targets(out_dir, prefix, args.mode, h900, args.overwrite)
         reserved = [(p, owner) for p, _kind, is_reserved, owner in targets if is_reserved and owner is not None]
         pending = {str(p) for p, _k, is_reserved, _o in targets if is_reserved}
-        written = []
         for path, kind, is_reserved, owner in targets:
             keep_mode = not is_reserved
             expected_owner = owner if is_reserved else None
@@ -487,6 +498,15 @@ def main() -> int:
         if not isinstance(e, Exception):
             raise
         out = {"ok": False, "error": str(e)}
+        # #15: keep the committed file paths, the suffix actually used and an explicit partial marker on failure so
+        # the caller can report a partially written group instead of losing which files exist.
+        if written:
+            out["files"] = written
+            out["partial"] = True
+        else:
+            out["partial"] = False
+        out["nameSuffix"] = suffix
+        out["overwrite"] = bool(args.overwrite)
         if "another cover_tools run is writing this output group" in str(e):
             out["code"] = "locked"
         print(json.dumps(out, ensure_ascii=True))

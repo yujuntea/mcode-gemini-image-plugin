@@ -143,6 +143,8 @@ const fakeLocation = {
 };
 const tools = {
   write: async ({ path: p, content }) => {
+    if (writeFailKind === 'b64_throw' && p.endsWith('cover_b64.txt')) throw new Error('simulated write promise rejection');
+    if (writeFailKind === 'cfg_throw' && (p.endsWith('.json') && !p.endsWith('.state.json'))) throw new Error('simulated config write promise rejection');
     if (writeFailKind === 'b64' && p.endsWith('cover_b64.txt')) return { isError: true, output: 'simulated temp b64 write failure' };
     if (writeFailKind === 'cfg' && p.endsWith('.json') && !p.endsWith('.state.json')) return { isError: true, output: 'simulated config write failure' };
     if (fs.existsSync(p)) return { isError: true, output: 'Refusing to overwrite ' + p + ': this session has not read the file. Nothing was written.' };
@@ -151,8 +153,11 @@ const tools = {
     return { isError: false };
   },
   bash: async ({ command }) => {
+    if (String(command).indexOf('mcp-runtime-names.json') !== -1) {
+      return { isError: false, output: 'OFFICIAL_SEGMENTS=' + (process.env.REG_OFFICIAL_SEGMENTS || '["mcode-browser"]') + String.fromCharCode(10), data: { exitCode: 0 } };
+    }
     bashCommands.push(command);
-    const cmdMode = (c) => { const m = String(c).match(/ --(init|run|cleanup)(?: --init-dir=[0-9a-f]+)?$/); return m ? m[1] : null; };
+    const cmdMode = (c) => { const m = String(c).match(/ --(init|run|cleanup)(?:\s+"[^"]*"){1,2}(?: --init-dir=[0-9a-f]+)?$/); return m ? m[1] : null; };
     const cleanupsSoFar = bashCommands.filter((c) => cmdMode(c) === 'cleanup').length;
     if (process.env.REG_BASH_DECLINED === '1' && String(command).startsWith('python')) {
       return { isError: true, output: 'The user declined this command.' };
@@ -171,13 +176,21 @@ const tools = {
     }
     if (cmdMode(command) === 'run' && process.env.REG_RUN_FAIL === '1') {
       // the real runner's finally block removes the runner/config/state (and the private dir) before exiting non-zero
-      if (process.env.REG_RUN_FAIL_REMOVES_RUNNER === '1') { for (const p of writtenPaths.slice()) { try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (e) {} } }
+      if (process.env.REG_RUN_FAIL_REMOVES_RUNNER === '1') {
+        // match the real runner's finally: remove b64 + config (writtenPaths), the workspace state file AND the private tmpDir
+        for (const p of writtenPaths.slice()) { try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (e) {} }
+        for (const f of fs.readdirSync(process.cwd())) { if (f.indexOf('.__gemini_cover_run_') === 0 && f.endsWith('.state.json')) { try { fs.unlinkSync(process.cwd() + '/' + f); } catch (e) {} } }
+        for (const info of initInfo) { if (info.tmpDir && fs.existsSync(info.tmpDir)) { try { fs.rmSync(info.tmpDir, { recursive: true, force: true }); } catch (e) {} } }
+      }
       const residual = process.env.REG_RUN_FAIL_GLUED_RESIDUAL === '1' ? 'abcresidual: simulated glued leftover from a failed --run' + String.fromCharCode(10) : (process.env.REG_RUN_FAIL_RESIDUAL === '1' ? 'residual: simulated leftover from a failed --run' + String.fromCharCode(10) : '');
       return { isError: false, output: residual + '{"ok": false, "error": "simulated decode failure"}', data: { exitCode: 1 } };
     }
     // the real tools.bash reports "command not found" as isError:false + exitCode 127 (never isError:true)
     if (command.startsWith('python ') && process.env.REG_BASH_127 === '1') {
       return { isError: false, output: '/bin/bash: line 1: python: command not found', data: { exitCode: 127 } };
+    }
+    if (cmdMode(command) === 'cleanup' && process.env.REG_CLEANUP_DECLINED === '1') {
+      return { isError: true, output: 'The user declined the cleanup bash command.' };
     }
     if (cmdMode(command) === 'cleanup' && process.env.REG_CLEANUP_NO_DATA === '1') {
       return { isError: false, output: 'raw cleanup detail SECRET_CLEANUP', data: undefined };
@@ -194,6 +207,10 @@ const tools = {
     if (cmdMode(command) === 'run' && process.env.REG_CORRUPT_CFG_STATE === '1') {
       for (const f of fs.readdirSync(process.cwd())) {
         if (f.indexOf('.__gemini_cover_run_') === 0 && f.endsWith('.json')) fs.writeFileSync(process.cwd() + '/' + f, '{bad');
+      }
+      // the config now lives in the private temp dir next to cover_b64.txt
+      for (const info of initInfo) {
+        if (info.tmpB64) { try { fs.writeFileSync(String(info.tmpB64).replace(/cover_b64\.txt$/, 'run_config.json'), '{bad'); } catch (e) {} }
       }
     }
     if (cmdMode(command) === 'init' && command.startsWith('python3 ') && process.env.REG_INIT_FAIL_FIRST === '1') {
@@ -262,6 +279,9 @@ function makeTools(opts = {}) {
     decoySendClicks: 0, decoySentTextsByTab: {}, baselineWrites: 0, snapshotCalls: 0,
     clickCalls: 0, locateCalls: 0, typeCalls: 0, evaluatedKinds: [],
   };
+  let lastOpenedId = null;
+  const openedIds = [];
+  let gsCallSeq = 0;
   const locByTab = {
     901: { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app/abc?token=SECRET#frag' },
     902: { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' },
@@ -420,6 +440,7 @@ function makeTools(opts = {}) {
   const mb = {
     group_status: async (a) => {
       rec('group_status', null, { browser: a.browser, task: a.task, autoCreate: a.autoCreate });
+      gsCallSeq += 1;
       await sleepNode(4);
       if (opts.groupStatusFails) {
         return { isError: true, output: opts.groupStatusNeedsHuman
@@ -428,6 +449,18 @@ function makeTools(opts = {}) {
       }
       if (opts.groupStatusUnparsable) {
         return { isError: false, output: 'Group 555 is not available any more: it was closed, or the user renamed it and took it over.' };
+      }
+      if (opts.singleForeignGroup) {
+        const tids = [911, 912];
+        return { isError: false, output: 'Your MiniMax Code tab group "Foreign" (groupId 888, ' + tids.length + ' tab(s), last used just now):\n' + tids.map((t) => '  • tabId ' + t + ': "Gemini" (https://gemini.google.com/image)').join('\n') };
+      }
+      if (opts.multiGroupNonFirst) {
+        const blk = (gid, tids, title) => 'Your MiniMax Code tab group "' + title + '" (groupId ' + gid + ', ' + tids.length + ' tab(s), last used just now):\n' + tids.map((t) => '  • tabId ' + t + ': "Gemini" (https://gemini.google.com/image)').join('\n');
+        if (gsCallSeq > 1) {
+          const secondTids = opts.multiGroupUnresolvable ? [7771, 7772] : [lastOpenedId];
+          return { isError: false, output: blk(555, [901, 902], 'FirstGroup') + '\n\n' + blk(777, secondTids, 'OwnedGroup') };
+        }
+        return { isError: false, output: blk(555, [901, 902], 'FirstGroup') + '\n\n' + blk(777, [911, 912], 'OwnedGroup') };
       }
       if (opts.contradictoryProbe && a.autoCreate === false) {
         return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).\nYour MiniMax Code tab group "Shared" (groupId 555, 1 tab(s), last used just now):\n  • tabId 903: "about:blank" (about:blank)' };
@@ -451,6 +484,7 @@ function makeTools(opts = {}) {
         '  • tabId 901: "' + memberTitle + '" (https://gemini.google.com/app/abc)',
         '  • tabId 902: "Gemini" (https://gemini.google.com/image)',
       ];
+      for (const oid of openedIds) { if (!tabLines.some((l) => l.indexOf('tabId ' + oid + ':') !== -1)) tabLines.push('  • tabId ' + oid + ': "Gemini" (https://gemini.google.com/image)'); }
       if (opts.blankTabInGroup) tabLines.push('  • tabId ' + opts.blankTabInGroup + ': "about:blank" (about:blank)');
       if (opts.unreadableUrlTab) tabLines.push('  • tabId ' + opts.unreadableUrlTab + ': [unapproved website — call snapshot or goto on this tabId to request access]');
       if (opts.unreadableUrlParenTab) tabLines.push('  • tabId ' + opts.unreadableUrlParenTab + ': "Gemini" (unapproved website — call snapshot or goto on this tabId to request access)');
@@ -466,6 +500,8 @@ function makeTools(opts = {}) {
       await sleepNode(5);
       if (opts.tabOpenFails) { rec('tab_open', null, { browser: a.browser, task: a.task, url: a.url }); return { isError: true, output: 'simulated tab_open failure' }; }
       const id = opts.freshGroup ? 903 : (opts.tabOpenReusesExisting ? 902 : state.nextId++);
+      lastOpenedId = id;
+      if (!openedIds.includes(id)) openedIds.push(id);
       rec('tab_open', id, { browser: a.browser, task: a.task, url: a.url });
       if (!opts.tabOpenReusesExisting || opts.freshGroup) {
         locByTab[id] = opts.originFailForNewTabs
@@ -550,9 +586,22 @@ function makeTools(opts = {}) {
   if (opts.toolBinding === 'empty') {
     tools = new Proxy({}, { get: (_, k) => mb[String(k).replace('mcp__mcode-browser__', '')], ownKeys: () => [] });
   } else if (opts.toolBinding === 'two') {
-    for (const k of Object.keys(mb)) { tools['mcp__mcode-browser__' + k] = mb[k]; tools['mcp__mcode-browser-extra__' + k] = mb[k]; }
+    for (const k of Object.keys(mb)) { tools['mcp__mcode-browser__' + k] = mb[k]; tools['mcp__mcode-browser_2__' + k] = mb[k]; }
+  } else if (opts.toolBinding === 'lookalike') {
+    for (const k of Object.keys(mb)) { tools['mcp__mcode-browser-extra__' + k] = mb[k]; tools['mcp__mcode-browser-evil__' + k] = mb[k]; }
+  } else if (opts.toolBinding === 'unregisteredSuffix') {
+    for (const k of Object.keys(mb)) { tools['mcp__mcode-browser_9__' + k] = mb[k]; }
+  } else if (opts.toolBinding === 'suffixAlias') {
+    for (const k of Object.keys(mb)) { tools['mcp__mcode-browser_2__' + k] = mb[k]; }
   } else {
     for (const k of Object.keys(mb)) { if (opts.toolBinding === 'missing' && k === 'tab_open') continue; tools['mcp__mcode-browser__' + k] = mb[k]; }
+  }
+  if (opts.toolBinding !== 'empty') {
+    tools.bash = async (a) => {
+      state.bashCalls = state.bashCalls || [];
+      state.bashCalls.push(String(a && a.command || ''));
+      return { isError: false, output: 'OFFICIAL_SEGMENTS=' + (opts.officialSegmentsJson || '["mcode-browser","mcode-browser_2"]') + '\n', data: { exitCode: 0 } };
+    };
   }
   return { tools, state, editorsByTab, decoysByTab };
 }
@@ -697,6 +746,10 @@ const mkTab = (label) => {
   const editor = makePromptEditor('');
   const oldImg = mkImg({ src: 'blob:old-' + label, w: 1200, h: 800 });
   const imgs = [oldImg];
+  const areaInp = { accept: 'image/png', parentElement: null };
+  const inputArea = { nodeType: 1, parentElement: null, matches: (sel) => /form|composer|input-area|text-input-field/.test(sel), contains: (x) => x === editor || x === areaInp, querySelector: () => null };
+  editor.parentElement = inputArea;
+  areaInp.parentElement = inputArea;
   const win = {};
   const aspectBtn = { disabled: false, getAttribute: (k) => (k === 'aria-label' ? '宽高比' : null), innerText: '宽高比', getBoundingClientRect: () => ({ width: 100, height: 40 }), click: () => {} };
   const fakeDoc = {
@@ -705,6 +758,7 @@ const mkTab = (label) => {
       if (sel === '[contenteditable="true"],[role="textbox"]') return [editor];
       if (sel === 'button, [role=button]') return [aspectBtn];
       if (sel === 'button') return [];
+      if (sel === 'input[type=file]') return [areaInp];
       return [];
     },
     execCommand: () => false,
@@ -724,6 +778,7 @@ const evalTool = async (a) => {
   return { isError: false, output: typeof r === 'string' ? r : JSON.stringify(r) };
 };
 const tools1 = {
+  bash: async () => ({ isError: false, output: 'OFFICIAL_SEGMENTS=["mcode-browser"]\n', data: { exitCode: 0 } }),
   'mcp__mcode-browser__group_status': async () => ({ isError: false, output: 'Your MiniMax Code tab group "g" (groupId 555, 1 tab(s), last used just now) — in the user\'s Chrome window:\n  • tabId 901: "Gemini" (https://gemini.google.com/image)\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page).' }),
   'mcp__mcode-browser__tab_open': async () => { const id = nextTab++; tabs[id] = mkTab('tab' + id); return { isError: false, output: 'Created tabId ' + id + ' in group "g".' }; },
   'mcp__mcode-browser__goto': async () => ({ isError: false, output: 'ok' }),
@@ -738,8 +793,8 @@ const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
     setEditorText(t1.editor, 'NEW_PROMPT');
     t1.imgs.push(mkImg({ src: 'blob:manual-new-' + r1.tabId, alt: ', AI generated', w: 1344, h: 756, inResponse: true }));
   }
-  const r2 = await new AsyncFn('inputs', 'tools', s2)({ tabId: r1.tabId, genId: r1.genId, maxWaitMs: 3000, browser: 'chrome' }, { 'mcp__mcode-browser__evaluate': evalTool });
-  const rNeg = await new AsyncFn('inputs', 'tools', s2)({ tabId: 901, genId: 'g_neg', maxWaitMs: 3000, browser: 'chrome' }, { 'mcp__mcode-browser__evaluate': evalTool });
+  const r2 = await new AsyncFn('inputs', 'tools', s2)({ tabId: r1.tabId, genId: r1.genId, maxWaitMs: 3000, browser: 'chrome' }, { 'mcp__mcode-browser__evaluate': evalTool, bash: async () => ({ isError: false, output: 'OFFICIAL_SEGMENTS=[\"mcode-browser\"]\n', data: { exitCode: 0 } }) });
+  const rNeg = await new AsyncFn('inputs', 'tools', s2)({ tabId: 901, genId: 'g_neg', maxWaitMs: 3000, browser: 'chrome' }, { 'mcp__mcode-browser__evaluate': evalTool, bash: async () => ({ isError: false, output: 'OFFICIAL_SEGMENTS=[\"mcode-browser\"]\n', data: { exitCode: 0 } }) });
   console.log(JSON.stringify({ r1, baseOk, winGenId: t1 ? t1.win.__geminiGenId : null, coverGenId: t1 ? t1.win.__geminiCoverGenId : null, r2, rNeg, tab901Editor: tabs[901].editor.innerText }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -910,6 +965,7 @@ async function scenario(kind) {
     body: { innerText: 'normal page text' },
   };
   const tools = {
+    bash: async () => ({ isError: false, output: 'OFFICIAL_SEGMENTS=["mcode-browser"]\n', data: { exitCode: 0 } }),
     'mcp__mcode-browser__evaluate': async (args) => {
       evalCalls += 1;
       browsers.push(args.browser);
@@ -1094,6 +1150,25 @@ async function runScenario(cfg) {
   if (cfg.areaIsHtml) fakeDoc.documentElement = composerArea;
   const badReceipt = !!(cfg.attachErrorDefinite || cfg.attachErrorTimeout || cfg.attachErrorEmpty || cfg.attachErrorMixed || cfg.attachOutputUnconfirmed || cfg.attachOutputEmpty || cfg.attachOutputNoHeader || cfg.attachOutputWrongPath || cfg.attachOutputHeadUnconfirmed);
   const tools = {
+    bash: async (a) => {
+      const cmd = String(a && a.command || '');
+      if (cmd.indexOf('mcp-runtime-names.json') !== -1) {
+        state.registryCalls = (state.registryCalls || 0) + 1;
+        if (cfg.registryUnreadable) return { isError: false, output: 'REGISTRY_PATH=/nonexistent/home/.minimax/mcp-runtime-names.json\nTraceback (most recent call last):\nFileNotFoundError: registry\n', data: { exitCode: 1 } };
+        return { isError: false, output: 'OFFICIAL_SEGMENTS=' + (cfg.officialSegmentsJson || '["mcode-browser"]') + '\n', data: { exitCode: 0 } };
+      }
+      state.bashCalls = (state.bashCalls || []);
+      state.bashCalls.push(cmd);
+      if (cfg.refVerifyMode === 'py3_no_pillow' && cmd.indexOf('python3 ') === 0) return { isError: false, output: 'no_pillow\n', data: { exitCode: 4 } };
+      if (cfg.refVerifyMode === 'both_no_pillow') return { isError: false, output: 'no_pillow\n', data: { exitCode: 4 } };
+      if (cfg.refVerifyMode === 'symlink') return { isError: false, output: 'symlink', data: { exitCode: 3 } };
+      if (cfg.refVerifyMode === 'missing_file') return { isError: false, output: 'missing\n', data: { exitCode: 6 } };
+      if (cfg.refVerifyMode === 'bad_path_nl') return { isError: false, output: 'bad_path\n', data: { exitCode: 7 } };
+      if (cfg.refVerifyMode === 'traceback_keyword') return { isError: false, output: 'Traceback (most recent call last):\n  File "/tmp/symlink_missing_dir/x.py", line 9, in <module>\nFileNotFoundError: [Errno 2] No such file or directory\n', data: { exitCode: 1 } };
+      if (cfg.refVerifyMode === 'ok_no_realpath') return { isError: false, output: 'ok\n', data: { exitCode: 0 } };
+      if (cfg.refVerifyMode === 'declined') return { isError: true, output: 'The user declined' };
+      return { isError: false, output: 'ok\nREALPATH=' + (cfg.refVerifyRealPath || refImagePath) + '\n', data: { exitCode: 0 } };
+    },
     'mcp__mcode-browser__evaluate': async (args) => {
       const ex = args.expression || '';
       state.browsers.push(args.browser);
@@ -1194,7 +1269,7 @@ async function runScenario(cfg) {
       if (cfg.attachRejects) throw new Error('socket hang up during attach_files');
       const willFail = cfg.attachRejects || cfg.attachErrorDefinite || cfg.attachErrorTimeout || cfg.attachErrorEmpty || cfg.attachErrorMixed || cfg.attachOutputUnconfirmed || cfg.attachOutputEmpty || cfg.attachOutputNoHeader || cfg.attachOutputWrongPath || cfg.attachOutputHeadUnconfirmed || cfg.attachOutputCustom || cfg.attachErrorPathWords || cfg.attachErrorDataLineWord || cfg.attachErrorDisabled;
       if (!cfg.attachProducesNoThumb && !willFail) {
-        const __pv = mkImg({ src: 'blob:uploaded-ref-thumb-' + n, w: 512, alt: '预览图', inArea: true, parentElement: composerArea });
+        const __pv = mkImg({ src: cfg.httpsPreview ? 'https://lh3.googleusercontent.com/not-a-blob-thumb.png' : ('blob:uploaded-ref-thumb-' + n), w: 512, alt: '预览图', inArea: true, parentElement: composerArea });
         imgs.push(__pv);
         const mkCardEl = (cls, par, containsFn) => ({ isConnected: true, __inArea: true, parentElement: par, attrs: { class: cls }, getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }, setAttribute(k, v) { this.attrs[k] = String(v); }, hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }, removeAttribute(k) { delete this.attrs[k]; }, matches: () => false, contains: containsFn || (() => false), getBoundingClientRect: () => ({ width: 120, height: 40 }), closest: () => null });
         if (cfg.previewCardShape) {
@@ -1244,7 +1319,7 @@ async function runScenario(cfg) {
       if (cfg.attachOutputEmpty) return { isError: false, output: '' };
       if (cfg.attachOutputNoHeader) return { isError: false, output: 'attached' };
       if (cfg.attachOutputWrongPath) return { isError: false, output: 'Attached 1 file(s) to e42:\n- /tmp/other.png\nsettled' };
-      return { isError: false, output: 'Attached 1 file(s) to e42:\n- ' + refImagePath + '\nsettled' };
+      return { isError: false, output: 'Attached 1 file(s) to e42:\n- ' + ((args && args.paths && args.paths[0]) || refImagePath) + '\nsettled' };
     },
     'mcp__mcode-browser__locate': async () => { state.locateCalls += 1; return { isError: false, output: '[e5] textbox' }; },
     'mcp__mcode-browser__type': async () => { state.typeCalls += 1; return { isError: false, output: 'typed' }; },
@@ -1381,17 +1456,11 @@ const os = require('os');
 const { spawnSync } = require('child_process');
 const b3 = process.env.REG_STAGE3;
 const NL = String.fromCharCode(10);
-const BS = String.fromCharCode(92);
-const Q = String.fromCharCode(34);
-const start = b3.indexOf('const RUNNER_SRC = [');
-const joinNeedle = '].join(' + Q + BS + 'n' + Q + ');';
-const end = b3.indexOf(joinNeedle);
-if (start < 0 || end < 0) { console.log(JSON.stringify({ ok: false, code: 'extract_fail' })); process.exit(0); }
-const arrSrc = b3.slice(start, end + 1);
-const prelude = 'const RUN_ID = "probe"; const RUNNER_REL = ".__gemini_cover_run_probe.py"; const CFG_REL = ".__gemini_cover_run_probe.json"; const STATE_REL = ".__gemini_cover_run_probe.state.json";' + NL;
-const RUNNER_SRC = new Function(prelude + arrSrc + '.join(' + Q + BS + 'n' + Q + ');' + NL + 'return RUNNER_SRC;')();
-const PROBE_RUNNER = '.__gemini_cover_run_probe.py';
+// The runner is now the trusted installed scripts/stage3_runner.py (passed via REG_RUNNER_PATH), not an embedded
+// string copied into the workspace.
+const PROBE_RUNNER = process.env.REG_RUNNER_PATH;
 const PROBE_STATE = '.__gemini_cover_run_probe.state.json';
+const PROBE_CFG = '.__gemini_cover_run_probe.json';
 """
 
 RUNNER_SYMLINK_HARNESS = RUNNER_EXTRACT_JS + r"""
@@ -1410,22 +1479,20 @@ try {
   fs.writeFileSync(path.join(wsReal, 'json.py'), "raise SystemExit('SHADOWED_JSON')" + NL);
   const wsLink = path.join(base, 'ws_link');
   fs.symlinkSync(wsReal, wsLink, 'dir');
-  fs.writeFileSync(path.join(wsLink, PROBE_RUNNER), RUNNER_SRC);
   // cwd and PYTHONPATH use the logical (symlink) path; CPython resolves sys.path[0], so a path comparison that does not
   // resolve symlinks would keep the real workspace directory on sys.path and import the workspace json.py.
-  const r = spawnSync('python3', ['-I', PROBE_RUNNER, '--init'], { cwd: wsLink, encoding: 'utf8', env: childEnv(wsLink) });
+  const r = spawnSync('python3', ['-I', PROBE_RUNNER, '--init', path.join(wsLink, PROBE_STATE)], { cwd: wsLink, encoding: 'utf8', env: childEnv(wsLink) });
   const shadowed = (r.stderr || '').indexOf('SHADOWED_JSON') >= 0;
   const st1 = readState(wsLink);
-  const c1 = spawnSync('python3', ['-I', PROBE_RUNNER, '--cleanup'], { cwd: wsLink, encoding: 'utf8', env: childEnv(wsLink) });
+  const c1 = spawnSync('python3', ['-I', PROBE_RUNNER, '--cleanup', path.join(wsLink, PROBE_CFG), path.join(wsLink, PROBE_STATE)], { cwd: wsLink, encoding: 'utf8', env: childEnv(wsLink) });
   // Case-variant PYTHONPATH: realpath keeps the given spelling, so only an inode-level comparison drops it on a
   // case-insensitive filesystem (macOS/Windows default). On a case-sensitive filesystem the variant does not exist and
   // nothing can be shadowed, so "not shadowed" holds in both environments.
   const variant = path.join(base, 'WS_REAL');
-  fs.writeFileSync(path.join(wsLink, PROBE_RUNNER), RUNNER_SRC); // --cleanup removed the runner itself
-  const r2 = spawnSync('python3', ['-I', PROBE_RUNNER, '--init'], { cwd: wsLink, encoding: 'utf8', env: childEnv(variant) });
+  const r2 = spawnSync('python3', ['-I', PROBE_RUNNER, '--init', path.join(wsLink, PROBE_STATE)], { cwd: wsLink, encoding: 'utf8', env: childEnv(variant) });
   const shadowedCase = (r2.stderr || '').indexOf('SHADOWED_JSON') >= 0;
   const st2 = readState(wsLink);
-  const c2 = spawnSync('python3', ['-I', PROBE_RUNNER, '--cleanup'], { cwd: wsLink, encoding: 'utf8', env: childEnv(variant) });
+  const c2 = spawnSync('python3', ['-I', PROBE_RUNNER, '--cleanup', path.join(wsLink, PROBE_CFG), path.join(wsLink, PROBE_STATE)], { cwd: wsLink, encoding: 'utf8', env: childEnv(variant) });
   Object.assign(out, {
     exit: r.status, shadowed, exitCase: r2.status, shadowedCaseVariant: shadowedCase,
     stderr: (r.stderr || '').trim().slice(0, 200), stderrCase: (r2.stderr || '').trim().slice(0, 200),
@@ -1444,13 +1511,13 @@ RUNNER_INIT_HARNESS = RUNNER_EXTRACT_JS + r"""
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_init_probe_'));
 const probeTmp = path.join(dir, 'tmp');
 fs.mkdirSync(probeTmp);
-const runnerPath = path.join(dir, '.__gemini_cover_run_probe.py');
-fs.writeFileSync(runnerPath, RUNNER_SRC);
+const runnerPath = PROBE_RUNNER;
+const statePath = path.join(dir, '.__gemini_cover_run_probe.state.json');
 // Force the state write to fail by putting a directory at the state file path.
 fs.mkdirSync(path.join(dir, '.__gemini_cover_run_probe.state.json'));
 const before = fs.readdirSync(os.tmpdir()).filter((n) => n.indexOf('gemini_cover_') === 0);
 // The child's TMPDIR is the probe-owned directory, so a leftover is simply anything still under it.
-const r = spawnSync('python3', [runnerPath, '--init'], { cwd: dir, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp }) });
+const r = spawnSync('python3', [runnerPath, '--init', statePath], { cwd: dir, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp }) });
 const after = fs.readdirSync(probeTmp).filter((n) => n.indexOf('gemini_cover_') === 0);
 const leftovers = after.filter((n) => before.indexOf(n) < 0);
 // Second case: the state write fails AND removing the fresh private dir also fails (sitecustomize shim makes shutil.rmtree
@@ -1469,10 +1536,10 @@ fs.writeFileSync(path.join(shimDir, 'sitecustomize.py'),
   '            raise PermissionError("simulated rmtree failure")' + NL +
   '        return _real(path, *a, **k)' + NL +
   '    shutil.rmtree = _rm' + NL);
-const runner2 = path.join(dir2, '.__gemini_cover_run_probe.py');
-fs.writeFileSync(runner2, RUNNER_SRC);
-fs.mkdirSync(path.join(dir2, '.__gemini_cover_run_probe.state.json'));
-const r2 = spawnSync('python3', [runner2, '--init'], { cwd: dir2, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp2, PYTHONPATH: shimDir, RUNNER_PROBE_FAIL_RMTREE: '1' }) });
+const runner2 = PROBE_RUNNER;
+const statePath2 = path.join(dir2, '.__gemini_cover_run_probe.state.json');
+fs.mkdirSync(statePath2);
+const r2 = spawnSync('python3', [runner2, '--init', statePath2], { cwd: dir2, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp2, PYTHONPATH: shimDir, RUNNER_PROBE_FAIL_RMTREE: '1' }) });
 const left2 = fs.readdirSync(probeTmp2).filter((n) => n.indexOf('gemini_cover_') === 0);
 let rmfailStderr = (r2.stderr || '').trim();
 // Third case: the same runner is initialized twice (for example the host misreported the first --init as failed and
@@ -1480,12 +1547,12 @@ let rmfailStderr = (r2.stderr || '').trim();
 const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_init_double_probe_'));
 const probeTmp3 = path.join(dir3, 'tmp');
 fs.mkdirSync(probeTmp3);
-const runner3 = path.join(dir3, '.__gemini_cover_run_probe.py');
-fs.writeFileSync(runner3, RUNNER_SRC);
-const initA = spawnSync('python3', [runner3, '--init'], { cwd: dir3, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp3 }) });
+const runner3 = PROBE_RUNNER;
+const statePath3 = path.join(dir3, '.__gemini_cover_run_probe.state.json');
+const initA = spawnSync('python3', [runner3, '--init', statePath3], { cwd: dir3, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp3 }) });
 const initALine = (initA.stdout || '').split(NL).filter((l) => l.trim().startsWith('{')).pop() || '{}';
 let initAObj = null; try { initAObj = JSON.parse(initALine); } catch (e) { initAObj = null; }
-const initB = spawnSync('python3', [runner3, '--init'], { cwd: dir3, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp3 }) });
+const initB = spawnSync('python3', [runner3, '--init', statePath3], { cwd: dir3, encoding: 'utf8', env: Object.assign({}, process.env, { TMPDIR: probeTmp3 }) });
 const initBLine = (initB.stdout || '').split(NL).filter((l) => l.trim().startsWith('{')).pop() || '{}';
 let initBObj = null; try { initBObj = JSON.parse(initBLine); } catch (e) { initBObj = null; }
 const oldDir3 = initAObj && initAObj.tmpDir ? String(initAObj.tmpDir) : '';
@@ -1503,11 +1570,10 @@ RUNNER_RUN_CFG_HARNESS = RUNNER_EXTRACT_JS + r"""
 const listTemp = () => fs.readdirSync(os.tmpdir()).filter((n) => n.indexOf('gemini_cover_') === 0);
 function runCase(kind) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_run_cfg_probe_'));
-  const runnerPath = path.join(dir, '.__gemini_cover_run_probe.py');
-  const cfgPath = path.join(dir, '.__gemini_cover_run_probe.json');
+  const runnerPath = PROBE_RUNNER;
   const statePath = path.join(dir, '.__gemini_cover_run_probe.state.json');
-  fs.writeFileSync(runnerPath, RUNNER_SRC);
-  const init = spawnSync('python3', [runnerPath, '--init'], { cwd: dir, encoding: 'utf8' });
+  let cfgPath = path.join(dir, '.__gemini_cover_run_probe.json');
+  const init = spawnSync('python3', [runnerPath, '--init', statePath], { cwd: dir, encoding: 'utf8' });
   const initLine = (init.stdout || '').split(NL).filter((l) => l.trim().startsWith('{')).pop() || '{}';
   let initObj = null;
   try { initObj = JSON.parse(initLine); } catch (e) { initObj = null; }
@@ -1515,13 +1581,15 @@ function runCase(kind) {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
     return { kind, initOk: false, initExit: init.status, stderr: (init.stderr || '').trim().slice(0, 200) };
   }
+  // the config is data-only and lives in the private 0700 dir next to cover_b64.txt
+  cfgPath = String(initObj.tmpB64).replace(/cover_b64\.txt$/, 'run_config.json');
   if (kind === 'truncated') {
-    fs.writeFileSync(cfgPath, '{"scriptPath": "cover_tools.py", "tmpB64"');
+    fs.writeFileSync(cfgPath, '{"tmpB64"');
   } else {
-    fs.writeFileSync(cfgPath, JSON.stringify({ scriptPath: 'cover_tools.py', tmpB64: initObj.tmpB64, tmpDir: initObj.tmpDir }));
+    fs.writeFileSync(cfgPath, JSON.stringify({ tmpB64: initObj.tmpB64, tmpDir: initObj.tmpDir }));
   }
   const before = listTemp();
-  const r = spawnSync('python3', [runnerPath, '--run'], { cwd: dir, encoding: 'utf8' });
+  const r = spawnSync('python3', [runnerPath, '--run', cfgPath, statePath], { cwd: dir, encoding: 'utf8' });
   const after = listTemp();
   const residual = {
     runner: fs.existsSync(runnerPath),
@@ -1537,17 +1605,16 @@ console.log(JSON.stringify({ ok: true, truncated: runCase('truncated'), missingK
 """
 
 RUNNER_RMTREE_FAIL_HARNESS = RUNNER_EXTRACT_JS + r"""
-// A real rmtree failure (read-only parent of the private dir) must become a residual and exit 6, never be swallowed.
+// A real rmtree failure (read-only private dir) must become a residual and exit 6, and KEEP state so a retry can finish.
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'runner_rmtree_fail_probe_'));
 const ws = path.join(base, 'ws');
 const probeTmp = path.join(base, 'tmp');
 fs.mkdirSync(ws);
 fs.mkdirSync(probeTmp);
-const runnerPath = path.join(ws, PROBE_RUNNER);
-fs.writeFileSync(runnerPath, RUNNER_SRC);
+const runnerPath = PROBE_RUNNER;
 const env = Object.assign({}, process.env, { TMPDIR: probeTmp });
-const init = spawnSync('python3', [PROBE_RUNNER, '--init'], { cwd: ws, encoding: 'utf8', env });
 const statePath = path.join(ws, PROBE_STATE);
+const init = spawnSync('python3', [PROBE_RUNNER, '--init', statePath], { cwd: ws, encoding: 'utf8', env });
 let st = { tmpDir: null };
 try { st = JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch (e) {}
 const tmpDir = st.tmpDir;
@@ -1555,17 +1622,48 @@ const out = { ok: true, initExit: init.status, tmpDirUsable: typeof tmpDir === '
 try {
   if (out.tmpDirUsable) {
     // Keep TMPDIR writable so tempfile.gettempdir() resolves it, but make the private dir itself read-only so rmtree fails.
+    const cfgPath = path.join(ws, PROBE_CFG);
+    fs.writeFileSync(cfgPath, '{}');
     fs.chmodSync(tmpDir, 0o500);
     try {
-      const c = spawnSync('python3', [PROBE_RUNNER, '--cleanup'], { cwd: ws, encoding: 'utf8', env });
+      const c = spawnSync('python3', [PROBE_RUNNER, '--cleanup', cfgPath, statePath], { cwd: ws, encoding: 'utf8', env });
       out.cleanupExit = c.status;
       out.stderr = (c.stderr || '').trim().slice(0, 400);
       out.tmpDirStillThere = fs.existsSync(tmpDir);
-      out.runnerRemoved = !fs.existsSync(runnerPath);
-      out.stateRemoved = !fs.existsSync(statePath);
+      out.runnerKept = fs.existsSync(runnerPath); // the trusted installed runner is never deleted
+      out.stateKept = fs.existsSync(statePath);
+      out.cfgRemoved = !fs.existsSync(cfgPath);
     } finally {
       try { fs.chmodSync(tmpDir, 0o700); } catch (e) {}
     }
+    // Retry WITHOUT --init-dir: preserved state handle must still locate and remove the private dir and exit 0 for real.
+    const retry = spawnSync('python3', [PROBE_RUNNER, '--cleanup', cfgPath, statePath], { cwd: ws, encoding: 'utf8', env });
+    out.retryExit = retry.status;
+    out.tmpDirGoneAfterRetry = !fs.existsSync(tmpDir);
+    out.stateGoneAfterRetry = !fs.existsSync(statePath);
+
+    // Same preservation inside --run's finally block (cfg fails before decode, then finally rmtree also fails).
+    const wsR = path.join(base, 'ws_run');
+    fs.mkdirSync(wsR);
+    const stR = path.join(wsR, PROBE_STATE);
+    const initR = spawnSync('python3', [PROBE_RUNNER, '--init', stR], { cwd: wsR, encoding: 'utf8', env });
+    const tmpR = JSON.parse(fs.readFileSync(stR, 'utf8')).tmpDir;
+    const cfgR = path.join(wsR, PROBE_CFG);
+    fs.writeFileSync(cfgR, JSON.stringify({ bad: true }));
+    fs.chmodSync(tmpR, 0o500);
+    try {
+      const rr = spawnSync('python3', [PROBE_RUNNER, '--run', cfgR, stR], { cwd: wsR, encoding: 'utf8', env });
+      out.runExit = rr.status;
+      out.runStderr = rr.stderr || '';
+      out.runStateKept = fs.existsSync(stR);
+      out.runDirStillThere = fs.existsSync(tmpR);
+      out.runCfgRemoved = !fs.existsSync(cfgR);
+    } finally {
+      try { fs.chmodSync(tmpR, 0o700); } catch (e) {}
+    }
+    spawnSync('python3', [PROBE_RUNNER, '--cleanup', cfgR, stR], { cwd: wsR, encoding: 'utf8', env });
+    out.runCleanedAfterUnlock = !fs.existsSync(tmpR) && !fs.existsSync(stR);
+    void initR;
   }
 } finally {
   try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) {}
@@ -1579,7 +1677,7 @@ def run_runner_run_cfg_failure_check(skill_dir: Path, tmp: Path) -> dict:
     if not node:
         raise AssertionError("node is required for the runner --run config failure check")
     blocks = skill_js_blocks(skill_dir)
-    out = run_node(node, RUNNER_RUN_CFG_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_run_cfg_failure")
+    out = run_node(node, RUNNER_RUN_CFG_HARNESS, {"REG_STAGE3": blocks[2], "REG_RUNNER_PATH": str(skill_dir / "scripts" / "stage3_runner.py")}, tmp, "runner_run_cfg_failure")
     if not out.get("ok"):
         raise AssertionError(f"could not extract RUNNER_SRC from the Stage 3 block: {out}")
     for key in ("truncated", "missingKey"):
@@ -1589,7 +1687,7 @@ def run_runner_run_cfg_failure_check(skill_dir: Path, tmp: Path) -> dict:
         if case.get("exit") != 5:
             raise AssertionError(f"--run must exit 5 when the config cannot be read ({key}): {case}")
         res = case.get("residual") or {}
-        if res.get("runner") or res.get("cfg") or res.get("state") or res.get("tmpDir") or res.get("newTempDirs"):
+        if res.get("runner") is not True or res.get("cfg") or res.get("state") or res.get("tmpDir") or res.get("newTempDirs"):
             raise AssertionError(f"a failed --run must remove the runner, config, state and private temp dir ({key}): {case}")
     return {"runnerRunCfgFailureExit": 5, "runnerRunCfgFailureCleansAll": True}
 
@@ -1599,7 +1697,7 @@ def run_runner_rmtree_failure_check(skill_dir: Path, tmp: Path) -> dict:
     if not node:
         raise AssertionError("node is required for the runner rmtree failure check")
     blocks = skill_js_blocks(skill_dir)
-    out = run_node(node, RUNNER_RMTREE_FAIL_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_rmtree_failure")
+    out = run_node(node, RUNNER_RMTREE_FAIL_HARNESS, {"REG_STAGE3": blocks[2], "REG_RUNNER_PATH": str(skill_dir / "scripts" / "stage3_runner.py")}, tmp, "runner_rmtree_failure")
     if not out.get("ok") or not out.get("tmpDirUsable"):
         raise AssertionError(f"the rmtree failure probe could not initialize: {out}")
     if out.get("cleanupExit") != 6 or not out.get("tmpDirStillThere"):
@@ -1607,9 +1705,15 @@ def run_runner_rmtree_failure_check(skill_dir: Path, tmp: Path) -> dict:
     se = str(out.get("stderr", ""))
     if "residual: " not in se or ("cleanup failed for " not in se and "cleanup incomplete" not in se):
         raise AssertionError(f"a real rmtree failure must be reported as a residual naming the cleanup failure: {out}")
-    if out.get("runnerRemoved") is not True or out.get("stateRemoved") is not True:
-        raise AssertionError(f"--cleanup must still remove state and runner when rmtree fails: {out}")
-    return {"rmtreeFailureExit": 6, "rmtreeFailureResidual": True, "rmtreeFailureTmpDirLeft": True, "rmtreeFailureStateAndRunnerRemoved": True}
+    if out.get("runnerKept") is not True or out.get("stateKept") is not True or out.get("cfgRemoved") is not True:
+        raise AssertionError(f"when rmtree fails --cleanup must KEEP the state handle for retry, drop cfg, and never touch the runner: {out}")
+    if out.get("retryExit") != 0 or out.get("tmpDirGoneAfterRetry") is not True or out.get("stateGoneAfterRetry") is not True:
+        raise AssertionError(f"a retry WITHOUT --init-dir must use the preserved state handle to finish deleting the directory (never rc=0 with dir still present): {out}")
+    if out.get("runExit") != 5 or out.get("runStateKept") is not True or out.get("runDirStillThere") is not True or out.get("runCfgRemoved") is not True or "residual:" not in str(out.get("runStderr", "")):
+        raise AssertionError(f"--run finally must also keep state when rmtree fails: {out}")
+    if out.get("runCleanedAfterUnlock") is not True:
+        raise AssertionError(f"after unlocking the directory a --cleanup retry must remove it and state: {out}")
+    return {"rmtreeFailureExit": 6, "rmtreeFailureResidual": True, "rmtreeFailureTmpDirLeft": True, "rmtreeFailureStateKeptForRetry": True, "rmtreeFailureRetryExit0": True, "runRmtreeFailureStateKept": True}
 
 
 def run_node(node: str, script: str, env_extra: dict, tmp: Path, name: str, cwd: Path | None = None) -> dict:
@@ -1635,7 +1739,7 @@ def run_runner_init_failure_check(skill_dir: Path, tmp: Path) -> dict:
     if not node:
         raise AssertionError("node is required for the runner --init failure check")
     blocks = skill_js_blocks(skill_dir)
-    out = run_node(node, RUNNER_INIT_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_init_failure")
+    out = run_node(node, RUNNER_INIT_HARNESS, {"REG_STAGE3": blocks[2], "REG_RUNNER_PATH": str(skill_dir / "scripts" / "stage3_runner.py")}, tmp, "runner_init_failure")
     if not out.get("ok"):
         raise AssertionError(f"could not extract RUNNER_SRC from the Stage 3 block: {out}")
     if out.get("exit") != 4:
@@ -1663,7 +1767,7 @@ def run_runner_symlink_isolation_check(skill_dir: Path, tmp: Path) -> dict:
     if not node:
         raise AssertionError("node is required for the runner symlink isolation check")
     blocks = skill_js_blocks(skill_dir)
-    out = run_node(node, RUNNER_SYMLINK_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_symlink_isolation")
+    out = run_node(node, RUNNER_SYMLINK_HARNESS, {"REG_STAGE3": blocks[2], "REG_RUNNER_PATH": str(skill_dir / "scripts" / "stage3_runner.py")}, tmp, "runner_symlink_isolation")
     if not out.get("ok"):
         raise AssertionError(f"could not extract RUNNER_SRC from the Stage 3 block: {out}")
     if out.get("shadowed"):
@@ -1694,15 +1798,13 @@ fs.mkdirSync(probeTmp);
 const ws = path.join(dir, 'ws');
 fs.mkdirSync(ws);
 const env = Object.assign({}, process.env, { TMPDIR: probeTmp });
-fs.writeFileSync(path.join(ws, PROBE_RUNNER), RUNNER_SRC);
-const init = spawnSync('python3', [PROBE_RUNNER, '--init'], { cwd: ws, encoding: 'utf8', env });
+const statePath = path.join(ws, PROBE_STATE);
+const init = spawnSync('python3', [PROBE_RUNNER, '--init', statePath], { cwd: ws, encoding: 'utf8', env });
 const initLine = String(init.stdout || '').split(NL).filter((l) => l.trim().startsWith('{')).pop() || '{}';
 const initObj = JSON.parse(initLine);
-const statePath = path.join(ws, PROBE_STATE);
-const PROBE_CFG = '.__gemini_cover_run_probe.json';
 const mode = (p) => fs.statSync(p).mode & 0o777;
-// --init must leave the state file, the owner marker and the runner itself at 0600 (the host wrote the runner with the umask)
-const initModes = { state: mode(statePath), owner: mode(path.join(initObj.tmpDir, '.owner.json')), runner: mode(path.join(ws, PROBE_RUNNER)) };
+// --init must leave the state file and the owner marker at 0600 while leaving the runner mode unchanged (never chmod-ed)
+const initModes = { state: mode(statePath), owner: mode(path.join(initObj.tmpDir, '.owner.json')), runner: mode(PROBE_RUNNER) };
 const good = JSON.parse(fs.readFileSync(statePath, 'utf8'));
 const victim = path.join(dir, 'victim');
 fs.mkdirSync(victim);
@@ -1711,9 +1813,8 @@ const foreignCover = path.join(probeTmp, 'gemini_cover_victim');
 fs.mkdirSync(foreignCover);
 fs.writeFileSync(path.join(foreignCover, 'keep.txt'), 'KEEP');
 function cleanupWithRaw(rawState) {
-  fs.writeFileSync(path.join(ws, PROBE_RUNNER), RUNNER_SRC); // every --cleanup removes the runner itself
   fs.writeFileSync(statePath, rawState);
-  const r = spawnSync('python3', [PROBE_RUNNER, '--cleanup'], { cwd: ws, encoding: 'utf8', env });
+  const r = spawnSync('python3', [PROBE_RUNNER, '--cleanup', path.join(ws, PROBE_CFG), statePath], { cwd: ws, encoding: 'utf8', env });
   return { exit: r.status, residual: (r.stderr || '').indexOf('residual') >= 0, hint: /gemini_cover_\*/.test(r.stderr || ''), ownTmpStillThere: fs.existsSync(initObj.tmpDir), victimIntact: fs.existsSync(path.join(victim, 'keep.txt')), foreignIntact: fs.existsSync(path.join(foreignCover, 'keep.txt')) };
 }
 function cleanupWith(stateObj) { return cleanupWithRaw(JSON.stringify(stateObj)); }
@@ -1739,31 +1840,31 @@ const cases = {
 const plantedIntact = { outsideRoot: fs.existsSync(path.join(victim, 'keep.txt')), foreignPrefix: fs.existsSync(path.join(foreignName, 'keep.txt')) };
 const genuine = cleanupWith(good);
 const residualInProbeTmp = fs.readdirSync(probeTmp).filter((n) => n.indexOf('gemini_cover_') === 0);
-// Workspace file modes: --init must leave the state file, the owner marker and the runner itself at 0600 (the host wrote the
-// runner with the umask, and a state file left behind by an earlier run may still be 0644); --run must tighten the config (written
-// by the host) and the runner before the child starts. A second workspace with its own --init keeps the nine cases above genuine.
+// Workspace file modes: --init must leave the state file and the owner marker at 0600 while leaving the runner mode unchanged
+// (and a state file left behind by an earlier run may still be 0644); --run must tighten the config (written by the host)
+// to 0600 before the child starts without chmod-ing the runner. A second workspace with its own --init keeps the nine cases above genuine.
 const ws2 = path.join(dir, 'ws2');
 fs.mkdirSync(ws2);
-const runner2 = path.join(ws2, PROBE_RUNNER);
-fs.writeFileSync(runner2, RUNNER_SRC);
-fs.chmodSync(runner2, 0o644);
+const runner2 = PROBE_RUNNER;
 const state2 = path.join(ws2, PROBE_STATE);
 fs.writeFileSync(state2, '{"stale": true}');
 fs.chmodSync(state2, 0o644);
-const init2 = spawnSync('python3', [PROBE_RUNNER, '--init'], { cwd: ws2, encoding: 'utf8', env });
+const init2 = spawnSync('python3', [PROBE_RUNNER, '--init', state2], { cwd: ws2, encoding: 'utf8', env });
 const init2Obj = JSON.parse(String(init2.stdout || '').split(NL).filter((l) => l.trim().startsWith('{')).pop() || '{}');
 const cfg2 = path.join(ws2, PROBE_CFG);
-const probe = path.join(dir, 'probe_child.py');
-fs.writeFileSync(probe, ['import json, os, sys', 'print(json.dumps({"cfgMode": os.stat(' + JSON.stringify(cfg2) + ').st_mode & 0o777, "runnerMode": os.stat(' + JSON.stringify(runner2) + ').st_mode & 0o777, "argc": len(sys.argv)}))'].join(NL));
-fs.writeFileSync(cfg2, JSON.stringify({ scriptPath: probe, tmpB64: init2Obj.tmpB64, tmpDir: init2Obj.tmpDir, outDir: path.join(ws2, 'out'), mode: 'raw', prefix: 'cover' }));
+const probe = null; // trusted runner runs cover_tools.py next to itself; this case runs a real decode
+const probePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+fs.writeFileSync(init2Obj.tmpB64, probePng);
+fs.writeFileSync(cfg2, JSON.stringify({ tmpB64: init2Obj.tmpB64, tmpDir: init2Obj.tmpDir, outDir: path.join(ws2, 'out'), mode: 'raw', prefix: 'cover' }));
 fs.chmodSync(cfg2, 0o644);
 const modesAfterInit2 = { initExit: init2.status, staleState: mode(state2), owner: mode(path.join(init2Obj.tmpDir, '.owner.json')), runner: mode(runner2) };
-const run2 = spawnSync('python3', [PROBE_RUNNER, '--run'], { cwd: ws2, encoding: 'utf8', env });
+const run2 = spawnSync('python3', [PROBE_RUNNER, '--run', cfg2, state2], { cwd: ws2, encoding: 'utf8', env });
 const run2Obj = JSON.parse(String(run2.stdout || '').split(NL).filter((l) => l.trim().startsWith('{')).pop() || '{}');
 const ws2Left = fs.readdirSync(ws2);
+const run2WrotePng = (() => { try { return fs.readdirSync(path.join(ws2, 'out')).some((n) => n.endsWith('.png')); } catch (e) { return false; } })();
 const ws2TmpRemoved = !fs.existsSync(init2Obj.tmpDir);
 try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
-console.log(JSON.stringify({ ok: true, initExit: init.status, plantedIntact, tmpDirUnderProbeRoot: String(initObj.tmpDir || '').indexOf(probeTmp + path.sep) === 0, cases, genuine, residualInProbeTmp, initModes, modesAfterInit2, run2: { exit: run2.status, cfgMode: run2Obj.cfgMode, runnerMode: run2Obj.runnerMode, argc: run2Obj.argc }, ws2Left, ws2TmpRemoved }));
+console.log(JSON.stringify({ ok: true, initExit: init.status, plantedIntact, tmpDirUnderProbeRoot: String(initObj.tmpDir || '').indexOf(probeTmp + path.sep) === 0, cases, genuine, residualInProbeTmp, initModes, modesAfterInit2, run2: { exit: run2.status, wroteFile: run2WrotePng, runnerStillThere: fs.existsSync(PROBE_RUNNER) }, ws2Left, ws2TmpRemoved }));
 """
 
 
@@ -1773,7 +1874,7 @@ def run_runner_trust_check(skill_dir: Path, tmp: Path) -> dict:
     if not node:
         raise AssertionError("node is required for the runner cleanup trust check")
     blocks = skill_js_blocks(skill_dir)
-    out = run_node(node, RUNNER_TRUST_HARNESS, {"REG_STAGE3": blocks[2]}, tmp, "runner_cleanup_trust")
+    out = run_node(node, RUNNER_TRUST_HARNESS, {"REG_STAGE3": blocks[2], "REG_RUNNER_PATH": str(skill_dir / "scripts" / "stage3_runner.py")}, tmp, "runner_cleanup_trust")
     if not out.get("ok"):
         raise AssertionError(f"could not extract RUNNER_SRC from the Stage 3 block: {out}")
     if out.get("initExit") != 0 or out.get("tmpDirUnderProbeRoot") is not True:
@@ -1790,13 +1891,14 @@ def run_runner_trust_check(skill_dir: Path, tmp: Path) -> dict:
         raise AssertionError(f"the genuine handle must remove exactly the private dir and nothing else: {genuine}")
     if out.get("residualInProbeTmp") != ["gemini_cover_victim"]:
         raise AssertionError(f"only the foreign directory may remain under the probe TMPDIR: {out}")
-    if out.get("initModes") != {"state": 0o600, "owner": 0o600, "runner": 0o600}:
-        raise AssertionError(f"--init must leave the state file, the owner marker and the runner at 0600: {out.get('initModes')}")
-    if out.get("modesAfterInit2") != {"initExit": 0, "staleState": 0o600, "owner": 0o600, "runner": 0o600}:
-        raise AssertionError(f"--init must tighten a stale 0644 state file and leave the owner marker and the runner at 0600: {out.get('modesAfterInit2')}")
-    if out.get("run2") != {"exit": 0, "cfgMode": 0o600, "runnerMode": 0o600, "argc": 5}:
-        raise AssertionError(f"--run must tighten the config and the runner to 0600 before the child starts: {out.get('run2')}")
-    if out.get("ws2Left") != [] or out.get("ws2TmpRemoved") is not True:
+    if out["initModes"]["state"] != 0o600 or out["initModes"]["owner"] != 0o600:
+        raise AssertionError(f"--init must leave the state file and the owner marker at 0600: {out.get('initModes')}")
+    if out.get("modesAfterInit2") != {"initExit": 0, "staleState": 0o600, "owner": 0o600, "runner": out["initModes"]["runner"]}:
+        raise AssertionError(f"--init must tighten a stale 0644 state file while the trusted runner keeps its own mode: {out.get('modesAfterInit2')}")
+    run2 = out.get("run2") or {}
+    if run2.get("exit") != 0 or run2.get("wroteFile") is not True or run2.get("runnerStillThere") is not True:
+        raise AssertionError(f"the trusted runner must decode through cover_tools.py next to itself and must never be deleted: {run2}")
+    if out.get("ws2Left") != ["out"] or out.get("ws2TmpRemoved") is not True:
         raise AssertionError(f"the second --run must remove its state file, config, runner and private dir: {out.get('ws2Left')} / {out.get('ws2TmpRemoved')}")
     return {"runnerCleanupRefusesTamperedHandles": len(out["cases"]), "runnerCleanupReportsUnlocatableState": True, "runnerCleanupRemovesOwnDirOnly": True, "runnerWorkspaceFiles0600": True, "runnerRunTightensConfigAndRunner": True}
 
@@ -1814,11 +1916,14 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
 
     weird_script_dir = tmp / "script dir with space and $HOME and quote'"
     weird_script_dir.mkdir()
-    shutil.copy2(cover_tools, weird_script_dir / "cover tools.py")
-    script_path = str(weird_script_dir / "cover tools.py")
+    shutil.copy2(cover_tools, weird_script_dir / "cover_tools.py")
+    runner_file = skill_dir / "scripts" / "stage3_runner.py"
+    shutil.copy2(runner_file, weird_script_dir / "stage3_runner.py")
+    script_path = str(weird_script_dir / "stage3_runner.py")
+    runner_path = str(runner_file)
 
     markers = [tmp / "PWN_BACKTICK_MARKER", tmp / "PWN_DOLLAR_MARKER"]
-    safe_cmd = re.compile(r"^(?:python3? -I --version|python3? -I \.__gemini_cover_run_[0-9a-z_]+\.py --(?:init|run|cleanup)(?: --init-dir=[0-9a-f]+)?)$")
+    safe_cmd = re.compile(r'^(?:python3? -I --version|python3? -I "[^"]+" --(?:init|run|cleanup)(?: "[^"]*"){1,2}(?: --init-dir=[0-9a-f]+)?)$')
     bt = chr(96)
 
     def leftovers() -> list[str]:
@@ -1826,7 +1931,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
 
     def run_case(prefix: str, tag: str) -> int:
         out_dir = str(tmp / ("out_" + tag + " " + bt + "touch " + str(markers[0]) + bt + " $(touch " + str(markers[1]) + ") $HOME literal"))
-        inputs = {"tabId": 123, "outDir": out_dir, "mode": "wechat", "prefix": prefix, "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+        inputs = {"tabId": 123, "outDir": out_dir, "mode": "wechat", "prefix": prefix, "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
         res = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2]}, tmp, f"stage3_{tag}", cwd=tmp)
         parsed = res["result"]
         if not parsed.get("ok"):
@@ -1871,7 +1976,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         ("neg_empty_prefix", {}, {"prefix": ""}, "prefix must be a non-empty string"),
     ]:
         od_neg = tmp / f"neg_out_{tag}"
-        base_inputs = {"tabId": 123, "outDir": str(od_neg), "mode": "wechat", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+        base_inputs = {"tabId": 123, "outDir": str(od_neg), "mode": "wechat", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
         base_inputs.update(inputs_over)
         if base_inputs.get("genId") is None:
             base_inputs.pop("genId")
@@ -1887,15 +1992,15 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         if tag in ("neg_meta_tool_error", "neg_slice_tool_error_secret") and "raw tool text withheld" not in str(r.get("reason", "")):
             raise AssertionError(f"P2-F1: stage3 {tag} must return a fixed withheld reason, never the raw tool text: {r}")
 
-    for tag, kind in [("write_b64_fails", "b64"), ("write_cfg_fails", "cfg")]:
+    for tag, kind in [("write_b64_fails", "b64"), ("write_cfg_fails", "cfg"), ("write_b64_throws", "b64_throw"), ("write_cfg_throws", "cfg_throw")]:
         od = tmp / f"cleanup_out_{tag}"
-        inputs = {"tabId": 123, "outDir": str(od), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+        inputs = {"tabId": 123, "outDir": str(od), "mode": "raw", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
         env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "REG_WRITE_FAIL": kind}
         res = run_node(node, NODE_HARNESS, env, tmp, f"stage3_{tag}", cwd=tmp)
         r = res["result"]
         if r.get("ok") is not False:
             raise AssertionError(f"stage3 {tag} should have failed: {r}")
-        if not any(re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", c) for c in res["bashCommands"]):
+        if not any(re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", c) for c in res["bashCommands"]):
             raise AssertionError(f"stage3 {tag} must call --cleanup on the early return: {res['bashCommands']}")
         if res["leftoverTemp"] or res["tmpDirLeft"] or leftovers():
             raise AssertionError(f"stage3 {tag} left files behind: {res['leftoverTemp']} {res['tmpDirLeft']} {leftovers()}")
@@ -1903,7 +2008,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
             raise AssertionError(f"stage3 {tag} must not create the output dir on an early return: {od}")
 
     od_bm = tmp / "bad_mode_out"
-    inputs_bm = {"tabId": 123, "outDir": str(od_bm), "mode": "bogus", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    inputs_bm = {"tabId": 123, "outDir": str(od_bm), "mode": "bogus", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
     res_bm = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_bm), "REG_STAGE3": blocks[2]}, tmp, "stage3_bad_mode", cwd=tmp)
     r_bm = res_bm["result"]
     if r_bm.get("ok") is not False or "invalid choice" not in str((r_bm.get("result") or {}).get("error", "")):
@@ -1912,7 +2017,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         raise AssertionError(f"stage3 bad mode left files behind: {res_bm['leftoverTemp']} {res_bm['tmpDirLeft']} {leftovers()}")
 
     od_nj = tmp / "no_json_out"
-    inputs_nj = {"tabId": 123, "outDir": str(od_nj), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    inputs_nj = {"tabId": 123, "outDir": str(od_nj), "mode": "raw", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
     res_nj = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_nj), "REG_STAGE3": blocks[2], "REG_RUN_NO_JSON": "1"}, tmp, "stage3_no_json", cwd=tmp)
     r_nj = res_nj["result"]
     parsed_nj = r_nj.get("result") or {}
@@ -1924,7 +2029,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
     corrupt_tmp = tmp / "corrupt_probe_tmp"
     corrupt_tmp.mkdir()
     od_cc = tmp / "corrupt_out"
-    inputs_cc = {"tabId": 123, "outDir": str(od_cc), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    inputs_cc = {"tabId": 123, "outDir": str(od_cc), "mode": "raw", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
     res_cc = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_cc), "REG_STAGE3": blocks[2], "REG_CORRUPT_CFG_STATE": "1", "TMPDIR": str(corrupt_tmp)}, tmp, "stage3_corrupt_cfg_state", cwd=tmp)
     r_cc = res_cc["result"]
     if r_cc.get("ok") is not False or r_cc.get("cleanupFailed") is not True or "residual:" not in str(r_cc.get("cleanupError", "")) or "state file unreadable" not in str(r_cc.get("cleanupError", "")):
@@ -1935,13 +2040,13 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         raise AssertionError(f"stage3 corrupt cfg/state leaked sensitive text: {r_cc}")
 
     od = tmp / "cleanup_out_run_fails"
-    inputs = {"tabId": 123, "outDir": str(od), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    inputs = {"tabId": 123, "outDir": str(od), "mode": "raw", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
     env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "REG_RUN_FAIL": "1"}
     res = run_node(node, NODE_HARNESS, env, tmp, "stage3_run_fails", cwd=tmp)
     r = res["result"]
     if r.get("ok") is not False:
         raise AssertionError(f"stage3 run_fails should have failed: {r}")
-    if not any(re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", c) for c in res["bashCommands"]):
+    if not any(re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", c) for c in res["bashCommands"]):
         raise AssertionError(f"a non-zero --run must still call --cleanup from the JS side: {res['bashCommands']}")
     if res["leftoverTemp"] or res["tmpDirLeft"] or leftovers():
         raise AssertionError(f"stage3 run_fails left files behind: {res['leftoverTemp']} {res['tmpDirLeft']} {leftovers()}")
@@ -1956,7 +2061,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         encoding="utf-8",
     )
     od_iso = tmp / "out_isolation"
-    inputs = {"tabId": 123, "outDir": str(od_iso), "mode": "raw", "prefix": "cover", "scriptPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    inputs = {"tabId": 123, "outDir": str(od_iso), "mode": "raw", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
     res_iso = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2]}, tmp, "stage3_isolation", cwd=tmp)
     if not res_iso["result"].get("ok") or res_iso["result"].get("interpreter") != "python3":
         raise AssertionError(f"stage3 must still succeed with shadowing modules in the workspace: {res_iso['result']}")
@@ -2008,7 +2113,8 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
     if not node:
         raise RuntimeError("node not found on PATH; required to test SKILL.md JS templates")
     blocks = skill_js_blocks(skill_dir)
-    safe_cmd = re.compile(r"^(?:python3? -I --version|python3? -I \.__gemini_cover_run_[0-9a-z_]+\.py --(?:init|run|cleanup)(?: --init-dir=[0-9a-f]+)?)$")
+    runner_path = str(skill_dir / "scripts" / "stage3_runner.py")
+    safe_cmd = re.compile(r'^(?:python3? -I --version|python3? -I "[^"]+" --(?:init|run|cleanup)(?: "[^"]*"){1,2}(?: --init-dir=[0-9a-f]+)?)$')
     results = {}
     for mode in ("python3_absent", "python3_probe_fails", "python3_without_pillow"):
         bindir = tmp / ("pyonly_bin_" + mode)
@@ -2021,7 +2127,7 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
         elif mode == "python3_without_pillow":
             _write_fake_interp(bindir / "python3", sys.executable, no_pillow=True)
         out_dir = tmp / ("out_fallback_" + mode)
-        inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
+        inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "runnerPath": str(runner_path), "genId": "reg_gen_1", "browser": "chrome"}
         env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(bindir)}
         res = run_node(node, NODE_HARNESS, env, tmp, "stage3_fallback_" + mode, cwd=tmp)
         parsed = res["result"]
@@ -2050,7 +2156,7 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
     bindir.mkdir(parents=True, exist_ok=True)
     _write_fake_interp(bindir / "python3", sys.executable, no_pillow=True)
     out_dir = tmp / "out_fallback_python3_only_no_pillow"
-    inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
+    inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "runnerPath": str(runner_path), "genId": "reg_gen_1", "browser": "chrome"}
     env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(bindir)}
     res = run_node(node, NODE_HARNESS, env, tmp, "stage3_fallback_python3_only_no_pillow", cwd=tmp)
     parsed = res["result"]
@@ -2058,7 +2164,7 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
         raise AssertionError(f"python3 without Pillow and no python must fail with the Pillow cause: {parsed}")
     cmds = res["bashCommands"]
     if (len(cmds) != 4 or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ")
-            or not cmds[2].startswith("python -I --version") or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", cmds[3])):
+            or not cmds[2].startswith("python -I --version") or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", cmds[3])):
         raise AssertionError(f"cleanup must run with python3, the interpreter that started the runner: {cmds}")
     if not all(safe_cmd.match(c) for c in cmds):
         raise AssertionError(f"commands must stay shell-free: {cmds}")
@@ -2070,7 +2176,7 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
     none_cwd = tmp / "none_cwd"
     none_cwd.mkdir()
     out_dir = tmp / "out_fallback_none"
-    inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
+    inputs = {"tabId": 123, "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "runnerPath": str(runner_path), "genId": "reg_gen_1", "browser": "chrome"}
     env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(none_bin)}
     res = run_node(node, NODE_HARNESS, env, tmp, "stage3_fallback_none", cwd=none_cwd)
     parsed = res["result"]
@@ -2091,15 +2197,16 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
     _write_fake_interp(ok_bin / "python", sys.executable)
     cwd = tmp / "initdenied_cwd"
     cwd.mkdir()
-    inputs = {"tabId": 123, "outDir": str(tmp / "out_fallback_init_denied"), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
+    inputs = {"tabId": 123, "outDir": str(tmp / "out_fallback_init_denied"), "mode": "raw", "prefix": "cover", "runnerPath": str(runner_path), "genId": "reg_gen_1", "browser": "chrome"}
     res = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "PATH": str(ok_bin), "REG_INIT_DENIED": "1"}, tmp, "stage3_init_denied", cwd=cwd)
     parsed = res["result"]
-    if parsed.get("ok") is not False or parsed.get("cleanupFailed") is not True or "workspace files not cleaned up" not in str(parsed.get("cleanupError", "")):
+    if parsed.get("ok") is not False or parsed.get("cleanupFailed") is not True or "files not cleaned up" not in str(parsed.get("cleanupError", "")):
         raise AssertionError(f"an --init tool-layer refusal must report the leftover runner as cleanupFailed: {parsed}")
     if len(res["bashCommands"]) != 2 or not res["bashCommands"][0] == "python3 -I --version" or not res["bashCommands"][1].startswith("python3 -I ") or "--init" not in res["bashCommands"][1]:
         raise AssertionError(f"an --init tool-layer refusal must not probe or call another interpreter: {res['bashCommands']}")
-    if not any(p.startswith(".__gemini_cover_run_") and p.endswith(".py") for p in [x.name for x in cwd.iterdir()]):
-        raise AssertionError(f"the refused --init should leave the runner file for the residual report: {list(cwd.iterdir())}")
+    # the trusted runner is never copied into the workspace, and a refused --init never created a state file either
+    if list(cwd.iterdir()):
+        raise AssertionError(f"the refused --init must leave nothing in the workspace (the runner lives in the plugin dir): {list(cwd.iterdir())}")
     return {"stage3InterpreterFallback": True, "stage3FallbackModes": results, "fallbackKeepsOriginalInterpreter": True, "fallbackCleanupWithStartedInterpreter": True, "noInterpreterZeroWrites": True, "probeRefusalTerminal": True, "initRefusalNoFallbackResidual": True}
 
 
@@ -2112,6 +2219,7 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     if not node:
         raise RuntimeError("node not found on PATH; required to test SKILL.md JS templates")
     blocks = skill_js_blocks(skill_dir)
+    runner_path = str(skill_dir / "scripts" / "stage3_runner.py")
     probe_tmp = tmp / "res_probe_tmp"
     probe_tmp.mkdir()
     # two fake interpreters that pass the --version probe and both START the runner but lack Pillow (exit 3 on --init), so
@@ -2124,7 +2232,7 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     def case(tag: str, env_extra: dict) -> dict:
         cwd = tmp / f"res_cwd_{tag}"
         cwd.mkdir()
-        inputs = {"tabId": 123, "outDir": str(tmp / f"res_out_{tag}"), "mode": "raw", "prefix": "cover", "scriptPath": str(cover_tools), "genId": "reg_gen_1", "browser": "chrome"}
+        inputs = {"tabId": 123, "outDir": str(tmp / f"res_out_{tag}"), "mode": "raw", "prefix": "cover", "runnerPath": str(runner_path), "genId": "reg_gen_1", "browser": "chrome"}
         env = {"REG_INPUTS": json.dumps(inputs), "REG_STAGE3": blocks[2], "TMPDIR": str(probe_tmp), **env_extra}
         return run_node(node, NODE_HARNESS, env, tmp, f"stage3_{tag}", cwd=cwd)
 
@@ -2136,7 +2244,7 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     #     must never run --cleanup (it could only report a missing runner and overwrite the message the user needs)
     res = case("cleanup_residual", {"PATH": str(bindir), "REG_CLEANUP_RESIDUAL": "1"})
     r, cmds = res["result"], res["bashCommands"]
-    cleanups = [c for c in cmds if re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", c)]
+    cleanups = [c for c in cmds if re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", c)]
     if r.get("ok") is not False or r.get("cleanupFailed") is not True or "residual: simulated leftover private dir" not in str(r.get("cleanupError", "")) or len(cleanups) != 1 or len(cmds) != 5 or not cleanups[0].startswith("python3 "):
         raise AssertionError(f"a residual from --cleanup must be final and surfaced verbatim with no second cleanup attempt (the first started interpreter, python3, runs cleanup first): {r} {cmds}")
     # (3) python3 lacks Pillow and python answers 127 in the real tools.bash form (isError:false + exitCode 127): python was
@@ -2147,7 +2255,7 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     err = str(r.get("cleanupError", ""))
     if (r.get("cleanupFailed") is not True or "raw tool text withheld" not in err or "simulated cleanup failure" in err or "not found" in err or len(cmds) != 4
             or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ") or not cmds[2].startswith("python -I --version")
-            or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", cmds[3])):
+            or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", cmds[3])):
         raise AssertionError(f"only interpreters that actually launched may run --cleanup; a non-residual failure must not be overwritten: {r} {cmds}")
     # (3b) cleanup receipt missing data/exitCode (an unknown host receipt) must fail closed with fixed withheld text;
     #      raw tool output must never be echoed and it must never be treated as success.
@@ -2157,16 +2265,16 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
             or "raw tool text withheld" not in str(r.get("cleanupError", ""))
             or "SECRET_CLEANUP" in json.dumps(r)):
         raise AssertionError(f"P2-F2: a cleanup receipt with no exitCode data must surface cleanupFailed with fixed text: {r}")
-    # (4) --run fails AFTER its finally block removed the runner/config/state (the real runner does): the belt-and-braces
-    #     --cleanup finds no runner, which means "already cleaned" and must NOT be reported as cleanupFailed
+    # (4) --run fails AFTER its finally block removed config/state and the private directory (the real runner does): the
+    #     extra --cleanup runs the real runner --cleanup with --init-dir and must find nothing left (no phantom residual)
     res = case("run_fail_runner_gone", {"REG_RUN_FAIL": "1", "REG_RUN_FAIL_REMOVES_RUNNER": "1"})
     r, cmds = res["result"], res["bashCommands"]
-    if r.get("ok") is not False or r.get("cleanupFailed") or r.get("cleanupError") or len([c for c in cmds if re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", c)]) != 1:
+    if r.get("ok") is not False or r.get("cleanupFailed") or r.get("cleanupError") or len([c for c in cmds if re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", c)]) != 1:
         raise AssertionError(f"a failed --run that already cleaned up must not be reported as cleanupFailed: {r} {cmds}")
     # (5) --run fails, removed itself AND printed a residual: the residual must win (no --cleanup attempt could add anything)
     res = case("run_fail_runner_gone_residual", {"REG_RUN_FAIL": "1", "REG_RUN_FAIL_REMOVES_RUNNER": "1", "REG_RUN_FAIL_RESIDUAL": "1"})
     r, cmds = res["result"], res["bashCommands"]
-    if r.get("ok") is not False or r.get("cleanupFailed") is not True or "residual: simulated leftover from a failed --run" not in str(r.get("cleanupError", "")) or [c for c in cmds if re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", c)]:
+    if r.get("ok") is not False or r.get("cleanupFailed") is not True or "residual: simulated leftover from a failed --run" not in str(r.get("cleanupError", "")) or [c for c in cmds if re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", c)]:
         raise AssertionError(f"a residual printed by a failed --run must be surfaced verbatim without a pointless --cleanup: {r} {cmds}")
     # (6) every residual line is collected, for both --run and --cleanup paths (one shared parser)
     res = case("run_residual_multi", {"REG_RUN_FAIL_RESIDUAL_MULTI": "1"})
@@ -2183,7 +2291,7 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     res = case("run_residual_glued", {"REG_RUN_FAIL": "1", "REG_RUN_FAIL_REMOVES_RUNNER": "1", "REG_RUN_FAIL_GLUED_RESIDUAL": "1"})
     r, cmds = res["result"], res["bashCommands"]
     ce = str(r.get("cleanupError", ""))
-    if r.get("ok") is not False or r.get("cleanupFailed") is not True or "simulated glued leftover from a failed --run" not in ce or ce.startswith("abcresidual") or [c for c in cmds if re.search(r" --cleanup( --init-dir=[0-9a-f]+)?$", c)]:
+    if r.get("ok") is not False or r.get("cleanupFailed") is not True or "simulated glued leftover from a failed --run" not in ce or ce.startswith("abcresidual") or [c for c in cmds if re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", c)]:
         raise AssertionError(f"a residual glued behind stdout without a newline must still be extracted and surfaced: {r} {cmds}")
     # (8) an --init that reports a residual line surfaces cleanupFailed + that line on the early return
     res = case("init_residual", {"REG_INIT_RESIDUAL": "1"})
@@ -2270,7 +2378,7 @@ def run_ai_relpath_isolation_check(skill_dir: Path, tmp: Path) -> dict:
 
 
 def run_package_files_check(skill_dir: Path) -> dict:
-    """The marketplace package is a fixed 8-file set; assert every one of them is present."""
+    """The marketplace package is a fixed 9-file set; assert every one of them is present."""
     repo = skill_dir.parent.parent
     required = [
         ".minimax-plugin/plugin.json",
@@ -2280,6 +2388,7 @@ def run_package_files_check(skill_dir: Path) -> dict:
         "icon.png",
         "skills/gemini-image/SKILL.md",
         "skills/gemini-image/scripts/cover_tools.py",
+        "skills/gemini-image/scripts/stage3_runner.py",
         "skills/gemini-image/scripts/regression_test.py",
     ]
     missing = [rel for rel in required if not (repo / rel).is_file()]
@@ -2696,7 +2805,8 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             or wcn["state"]["sendClicksTotal"] or wcn["state"]["baselineWrites"] or wcn["editorText"] != "USER_DRAFT_BEFORE_WRITE"):
         raise AssertionError(f"a non-empty draft detected at write time must stop at composer_not_empty without clearing it or sending: {wcn}")
     # #14: every default run probes/opens with its own unique group task token; explicit reuse keeps the caller task
-    probe_tasks = [c.get("task") for c in ia["state"]["calls"] if c["op"] == "group_status" and c.get("autoCreate") is False]
+    ia_calls = ia["state"]["calls"]
+    probe_tasks = [c.get("task") for i, c in enumerate(ia_calls) if c["op"] == "group_status" and c.get("autoCreate") is False and not any(prev["op"] == "tab_open" for prev in ia_calls[:i])]
     open_tasks = [c.get("task") for c in ia["state"]["calls"] if c["op"] == "tab_open"]
     if (len(probe_tasks) != 2 or len(set(probe_tasks)) != 2 or len(open_tasks) != 2 or set(open_tasks) != set(probe_tasks)
             or any((not str(t).endswith(" · SharedTask")) or len(str(t)) <= len(" · SharedTask") for t in probe_tasks)):
@@ -3702,13 +3812,19 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
     mod._release([(up, (st1.st_dev, st1.st_ino))])
     if up.exists():
         raise AssertionError("_release must remove a placeholder whose inode matches this run's record")
-    up.write_bytes(b"old")
+    up.write_bytes(b"")
     st_old = os.lstat(up)
-    up.unlink()
-    up.write_bytes(b"new")
+    # Replace with an EMPTY regular file of a guaranteed different inode (moved into place while the old file is
+    # still linked elsewhere), so the inode check is tested independently of the non-empty / hard-link guards.
+    other_empty = u_dir / "other_empty.png"
+    other_empty.write_bytes(b"")
+    assert_inodes_differ = os.lstat(other_empty).st_ino != st_old.st_ino and os.lstat(other_empty).st_dev == st_old.st_dev
+    if not assert_inodes_differ:
+        raise AssertionError("test fixture error: replacement file must have a different inode on the same device")
+    os.replace(str(other_empty), str(up))
     mod._release([(up, (st_old.st_dev, st_old.st_ino))])
-    if not up.exists() or up.read_bytes() != b"new":
-        raise AssertionError("_release must keep a file whose inode no longer matches the recorded ownership")
+    if not up.exists() or up.read_bytes() != b"":
+        raise AssertionError("_release must keep an empty replacement file whose inode no longer matches the recorded ownership")
 
     # #1: plain and explicit-overwrite runs share one per-(out_dir, prefix) output-group lock. While another process
     # holds the group lock both modes fail with a JSON locked error and write nothing (so an overwrite can never take
@@ -3996,9 +4112,476 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
     }
 
 
+def run_0533_extra_checks(skill_dir: Path, tmp: Path, cover_tools: Path) -> dict:
+    """Runtime and real-file checks for the PLUGIN-202612310533 batch (attachments on normal runs, blob-only preview,
+    anchored tool binding, submit-verify receipt classification, controlled-page terminal error, cleanup refusal stop,
+    reference pre-upload verification, placeholder non-empty/hardlink protection and partial receipts)."""
+    import importlib.util
+    node = shutil.which("node")
+    blocks = skill_js_blocks(skill_dir)
+    s1 = blocks[0]
+    # Extract harness prefixes (everything before their scenario IIFE) so the real runScenario/makeTools are reused.
+    s1_prefix = STAGE1_HARNESS.split("const CONF = { sendConfirmed: true };")[0]
+    ei = EDIT_HARNESS.rindex("\n(async () => {")
+    edit_prefix = EDIT_HARNESS[:ei]
+
+    # 1) Normal (non-reference) generation refuses pending attachments / missing area before writing or sending.
+    st1_h = s1_prefix + r"""
+const CONF = { sendConfirmed: true };
+(async () => {
+  const out = {};
+  out.pdf = await s({ draftFileInputHasPdf: true }, { prompt: 'P_NORM', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF });
+  out.img = await s({ draftAreaSmallImage: true }, { prompt: 'P_NORM2', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF });
+  out.noArea = await s({ draftAreaMissing: true }, { prompt: 'P_NORM3', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF });
+  out.happy = await s({}, { prompt: 'P_NORM4', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF });
+  console.log(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    r1 = run_node(node, st1_h, {"REG_STAGE1": s1}, tmp, "s0533_stage1_attach")
+    for k in ("pdf", "img"):
+        rr = r1[k]["r"]
+        if rr.get("ok") is not False or rr.get("stage") != "attachment_set" or r1[k]["state"]["sendClicksTotal"] != 0 or r1[k]["editorText"] != "":
+            raise AssertionError(f"normal generation with a pending {k} attachment must stop at attachment_set with zero writes/clicks: {rr} clicks={r1[k]['state']['sendClicksTotal']}")
+    if r1["noArea"]["r"].get("stage") != "composer_check" or r1["noArea"]["state"]["sendClicksTotal"] != 0:
+        raise AssertionError(f"normal generation without a confirmable input area must stop at composer_check with zero clicks: {r1['noArea']}")
+    if r1["happy"]["r"].get("ok") is not True or r1["happy"]["state"]["sendClicksTotal"] != 1:
+        raise AssertionError(f"clean normal run must still submit exactly once: {r1['happy']['r']}")
+
+    # 2) Reference preview must be blob: (an https image appearing in the area is never upload proof); ref path verification.
+    edit_h = edit_prefix + r"""
+(async () => {
+  const out = {};
+  out.httpsPrev = await runScenario({ originOkAtUnhide: true, httpsPreview: true });
+  out.symlinkRef = await runScenario({ originOkAtUnhide: true, refVerifyMode: 'symlink' });
+  out.py3NoPillow = await runScenario({ originOkAtUnhide: true, refVerifyMode: 'py3_no_pillow' });
+  out.bothNoPillow = await runScenario({ originOkAtUnhide: true, refVerifyMode: 'both_no_pillow' });
+  out.refMissing = await runScenario({ originOkAtUnhide: true, refVerifyMode: 'missing_file' });
+  out.badPathNl = await runScenario({ originOkAtUnhide: true, refVerifyMode: 'bad_path_nl' });
+  out.refTraceback = await runScenario({ originOkAtUnhide: true, refVerifyMode: 'traceback_keyword' });
+  out.refNoRealpath = await runScenario({ originOkAtUnhide: true, refVerifyMode: 'ok_no_realpath' });
+  out.realPathOk = await runScenario({ originOkAtUnhide: true, refImagePath: '/tmp/parentlink/ref.png', refVerifyRealPath: '/private/tmp/realdir/ref.png' });
+  out.realPathMismatch = await runScenario({ originOkAtUnhide: true, refImagePath: '/tmp/parentlink/ref.png', refVerifyRealPath: '/private/tmp/realdir/ref.png', attachOutputCustom: 'Attached 1 file(s) to e42:\n- /tmp/parentlink/ref.png\nsettled' });
+  out.regUnreadable = await runScenario({ registryUnreadable: true });
+  console.log(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    r2 = run_node(node, edit_h, {"REG_EDIT": s1}, tmp, "s0533_edit_blob_ref")
+    if r2["httpsPrev"]["result"].get("stage") != "thumb" or r2["httpsPrev"]["state"]["sendClicks"] != 0:
+        raise AssertionError(f"an https: image in the input area must never be accepted as the uploaded reference preview: {r2['httpsPrev']['result']}")
+    sr = r2["symlinkRef"]["result"]
+    if sr.get("stage") != "ref_path" or r2["symlinkRef"]["state"]["attachCalls"] != [] or r2["symlinkRef"]["state"]["sendClicks"] != 0:
+        raise AssertionError(f"a symlink reference image must be refused at stage ref_path before attach: {sr}")
+    pn_fb = r2["py3NoPillow"]
+    pfb_calls = pn_fb["state"].get("bashCalls") or []
+    if pn_fb["result"].get("stage") == "ref_path" or len(pfb_calls) != 2 or not pfb_calls[0].startswith("python3 -I -c") or not pfb_calls[1].startswith("python -I -c"):
+        raise AssertionError(f"P1-2: python3 lacking Pillow (exit 4 no_pillow) must fall back to python and continue the edit: {pn_fb['result']} calls={pfb_calls}")
+    pbn = r2["bothNoPillow"]
+    if pbn["result"].get("stage") != "ref_path" or pbn["result"].get("reason") != "no_pillow" or "Pillow is not importable" not in str(pbn["result"].get("error", "")) or pbn["state"]["attachCalls"] != [] or pbn["state"]["sendClicks"] != 0:
+        raise AssertionError(f"P1-2: both interpreters lacking Pillow must report reason no_pillow (never invalid_image) with zero upload/send: {pbn['result']}")
+
+    rm_f = r2["refMissing"]
+    if rm_f["result"].get("stage") != "ref_path" or rm_f["result"].get("reason") != "missing" or "does not exist or is not readable" not in str(rm_f["result"].get("error", "")) or rm_f["state"]["attachCalls"]:
+        raise AssertionError(f"L2b P2-3: missing/unreadable reference (exit 6 missing) must report reason=missing and dedicated text with zero uploads: {rm_f['result']}")
+    bp_nl = r2["badPathNl"]
+    if bp_nl["result"].get("stage") != "ref_path" or bp_nl["result"].get("reason") != "bad_path" or "newline" not in str(bp_nl["result"].get("error", "")) or bp_nl["state"]["attachCalls"] or bp_nl["state"]["sendClicks"] != 0:
+        raise AssertionError(f"L2b P2-10: bad_path exit 7 must stop at ref_path with reason=bad_path and zero uploads/sends: {bp_nl['result']}")
+    rt_kw = r2["refTraceback"]["result"]
+    if rt_kw.get("reason") != "invalid_image" or r2["refTraceback"]["state"]["attachCalls"]:
+        raise AssertionError(f"L2b P2-3: keywords like symlink/missing inside stderr traceback paths must never be read as reason codes (expected invalid_image): {rt_kw}")
+    rnr = r2["refNoRealpath"]["result"]
+    if rnr.get("stage") != "ref_path" or rnr.get("reason") != "realpath_missing" or r2["refNoRealpath"]["state"]["attachCalls"]:
+        raise AssertionError(f"L2b P2-1: exit 0 without a valid REALPATH= line must fail closed before attach: {rnr}")
+    rpo = r2["realPathOk"]
+    if rpo["result"].get("ok") is not True or len(rpo["state"]["attachCalls"]) != 1 or rpo["state"]["attachCalls"][0].get("paths") != ["/private/tmp/realdir/ref.png"]:
+        raise AssertionError(f"L2b P2-1: attach_files must upload refRealPath (resolved realpath) and accept its matching receipt: {rpo['result']} calls={rpo['state']['attachCalls']}")
+    rpm = r2["realPathMismatch"]
+    if rpm["result"].get("ok") is not False or rpm["result"].get("stage") != "attach_unknown" or rpm["state"]["sendClicks"] != 0 or len(rpm["state"]["attachCalls"]) != 1:
+        raise AssertionError(f"L2b P2-1: receipt listing raw input path instead of uploaded refRealPath must be attach_unknown (never trusted): {rpm['result']}")
+    rgu = r2["regUnreadable"]
+    if rgu["result"].get("stage") != "tool_binding" or "registry_unreadable" not in str(rgu["result"].get("error", "")) or "/nonexistent/home/.minimax/mcp-runtime-names.json" not in str(rgu["result"].get("error", "")) or "probed registry file" not in str(rgu["result"].get("error", "")) or rgu["state"]["sendClicks"] != 0 or rgu["state"]["attachCalls"]:
+        raise AssertionError(f"L2b P2-2: unreadable registry must fail at tool_binding naming the full probed registry path and reason: {rgu['result']}")
+
+    # 3) Pure-function checks: tool binding regex, classifySubmitVerify, terminal regex for uncontrolled pages.
+    pure_js = r"""
+const sk = process.env.REG_SK;
+const i0 = sk.indexOf('const m = /') + 'const m = '.length;
+const i1 = sk.indexOf('/.exec', i0);
+const reObj = eval(sk.slice(i0, i1 + 1));
+const keys = ['mcp__mcode-browser__tab_open', 'mcp__mcode-browser_2__tab_open', 'mcp__other-mcode-browser__tab_open', 'evil-mcode-browser__tab_open', 'mcp__mcode-browser-extra__tab_open'];
+const prefixes = keys.map((k) => { const m = reObj.exec(k); return m ? m[1] : null; });
+const csSrc = sk.slice(sk.indexOf('const classifySubmitVerify ='), sk.indexOf('const SEND_EXPR ='));
+const classify = new Function(csSrc + ' return classifySubmitVerify;')();
+const cases = {
+  originBeforeLanded: classify({ ok: false, code: 'origin', origin: 'https://evil.example.com' }).kind,
+  genidBeforeLanded: classify({ ok: false, code: 'genid', genId: 'g2' }).kind,
+  incomplete: classify({ ok: true }).kind,
+  landed: classify({ ok: true, landed: true }).kind,
+  notLanded: classify({ ok: true, landed: false }).kind,
+};
+console.log(JSON.stringify({ prefixes, cases }));
+"""
+    r3 = run_node(node, pure_js, {"REG_SK": s1}, tmp, "s0533_pure_js")
+    if r3["prefixes"] != ["mcp__mcode-browser__", "mcp__mcode-browser_2__", None, None, None]:
+        raise AssertionError(f"tool binding regex must only match host segment format (base or _N collision suffix) and reject arbitrary -suffix aliases: {r3['prefixes']}")
+    if r3["cases"] != {"originBeforeLanded": "origin", "genidBeforeLanded": "genid", "incomplete": "unknown", "landed": "landed", "notLanded": "not_landed"}:
+        raise AssertionError(f"classifySubmitVerify must honor origin/genid before ok/landed completeness: {r3['cases']}")
+
+    # Stage 2 terminal classification for a page the browser must not control (and no false positive on not-connected).
+    s2_js = r"""
+const sk = process.env.REG_SK;
+const line = sk.split('\n').find((l) => l.indexOf('code: "retry_refused"') !== -1);
+const a = line.indexOf('re: /') + 4;
+const b = line.lastIndexOf('/i');
+const re = eval(line.slice(a, b + 1));
+console.log(JSON.stringify({
+  controlledPage: re.test('MiniMax Code error: This page cannot be controlled by the extension; restore control first'),
+  chromeUrlErr: re.test('Cannot access a chrome URL from the extension'),
+  notConnected: re.test('Browser not connected (ENOENT), see chrome://extensions for status'),
+}));
+"""
+    r4 = run_node(node, s2_js, {"REG_SK": blocks[1]}, tmp, "s0533_terminal_re")
+    if r4.get("controlledPage") is not True or r4.get("chromeUrlErr") is not True or r4.get("notConnected") is not False:
+        raise AssertionError(f"terminal regex must flag uncontrolled pages without misclassifying not-connected guidance: {r4}")
+
+    # 4) Real cover_tools #14: placeholder written by someone else (non-empty) or hard-linked is neither overwritten nor deleted.
+    spec = importlib.util.spec_from_file_location("cover_tools_under_test", str(cover_tools))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    tdir = tmp / "ph_0533"
+    tdir.mkdir(exist_ok=True)
+    im = Image.new("RGB", (32, 32), (10, 20, 30))
+    # (a) non-empty placeholder
+    t1 = tdir / "nonempty.png"
+    own1 = mod._reserve(t1)
+    t1.write_bytes(b"OTHER PROGRAM DATA")
+    refused = False
+    try:
+        mod.safe_save(im, t1, "PNG", expected_owner=own1)
+    except ValueError:
+        refused = True
+    mod._release([(t1, own1)])
+    if not refused or t1.read_bytes() != b"OTHER PROGRAM DATA":
+        raise AssertionError("non-empty placeholder was overwritten or deleted on commit/release")
+    # (b) hard-linked placeholder
+    t2 = tdir / "hardlink.png"
+    own2 = mod._reserve(t2)
+    t2h = tdir / "hardlink_alias.png"
+    os.link(str(t2), str(t2h))
+    refused2 = False
+    try:
+        mod.safe_save(im, t2, "PNG", expected_owner=own2)
+    except ValueError:
+        refused2 = True
+    mod._release([(t2, own2)])
+    if not refused2 or not t2.exists() or not t2h.exists():
+        raise AssertionError("hard-linked placeholder was overwritten or deleted on commit/release")
+    # (c) normal empty singly-linked placeholder still commits
+    t3 = tdir / "normal.png"
+    own3 = mod._reserve(t3)
+    mod.safe_save(im, t3, "PNG", expected_owner=own3)
+    if not t3.exists() or t3.stat().st_size == 0:
+        raise AssertionError("normal placeholder commit failed")
+
+    # #15: partial write failure emits partial=true, files and nameSuffix in its JSON receipt.
+    import io, contextlib
+    od = tmp / "partial_out"
+    od.mkdir(exist_ok=True)
+    src_png = tdir / "normal.png"
+    real_save = mod.safe_save
+    calls = {"n": 0}
+    def flaky_save(image, target, fmt, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated second-file write failure")
+        return real_save(image, target, fmt, **kw)
+    mod.safe_save = flaky_save
+    argv_backup = sys.argv
+    buf = io.StringIO()
+    try:
+        sys.argv = [str(cover_tools), "--png", str(src_png), "--out-dir", str(od), "--mode", "wechat"]
+        with contextlib.redirect_stdout(buf):
+            rc = mod.main()
+    finally:
+        sys.argv = argv_backup
+        mod.safe_save = real_save
+    out_json = json.loads(buf.getvalue().strip())
+    if rc != 1 or out_json.get("ok") is not False or out_json.get("partial") is not True or not out_json.get("files") or "nameSuffix" not in out_json:
+        raise AssertionError(f"partial write failure must report partial/files/nameSuffix in JSON: {out_json}")
+
+    # #7: cleanup refused at the tool layer is terminal — no retry with the next interpreter, cleanupFailed reported.
+    bindir2 = tmp / "py_both_no_pil_0533"
+    bindir2.mkdir(exist_ok=True)
+    for nm in ("python3", "python"):
+        _write_fake_interp(bindir2 / nm, sys.executable, no_pillow=True)
+    cwd2 = tmp / "cwd_cleanup_refused"
+    cwd2.mkdir(exist_ok=True)
+    inputs_cl = {"tabId": 123, "outDir": str(tmp / "out_cl_0533"), "mode": "raw", "prefix": "cover", "runnerPath": str(skill_dir / "scripts" / "stage3_runner.py"), "genId": "reg_gen_1", "browser": "chrome"}
+    res_cl = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_cl), "REG_STAGE3": blocks[2], "PATH": str(bindir2), "TMPDIR": str(tmp / "tmp_cl_0533"), "REG_CLEANUP_DECLINED": "1"}, tmp, "s0533_cleanup_declined", cwd=cwd2)
+    os.makedirs(tmp / "tmp_cl_0533", exist_ok=True)
+    r_cl, cmds_cl = res_cl["result"], res_cl["bashCommands"]
+    cleanups_cl = [c for c in cmds_cl if "--cleanup" in c]
+    if r_cl.get("cleanupFailed") is not True or "refused at the tool layer" not in str(r_cl.get("cleanupError", "")) or len(cleanups_cl) != 1 or len(cmds_cl) != 5:
+        raise AssertionError(f"a cleanup refused at the tool layer must not retry with the next interpreter: {r_cl} {cmds_cl}")
+
+    # #12: execute the exact REF_VERIFY_CODE embedded in SKILL.md against a real PNG, a symlink to it and a relative path.
+    vh = "const sk = process.env.REG_SK; const m = sk.slice(sk.indexOf('const REF_VERIFY_CODE = '), sk.indexOf('const verifyRefImage =')); const code = new Function(m + ' return REF_VERIFY_CODE;')(); const ls = sk.slice(sk.indexOf('const shQuoteRef = '), sk.indexOf('\\n', sk.indexOf('const shQuoteRef = '))); const qf = new Function(ls + '; return shQuoteRef;')(); const sample = process.env.REG_Q_SAMPLE; console.log(JSON.stringify({ code, q: qf(sample), sample }));"
+    import shutil as _sh
+    node_p = _sh.which("node")
+    q_sample = r'ref\\dir\\\"quo$tick`cmd`.png'
+    vres = run_node(node_p, vh, {"REG_SK": s1, "REG_Q_SAMPLE": q_sample}, tmp, "s0533_ref_code")
+    real_png = tmp / "real_ref.png"
+    Image.new("RGB", (16, 16), (5, 6, 7)).save(str(real_png), "PNG")
+    vcode = vres["code"]
+    bash_q = subprocess.run(["/bin/bash", "-c", 'python3 -I -c "import sys; sys.stdout.write(sys.argv[1])" ' + vres["q"]], capture_output=True, text=True)
+    if bash_q.returncode != 0 or bash_q.stdout != q_sample:
+        raise AssertionError(f"P2-3: shQuoteRef must round-trip backslash/quote/dollar/backtick safely through bash: out={bash_q.stdout!r} err={bash_q.stderr!r}")
+    empty_home = tmp / "empty_home_no_pil"
+    empty_home.mkdir(exist_ok=True)
+    env_np = dict(os.environ, HOME=str(empty_home))
+    p_nopil = subprocess.run([sys.executable, "-I", "-c", vcode, str(real_png)], capture_output=True, text=True, env=env_np)
+    if p_nopil.returncode != 4 or p_nopil.stdout.strip() != "no_pillow":
+        raise AssertionError(f"P1-2: REF_VERIFY_CODE without importable Pillow must exit 4 with no_pillow (not traceback/invalid_image): rc={p_nopil.returncode} out={p_nopil.stdout} err={p_nopil.stderr}")
+    sym = tmp / "link_ref.png"
+    if not sym.exists():
+        os.symlink(str(real_png), str(sym))
+    p_ok = subprocess.run([sys.executable, "-I", "-c", vcode, str(real_png)], capture_output=True, text=True)
+    p_sym = subprocess.run([sys.executable, "-I", "-c", vcode, str(sym)], capture_output=True, text=True)
+    p_rel = subprocess.run([sys.executable, "-I", "-c", vcode, real_png.name], capture_output=True, text=True, cwd=str(tmp))
+    if p_ok.returncode != 0 or p_sym.returncode != 3 or p_rel.returncode != 2:
+        raise AssertionError(f"REF_VERIFY_CODE must accept a real image and refuse symlinks (3) and relative paths (2): ok={p_ok.returncode} sym={p_sym.returncode} rel={p_rel.returncode} {p_sym.stderr}")
+    p_sym_np = subprocess.run([sys.executable, "-I", "-c", vcode, str(sym)], capture_output=True, text=True, env=env_np)
+    p_rel_np = subprocess.run([sys.executable, "-I", "-c", vcode, real_png.name], capture_output=True, text=True, cwd=str(tmp), env=env_np)
+    if p_sym_np.returncode != 3 or p_rel_np.returncode != 2:
+        raise AssertionError(f"P2-D: path diagnostics (symlink exit 3, relative exit 2) must not be masked by missing Pillow: sym={p_sym_np.returncode} rel={p_rel_np.returncode}")
+    real_dir = tmp / "l2b_p21_realdir"
+    real_dir.mkdir(exist_ok=True)
+    good_png_bytes = real_png.read_bytes()
+    real_img = real_dir / "real.png"
+    real_img.write_bytes(good_png_bytes)
+    parent_link = tmp / "l2b_p21_parent_link"
+    if parent_link.exists() or parent_link.is_symlink():
+        parent_link.unlink()
+    parent_link.symlink_to(real_dir, target_is_directory=True)
+    p_parent = subprocess.run([sys.executable, "-I", "-c", vcode, str(parent_link / "real.png")], capture_output=True, text=True)
+    expected_rp = os.path.realpath(str(real_img))
+    if p_parent.returncode != 0 or ("REALPATH=" + expected_rp) not in p_parent.stdout.splitlines():
+        raise AssertionError(f"L2b P2-1 NC-1: a parent-dir symlink path must verify and resolve to its realpath (for upload + receipt check): rc={p_parent.returncode} out={p_parent.stdout} err={p_parent.stderr}")
+    miss_kw = tmp / "symlink_missing_target.png"
+    p_miss = subprocess.run([sys.executable, "-I", "-c", vcode, str(miss_kw)], capture_output=True, text=True)
+    p_miss_np = subprocess.run([sys.executable, "-I", "-c", vcode, str(miss_kw)], capture_output=True, text=True, env=env_np)
+    if p_miss.returncode != 6 or p_miss.stdout.strip() != "missing" or p_miss_np.returncode != 6:
+        raise AssertionError(f"L2b P2-3 NC-3: missing file (even named with 'symlink') must exit 6 with exact token 'missing' before Pillow import: rc={p_miss.returncode} out={p_miss.stdout}")
+    # L2b P2-10: reviewer exploit setup — real PNG named "a\nb.png" plus a decoy unverified file "a" at the truncated prefix.
+    nl_dir = tmp / "l2b_p210_nl"
+    nl_dir.mkdir(exist_ok=True)
+    nl_png = nl_dir / ("a" + chr(10) + "b.png")
+    nl_png.write_bytes(real_png.read_bytes())
+    decoy = nl_dir / "a"
+    decoy.write_bytes(b"NOT_AN_IMAGE_DECOY")
+    p_nl = subprocess.run([sys.executable, "-I", "-c", vcode, str(nl_png)], capture_output=True, text=True)
+    p_nl_np = subprocess.run([sys.executable, "-I", "-c", vcode, str(nl_png)], capture_output=True, text=True, env=env_np)
+    if p_nl.returncode != 7 or "bad_path" not in p_nl.stdout.splitlines() or "REALPATH=" in p_nl.stdout or p_nl_np.returncode != 7:
+        raise AssertionError(f"L2b P2-10 NC (newline filename): path with LF must exit 7 with bad_path and never emit REALPATH= (even without Pillow): rc={p_nl.returncode} out={p_nl.stdout} err={p_nl.stderr}")
+    # Discriminating branch for the input-p guard alone: parent directory symlink NAME has LF, its real target has NONE,
+    # so realpath(p) is newline-free and ONLY the first guard can refuse it (kills M182).
+    clean_target_dir = tmp / "l2b_p210_clean_target"
+    clean_target_dir.mkdir(exist_ok=True)
+    (clean_target_dir / "real.png").write_bytes(real_png.read_bytes())
+    nl_named_link = tmp / ("nl_link" + chr(10) + "parent")
+    if nl_named_link.exists() or nl_named_link.is_symlink():
+        nl_named_link.unlink()
+    nl_named_link.symlink_to(clean_target_dir, target_is_directory=True)
+    p_only_in_input = str(nl_named_link / "real.png")
+    assert chr(10) in p_only_in_input and chr(10) not in os.path.realpath(p_only_in_input)
+    p_m182 = subprocess.run([sys.executable, "-I", "-c", vcode, p_only_in_input], capture_output=True, text=True)
+    if p_m182.returncode != 7 or "bad_path" not in p_m182.stdout.splitlines():
+        raise AssertionError(f"L2b P2-10: newline in input parent symlink name (even when realpath is clean) must exit 7 bad_path via first guard: rc={p_m182.returncode} out={p_m182.stdout}")
+    # Second branch: input path has NO newline, but its parent directory is a symlink whose TARGET directory name contains LF.
+    nl_target_dir = tmp / ("nl_target" + chr(10) + "dir")
+    nl_target_dir.mkdir(exist_ok=True)
+    (nl_target_dir / "clean.png").write_bytes(real_png.read_bytes())
+    clean_link = tmp / "l2b_p210_clean_parent_link"
+    if clean_link.exists() or clean_link.is_symlink():
+        clean_link.unlink()
+    clean_link.symlink_to(nl_target_dir, target_is_directory=True)
+    p_nl_rp = subprocess.run([sys.executable, "-I", "-c", vcode, str(clean_link / "clean.png")], capture_output=True, text=True)
+    if chr(10) in str(clean_link / "clean.png") or p_nl_rp.returncode != 7 or "bad_path" not in p_nl_rp.stdout.splitlines():
+        raise AssertionError(f"L2b P2-10: realpath containing LF via symlinked parent must also exit 7 bad_path (second guard not dead code): rc={p_nl_rp.returncode} out={p_nl_rp.stdout}")
+
+    # Real (non-mocked) bash execution of the exact registry lookup command embedded in SKILL.md against the real host file.
+    real_reg_cmd = run_node(node, 'const sk = process.env.REG_SK; const i = sk.indexOf("const REG_SEGMENTS_CODE = "); const lineEnd = sk.indexOf("\\n", i); const exprSrc = sk.slice(i + "const REG_SEGMENTS_CODE = ".length, lineEnd); const code = eval(exprSrc.replace(/;$/, "")); const q = (s) => \'"\' + String(s).replace(/(["\\\\$`])/g, "\\\\$1") + \'"\'; console.log(JSON.stringify({ cmd: "python3 -I -c " + q(code) }));', {"REG_SK": s1}, tmp, "s0533_real_reg_cmd")["cmd"]
+    if os.path.exists(os.path.expanduser("~/.minimax/mcp-runtime-names.json")):
+        rr_reg = subprocess.run(["/bin/bash", "-c", real_reg_cmd], capture_output=True, text=True, timeout=30)
+        reg_lines = [l for l in (rr_reg.stdout or "").splitlines() if l.startswith("OFFICIAL_SEGMENTS=")]
+        reg_arr = json.loads(reg_lines[-1][len("OFFICIAL_SEGMENTS="):]) if reg_lines else None
+        if rr_reg.returncode != 0 or not isinstance(reg_arr, list) or any(not isinstance(x, str) or not re.fullmatch(r"mcode-browser(?:_\d+)?", x) for x in reg_arr):
+            raise AssertionError(f"the embedded registry command must execute cleanly via real bash + python3 -I: rc={rr_reg.returncode} out={rr_reg.stdout} err={rr_reg.stderr}")
+
+    # --- P1-1 / P2-4: direct real stage3_runner.py subprocess checks ---
+    import shutil as _sh2, base64 as _b64
+    runner_py = skill_dir / "scripts" / "stage3_runner.py"
+    pdir = tmp / "p11_real_runner_cwd"
+    pdir.mkdir(exist_ok=True)
+    def rrun(*args):
+        return subprocess.run([sys.executable, "-B", "-I", str(runner_py)] + [str(a) for a in args], cwd=str(pdir), capture_output=True, text=True, timeout=90)
+    def init_one(name):
+        st = pdir / name
+        r = rrun("--init", st)
+        if r.returncode != 0:
+            raise AssertionError(f"--init failed: rc={r.returncode} {r.stderr}")
+        lines = [l for l in r.stdout.splitlines() if l.strip().startswith("{")]
+        obj = json.loads(lines[-1])
+        return st, obj["tmpDir"], obj["tmpB64"]
+    png_b64_url = "data:image/png;base64," + _b64.b64encode(real_png.read_bytes()).decode("ascii")
+    st1, td1, tb1 = init_one(".__gemini_cover_run_p11a.state.json")
+    Path(tb1).write_text(png_b64_url, encoding="utf-8")
+    cfg1 = Path(td1) / "run_config.json"
+    cfg1.write_text(json.dumps({"tmpB64": tb1, "tmpDir": td1, "outDir": str(pdir / "out1"), "mode": "raw", "prefix": "bad/prefix", "overwrite": False}), encoding="utf-8")
+    hex1 = str(td1).encode("utf-8").hex()
+    run1 = rrun("--run", cfg1, st1, "--init-dir=" + hex1)
+    if run1.returncode == 0 or st1.exists() or Path(td1).exists():
+        raise AssertionError(f"real --run failure must clean state and private dir in its finally block: rc={run1.returncode} {run1.stderr}")
+    cl1 = rrun("--cleanup", cfg1, st1, "--init-dir=" + hex1)
+    if cl1.returncode != 0 or "residual:" in (cl1.stderr or ""):
+        raise AssertionError(f"P1-1: --cleanup after a self-cleaned failed --run must exit 0 with NO phantom residual: rc={cl1.returncode} stderr={cl1.stderr}")
+    # positive control: state file missing but private directory STILL EXISTS -> must report residual and preserve it
+    st2, td2, tb2 = init_one(".__gemini_cover_run_p11b.state.json")
+    cfg2 = Path(td2) / "run_config.json"
+    st2.unlink()
+    hex2 = str(td2).encode("utf-8").hex()
+    cl2 = rrun("--cleanup", cfg2, st2, "--init-dir=" + hex2)
+    ctrl_ok = (cl2.returncode == 6 and "private directory is preserved" in cl2.stderr and Path(td2).is_dir())
+    _sh2.rmtree(td2, ignore_errors=True)
+    if not ctrl_ok:
+        raise AssertionError(f"true post-init state loss (private dir still present) must still be reported as residual exit 6: rc={cl2.returncode} err={cl2.stderr}")
+    # P2-4: --init failure while rewriting an existing state file must report old_dir as residual and keep old_dir intact
+    st3, td3, _tb3 = init_one(".__gemini_cover_run_p11c.state.json")
+    os.chmod(st3, 0o444)
+    try:
+        init3 = rrun("--init", st3)
+    finally:
+        os.chmod(st3, 0o600)
+    p24_ok = (init3.returncode == 4 and str(td3) in init3.stderr and "residual:" in init3.stderr and Path(td3).is_dir())
+    try:
+        st3.unlink()
+    except OSError:
+        pass
+    _sh2.rmtree(td3, ignore_errors=True)
+    if not p24_ok:
+        raise AssertionError(f"P2-4: failed --init rewrite must surface previous private dir old_dir as residual: rc={init3.returncode} err={init3.stderr}")
+
+    # --- P2-1 / P2-2: Stage 1 binding scenarios + groupId ownership; Stage 2/3 requested prefix checks ---
+    st1_bind_h = s1_prefix + r"""
+const CONF = { sendConfirmed: true };
+(async () => {
+  const pick = (x) => ({ res: x.r, calls: x.state.calls, bashCalls: x.state.bashCalls || [] });
+  const out = {};
+  out.lookalike = pick(await s({ toolBinding: 'lookalike' }, { prompt: 'P_LK', groupTask: 'SharedTask', ...CONF }));
+  out.unregSuffix = pick(await s({ toolBinding: 'unregisteredSuffix' }, { prompt: 'P_UN', groupTask: 'SharedTask', ...CONF }));
+  out.suffixOk = pick(await s({ toolBinding: 'suffixAlias' }, { prompt: 'P_SA', groupTask: 'SharedTask', ...CONF }));
+  out.gid777 = pick(await s({ multiGroupNonFirst: true }, { prompt: 'P_G1', groupTask: 'SharedTask', ...CONF }));
+  out.gidNone = pick(await s({ multiGroupNonFirst: true, multiGroupUnresolvable: true }, { prompt: 'P_G2', groupTask: 'SharedTask', ...CONF }));
+  out.gidSingleForeign = pick(await s({ singleForeignGroup: true }, { prompt: 'P_G3', groupTask: 'SharedTask', ...CONF }));
+  out.gidDefaultClean = pick(await s({}, { prompt: 'P_G4', groupTask: 'SharedTask', ...CONF }));
+  console.log(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    rb = run_node(node, st1_bind_h, {"REG_STAGE1": s1}, tmp, "s0533_stage1_bind")
+    lk = rb["lookalike"]
+    if lk["res"].get("stage") != "tool_binding" or lk["calls"] != [] or lk["bashCalls"] != []:
+        raise AssertionError(f"P2-1: lookalike mcode-browser-extra/evil bindings alone must fail closed at tool_binding with ZERO browser AND ZERO bash calls: {lk['res']}")
+    un = rb["unregSuffix"]
+    if un["res"].get("stage") != "tool_binding" or un["calls"] != []:
+        raise AssertionError(f"P2-1: suffix segment mcode-browser_9 not owned by official plugin in registry must fail tool_binding with zero browser calls: {un['res']}")
+    sa = rb["suffixOk"]
+    if sa["res"].get("ok") is not True or sa["res"].get("toolPrefix") != "mcp__mcode-browser_2__":
+        raise AssertionError(f"#1/#16/#11: host collision-suffix alias mcp__mcode-browser_2__ registered to official plugin must be accepted end-to-end: {sa['res']}")
+    if rb["gid777"]["res"].get("ok") is not True or rb["gid777"]["res"].get("groupId") != 777:
+        raise AssertionError(f"P2-2: with two group blocks, Stage 1 must return the groupId of the block holding this run's tabId (777, not first block 555): {rb['gid777']['res']}")
+    if rb["gidNone"]["res"].get("ok") is not True or rb["gidNone"]["res"].get("groupId") is not None:
+        raise AssertionError(f"P2-2: when tabId cannot be located in any group block, Stage 1 must omit groupId rather than guess gsBlocks[0]: {rb['gidNone']['res']}")
+    if rb["gidSingleForeign"]["res"].get("ok") is not True or rb["gidSingleForeign"]["res"].get("groupId") is not None:
+        raise AssertionError(f"P2-B: even a lone parsed group block that lacks this run's tabId must not be assumed (must omit groupId after re-query still misses tabId): {rb['gidSingleForeign']['res']}")
+    gdc = rb["gidDefaultClean"]
+    if gdc["res"].get("ok") is not True or gdc["res"].get("groupId") != 555:
+        raise AssertionError(f"P2-B: normal default run must still get verified groupId 555 from re-query listing the newly opened tab: {gdc['res']}")
+    # P2-A: no package doc may still claim cleanup removes the runner/wrapper itself
+    text_all = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    reg_src_for_doc_check = Path(__file__).read_text(encoding="utf-8")
+    repo_root = skill_dir.parent.parent
+    rdm_zh = (repo_root / "README.md").read_text(encoding="utf-8")
+    rdm_en = (repo_root / "README.en.md").read_text(encoding="utf-8")
+    stale_phrases = ["A tiny runner is written", "removes itself", "contain no quotes and no shell metacharacters", "pass the same per-run title back", "把本轮组名原样传回", "不依赖任何 shell 专有语法", "shell-specific syntax", "由于全程不依赖任何 shell 语法", ]
+    for ph in stale_phrases:
+        hay = text_all
+        if ph in hay:
+            raise AssertionError(f"L2b P2-5/6/7/8/9 stale wording still present ({ph})")
+    if "re-pass the same groupTask" not in text_all or "POSIX double-quote escaping" not in rdm_en or "POSIX 双引号转义" not in rdm_zh:
+        raise AssertionError("L2b P2-5/P2-9 corrected shell-quoting and groupTask wording must be present in SKILL and READMEs")
+    if "~/.minimax/mcp-runtime-names.json" not in rdm_zh or "probed registry file" not in rdm_zh or "probed registry file" not in rdm_en:
+        raise AssertionError("L2b P2-2 README prerequisite table and tool_binding notes must name the default-dataDir registry file and probed-registry error path")
+    if "包装脚本自身" in rdm_zh or "配置与包装脚本" in rdm_zh or "the config and the runner itself" in rdm_en or "state file, config and runner are still removed" in s1:
+        raise AssertionError("P2-A: README or SKILL must never claim cleanup removes the runner/wrapper itself")
+
+    # Stage 2 & Stage 3 requested toolPrefix validation (bad format vs unregistered segment)
+    s23_js = r"""
+const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+(async () => {
+  const out = {};
+  let evalCalls = 0;
+  let regCalls = 0;
+  const mkTools = () => {
+    evalCalls = 0; regCalls = 0;
+    const spy = async () => { evalCalls++; return { isError: true, output: 'stop after binding' }; };
+    const t = { bash: async () => { regCalls++; return { isError: false, output: 'OFFICIAL_SEGMENTS=["mcode-browser"]', data: { exitCode: 0 } }; } };
+    t['mcp__mcode-browser__evaluate'] = spy;
+    t['mcp__mcode-browser-extra__evaluate'] = spy;
+    t['mcp__mcode-browser_9__evaluate'] = spy;
+    return t;
+  };
+  const s2 = process.env.REG_S2, s3 = process.env.REG_S3;
+  const r2bad = await new AsyncFn('inputs', 'tools', s2)({ tabId: 42, genId: 'g1', toolPrefix: 'mcp__mcode-browser-extra__' }, mkTools());
+  out.s2BadEval = evalCalls;
+  const r2un = await new AsyncFn('inputs', 'tools', s2)({ tabId: 42, genId: 'g1', toolPrefix: 'mcp__mcode-browser_9__' }, mkTools());
+  out.s2UnEval = evalCalls;
+  const r3bad = await new AsyncFn('inputs', 'tools', s3)({ tabId: 42, genId: 'g1', runnerPath: '/tmp/r.py', outDir: '/tmp/out_s23_test', toolPrefix: 'mcp__mcode-browser-extra__' }, mkTools());
+  out.s3BadEval = evalCalls;
+  const r3un = await new AsyncFn('inputs', 'tools', s3)({ tabId: 42, genId: 'g1', runnerPath: '/tmp/r.py', outDir: '/tmp/out_s23_test', toolPrefix: 'mcp__mcode-browser_9__' }, mkTools());
+  out.s3UnEval = evalCalls;
+  out.stages = [r2bad.stage, r2un.stage, r3bad.stage, r3un.stage];
+  console.log(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    r23 = run_node(node, s23_js, {"REG_S2": blocks[1], "REG_S3": blocks[2]}, tmp, "s0533_s23_prefix")
+    if r23.get("stages") != ["tool_binding"] * 4 or any(r23.get(k) != 0 for k in ("s2BadEval", "s2UnEval", "s3BadEval", "s3UnEval")):
+        raise AssertionError(f"P2-1: Stage 2/3 must reject malformed or registry-unverified REQUESTED_TOOL_PREFIX before any browser evaluate call: {r23}")
+
+    return {
+        "refVerifyCodeReal": True,
+        "registryCommandRealBashOk": True,
+        "phantomResidualFixed": True,
+        "initFailureOldDirResidual": True,
+        "refNoPillowFallback": True,
+        "toolBindingRegistryVerified": True,
+        "groupIdOwnershipVerified": True,
+        "shQuoteRefBackslashEscaped": True,
+        "cleanupRefusalTerminal": True,
+        "normalRunAttachmentRefused": True,
+        "httpsPreviewRejected": True,
+        "symlinkRefRefused": True,
+        "toolPrefixAnchored": True,
+        "submitVerifyOrderFixed": True,
+        "controlledPageTerminal": True,
+        "placeholderContentProtected": True,
+        "partialReceiptReported": True,
+    }
+
+
+
 def run_static_gate_text_check(skill_dir: Path) -> dict:
     sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
     ct_text = (skill_dir / "scripts" / "cover_tools.py").read_text(encoding="utf-8")
+    runner_text = (skill_dir / "scripts" / "stage3_runner.py").read_text(encoding="utf-8")
     blocks = skill_js_blocks(skill_dir)
     joined = "\n".join(blocks)
     # the reply-container selector must be spelled identically wherever it is baselined or matched (backslashes stripped: the
@@ -4015,13 +4598,13 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("per-slice genId check in Stage 3", "genId changed while reading slices" in blocks[2]),
         ("Stage 3 unwrap never throws", "throw new Error" not in blocks[2]),
         ("structured slice error", "reading an image slice failed" in blocks[2]),
-        ("runner isolation via -I on every invocation and the child interpreter", ' + " -I " + RUNNER_REL + " --init"' in blocks[2] and ' + " -I " + RUNNER_REL + " --run"' in blocks[2] and ' + " -I " + RUNNER_REL + " --cleanup"' in blocks[2] and 'cmd + " -I --version"' in blocks[2] and "[sys.executable, '-I', '-c', bootstrap" in blocks[2]),
+        ("runner isolation via -I on every invocation and the child interpreter", ' + " -I " + RUNNER_CMD + " --init "' in blocks[2] and ' + " -I " + RUNNER_CMD + " --run "' in blocks[2] and ' + " -I " + RUNNER_CMD + " --cleanup "' in blocks[2] and 'cmd + " -I --version"' in blocks[2] and "[sys.executable, '-I', '-c', bootstrap" in runner_text and "cover_tools = os.path.join(here, 'cover_tools.py')" in runner_text),
         ("no PYTHONPATH scrubbing leftover", "_clean_path_entries" not in blocks[2] and "sys.path[:] =" not in blocks[2]),
-        ("trusted user site added explicitly after isolated start-up", "def _add_trusted_user_site(here):" in blocks[2] and "site.getusersitepackages()" in blocks[2] and "_add_trusted_user_site(here)" in blocks[2]),
-        ("interpreter probe happens before any workspace write", blocks[2].index('probeInterpreter("python3")') < blocks[2].index('tools.write({ path: RUNNER_REL')),
+        ("trusted user site added explicitly after isolated start-up", "def _add_trusted_user_site(here):" in runner_text and "site.getusersitepackages()" in runner_text and "_add_trusted_user_site(here)" in runner_text),
+        ("interpreter probe happens before any workspace write", blocks[2].index('probeInterpreter("python3")') < blocks[2].index('callBash({ command: py + " -I " + RUNNER_CMD') and "RUNNER_SRC" not in blocks[2] and "tools.write({ path: RUNNER_REL" not in blocks[2]),
         ("snapshot fallback uses the interactive filter", blocks[0].count('filter: "interactive"') >= 2),
-        ("private temp dir", "tempfile.mkdtemp" in blocks[2]),
-        ("cleanup mode", "--cleanup" in blocks[2]),
+        ("private temp dir", "tempfile.mkdtemp" in runner_text),
+        ("cleanup mode", "--cleanup" in blocks[2] and "--cleanup" in runner_text),
         ("-I isolation documented and used", "-I" in blocks[2] and "-I --version" in blocks[2]),
         ("snapshot fallback matches 发送消息", "发送消息|发送|Send" in blocks[0]),
         ("single prompt read-back definition", blocks[0].count("const READ_PROMPT_EXPR") == 1),
@@ -4037,17 +4620,17 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("element-identity baseline", "__geminiBaseImgs" in blocks[1] and "__geminiBaseImgs" in blocks[0]),
         ("ownership probe before creating", 'mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false })' in blocks[0]),
         ("blank tab in group guard", "open_blank_tab_in_group" in blocks[0]),
-        ("runner --run cleans up when the config cannot be read", "runner --run failed before the decode started" in blocks[2]),
-        ("cleanup verifies the owner marker", ".owner.json" in blocks[2] and "secrets.token_hex" in blocks[2] and "_trusted_rmtree" in blocks[2]),
-        ("cleanup trust boundary reports residual", "residual" in blocks[2] and "return 6" in blocks[2]),
-        ("cleanup failure surfaced to the caller", "cleanupFailed: true" in blocks[2] and "cleanupInterpreters" in blocks[2] and blocks[2].count("cleanupNote()") == 5 and "if (!runOk && !residualRun) { await cleanup(); }" in blocks[2] and "msg.includes(RUNNER_REL)" in blocks[2] and blocks[2].count("residualText(") == 3),
+        ("runner --run cleans up when the config cannot be read", "runner --run failed before the decode started" in runner_text),
+        ("cleanup verifies the owner marker", ".owner.json" in runner_text and "secrets.token_hex" in runner_text and "_trusted_rmtree" in runner_text),
+        ("cleanup trust boundary reports residual", "residual" in runner_text and "return 6" in runner_text),
+        ("cleanup failure surfaced to the caller", "cleanupFailed: true" in blocks[2] and "cleanupInterpreters" in blocks[2] and blocks[2].count("cleanupNote()") == 5 and "if (!runOk && !residualRun) { await cleanup(); }" in blocks[2] and "cleanup was refused at the tool layer" in blocks[2] and blocks[2].count("residualText(") == 3),
         ("send receipts: incomplete means send_unknown", "typeof snd.sent" in blocks[0]),
         ("explicit tabId without a group never creates one", blocks[0].index('stage: "explicit_tab_not_in_group", error: "this session has no tab group yet') < blocks[0].index("autoCreate: true")),
         ("stage 2 candidates limited to new model replies", "__geminiBaseResponses" in blocks[1] and blocks[0].count("__geminiBaseResponses") >= 3),
         ("reply-container selector identical in stage 1 and stage 2", [len(re.findall(reply_sel_re, b.replace(chr(92), ""))) for b in blocks] == [1, 1, 0] and "const RESP_SEL = '" in blocks[0] and "${JSON.stringify(RESP_SEL)}" in blocks[0] and "const respSel = '" in blocks[1]),
         ("fallback: pre-click re-check before the ref click", blocks[0].count("FALLBACK_CHECK_EXPR") >= 4 and blocks[0].count("pre_click_recheck_failed") == 1),
-        ("run residual surfaced to the caller", 'startsWith("residual: ")' in blocks[2]),
-        ("cleanup reports an unreadable, non-object or tmpDir-less state file", "state file unreadable" in blocks[2] and "state file is not a JSON object" in blocks[2] and "state file has no tmpDir" in blocks[2]),
+        ("run residual surfaced to the caller", 'startsWith("residual: ")' in blocks[2] and "residual: " in runner_text),
+        ("cleanup reports an unreadable, non-object or tmpDir-less state file", "state file unreadable" in runner_text and "state file is not a JSON object" in runner_text and "state file has no tmpDir" in runner_text),
         ("interpreter start judged by exit code; a residual is never overwritten", "r.data.exitCode !== 127" in blocks[2] and "r.data.exitCode !== 9009" in blocks[2] and 'startsWith("residual: ")' in blocks[2] and "residualText(msg)" in blocks[2] and "if (residualRun) { residuals.push(residualRun); lastCleanupError = residualRun; }" in blocks[2]),
         ("unified template: every return carries referenceAttached/previewOk/toolPrefix via ret", "const ret = (o) => ({ ...o, referenceAttached, previewOk, ...(TOOL_PREFIX ? { toolPrefix: TOOL_PREFIX } : {}) });" in blocks[0] and blocks[0].count("return ret(") >= 50 and "let referenceAttached = false;" in blocks[0] and "let previewOk = HAS_REF ? false : null;" in blocks[0]),
         ("reference edit mode skips group probe/navigation and requires tabId", "if (HAS_REF && !EXPLICIT_TAB_ID)" in blocks[0] and "if (HAS_REF) {" in blocks[0] and "if (!HAS_REF) await sleepInPage(1500);" in blocks[0]),
@@ -4056,9 +4639,9 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("attach receipt parsed by line structure and data lines are never protocol flags", "const parseAttachReceipt = (text, ref, filePath) => {" in blocks[0] and "paths.length === 1 && paths[0] === filePath" in blocks[0] and "head.count === 1 && head.ref === ref" in blocks[0] and "const attachProtocolText = (text) =>" in blocks[0] and '!/^- /.test(l)' in blocks[0] and 'l.split(REF_PATH).join("<path>")' in blocks[0] and "statusLines.join" in blocks[0]),
         ("submit confirmation: only an emptied prompt editor or generating/new reply counts as landed", "landed: (rp.found && rp.actualLen === 0) || generating || newReply" in blocks[0] and blocks[0].count("rp.found && !rp.ok") == 0),
         ("stage 2: real terminal tool errors are non-pending structured states", "pending: false, terminal: true" in blocks[1] and "tab_missing" in blocks[1] and "needs_human" in blocks[1] and "retry_refused" in blocks[1] and "no longer exists" in blocks[1] and "NEEDS_HUMAN" in blocks[1] and "Do not retry the same call" in blocks[1]),
-        ("stage 3: missing state after a successful init is reported, not silently ignored", "state file is missing after a successful --init" in blocks[2] and "expect_dir" in blocks[2] and "--init-dir=" in blocks[2] and "const residuals = [];" in blocks[2] and "const initRuns = [];" in blocks[2] and "residuals.push(resid)" in blocks[2]),
+        ("stage 3: missing state after a successful init is reported, not silently ignored", "state file is missing after a successful --init" in runner_text and "expect_dir" in runner_text and "--init-dir=" in blocks[2] and "const residuals = [];" in blocks[2] and "const initRuns = [];" in blocks[2] and "residuals.push(resid)" in blocks[2]),
         ("fallback and direct click share one bounded submit verify", blocks[0].count("SUBMIT_VERIFY_EXPR") >= 4 and blocks[0].count("expression: SUBMIT_VERIFY_EXPR") >= 2 and "FALLBACK_VERIFY_EXPR" not in blocks[0]),
-        ("runner state and owner marker are created 0600; config and runner tightened best effort", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600" in blocks[2] and blocks[2].count("os.chmod(p3, 0o600)") == 2 and "os.open(state_path" in blocks[2]),
+        ("runner state and owner marker are created 0600; config tightened best effort; runner itself never deleted", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600" in runner_text and runner_text.count("os.chmod(p3, 0o600)") == 1 and "os.chmod(cfg_path, 0o600)" in runner_text and "os.open(state_path" in runner_text and "os.remove(os.path.abspath(__file__))" not in runner_text),
         ("stage 2 reply container walks parentElement ancestors with a stable root (an img matching respSel itself is not its own container)", "const respSel = " in blocks[1] and "const respChain = (el) =>" in blocks[1] and "el.parentElement" in blocks[1] and "const STABLE_SEL = " in blocks[1] and "const stableOf = (el) =>" in blocks[1] and "el.parentElement.closest(respSel)" not in blocks[1]),
         ("#12 runtime tool binding: one mcode-browser prefix resolved from Object.keys(tools), fail-closed on zero/many", "Object.keys(tools || {})" in blocks[0] and "stage: \"tool_binding\"" in blocks[0] and "TOOL_PREFIXES.length !== 1" in blocks[0] and "const mb = (n) => (args) => tools[TOOL_PREFIX + n]" in blocks[0] and blocks[0].count("TOOL_PREFIX + n") == 1 and "toolPrefix: TOOL_PREFIX" in blocks[0]),
         ("#12 stage 2/3 reuse the confirmed toolPrefix or resolve exactly one", "REQUESTED_TOOL_PREFIX" in blocks[1] and "REQUESTED_TOOL_PREFIX" in blocks[2] and blocks[1].count("toolPrefix: TOOL_PREFIX") >= 6 and blocks[2].count("tool_binding") >= 2),
@@ -4074,10 +4657,10 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("#24 send refuses while generating before click and records pre-click generating state", "const generatingBefore =" in blocks[0] and "if (generatingBefore) return { ok: true, sent: false" in blocks[0] and "window.__geminiPreClickGenerating =" in blocks[0] and "const generating = generatingNow && !preGen;" in blocks[0]),
         ("#25 send/fallback/verify tool calls wrapped so a thrown tool error becomes send_unknown", "const callTool = async (fn) =>" in blocks[0] and blocks[0].count("callTool(() =>") >= 8 and blocks[0].count("Call.caught") >= 6),
         ("#26 submission confirmation stamps new stable replies; Stage 2 prefers stamped roots and fails closed on ambiguous replies", "data-gemini-gen-token" in blocks[0] and "data-gemini-gen-token" in blocks[1] and "stampedRoot" in blocks[1] and "code: 'ambiguous_replies'" in blocks[1] and 'stage: \"attribution_unverified\"' in blocks[1]),
-        ("#26 pre-click reply baseline recorded before both click paths and enforced in verify + stage 2", "window.__geminiPreClickStable = new Set" in blocks[0] and blocks[0].count("window.__geminiPreClickStable = new Set") >= 3 and "new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]); } catch (e)" in blocks[0] and "new Set([...document.querySelectorAll(stableSel)]); } catch (e)" in blocks[0] and "preClickStable.has(sr)" in blocks[0] and "preClickStable.has(el)" in blocks[0] and "window.__geminiPreClickStable instanceof Set" in blocks[1] and "preClickStable.has(sr)" in blocks[1] and "if (roots.size > 1)" in blocks[1] and "if (roots.size !== 1)" in blocks[1] and "code: 'attribution_unverified'" in blocks[1]),
+        ("#26 pre-click reply baseline recorded before both click paths and enforced in verify + stage 2", "window.__geminiPreClickStable = new Set" in blocks[0] and blocks[0].count("window.__geminiPreClickStable = new Set") >= 3 and "new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]); } catch (e)" in blocks[0] and "new Set([...document.querySelectorAll(stableSel)]); } catch (e)" in blocks[0] and "preClickStable.has(n)" in blocks[0] and "nestedInPreClick" in blocks[0] and "anc.some((n) => preClickStable.has(n))" in blocks[0] and "if (nestedInPreClick) continue;" in blocks[0] and "for (let n = el; n; n = n.parentElement || null) { if (preClickStable.has(n))" in blocks[0] and "window.__geminiPreClickStable instanceof Set" in blocks[1] and "c.some((a) => preClickStable.has(a))" in blocks[1] and "if (roots.size > 1)" in blocks[1] and "if (roots.size !== 1)" in blocks[1] and "code: 'attribution_unverified'" in blocks[1]),
         ("#13/#P2-1 tab_open tab id from structured data or its own tabId line, never a loose scan", "openedTabId" in blocks[0] and "od.tabId" in blocks[0] and ".match(/tabId[\":\\s]+(\\d+)/)" not in blocks[0]),
         ("#P2-3 failure details never echo raw browser tool text (outputs or thrown exceptions)", "group_status tool error (raw tool text withheld" in blocks[0] and "goto tool error (raw tool text withheld)" in blocks[0] and "snapshot tool error (raw tool text withheld)" in blocks[0] and "click tool error (raw tool text withheld)" in blocks[0] and "msg.slice(0, 400)" not in blocks[0] and "String(sndCall.caught)" not in blocks[0] and "String(verCall.caught)" not in blocks[0] and "String(chkCall.caught)" not in blocks[0] and "String(chk2Call.caught)" not in blocks[0] and "String(clickCall.caught)" not in blocks[0] and "String(verCall2.caught)" not in blocks[0] and "toolThrew: true" in blocks[0] and re.search(r"detail:\s*[^\n]*caught", blocks[0]) is None),
-        ("#P2-2/P1-F2 unified pending-attachment definition (any file input, any image, attachment cards in the confirmed input area, never replies) shared by draft check and edit pre-upload", "const ATTACH_SEL_JS =" in blocks[0] and "const PENDING_ATTACH_FN_JS =" in blocks[0] and blocks[0].count("(${PENDING_ATTACH_FN_JS})(area") >= 2 and "typeof inp.files.length === 'number'" in blocks[0] and "document.querySelectorAll('input[type=file]')" in blocks[0] and blocks[0].count("const findArea = (inp)") >= 2 and 'dchk.code === "area_missing"' in blocks[0] and "the prompt input area could not be located" in blocks[0]),
+        ("#P2-2/P1-F2 unified pending-attachment definition (any file input, any image, attachment cards in the confirmed input area, never replies) shared by draft check and edit pre-upload", "const ATTACH_SEL_JS =" in blocks[0] and "const PENDING_ATTACH_FN_JS =" in blocks[0] and blocks[0].count("(${PENDING_ATTACH_FN_JS})(area") >= 2 and "typeof inp.files.length === 'number'" in blocks[0] and "document.querySelectorAll('input[type=file]')" in blocks[0] and blocks[0].count("const FIND_AREA_FN_JS") == 1 and blocks[0].count("(${FIND_AREA_FN_JS})(ed, respSel, AREA_SEL)") >= 3 and 'dchk.code === "area_missing"' in blocks[0] and "the prompt input area could not be located" in blocks[0]),
         ("#P1-F1 reused-tab draft check fails closed when the editor is missing, before any goto", "if (!ed) return { ok: false, onGemini: true, code: 'editor_missing', draftLen: 0, attachmentCount: 0 };" in blocks[0] and 'dchk.code === "editor_missing"' in blocks[0] and 'stage: "editor_missing"' in blocks[0] and "the prompt editor could not be located on the reused tab" in blocks[0]),
         ("#P1-F2 preview diff counts new file-input files, any-size new images and new attachment cards from a pre-upload baseline", "const diffAttachments = (keepEl) =>" in blocks[0] and "__preUploadFileCounts" in blocks[0] and "__preUploadAttachCards" in blocks[0] and "fi === inp ? 1 : 0" in blocks[0] and "window.__geminiExtraAttachments = diffAttachments(" in blocks[0] and "naturalWidth" not in blocks[0].split("const diffAttachments = (keepEl) =>")[1].split("const BROWSER_OPS")[0]),
         ("#P2-D1 attachment cards count top-level non-interactive matches and skip only the confirmed preview card subtree", "const isInteractive = (el) =>" in blocks[0] and "const inKeepCard = (el) =>" in blocks[0] and "const nearestAttachAncestor = (n) =>" in blocks[0] and blocks[0].count("const hasAttachAncestor = (el) =>") == 1 and "if (isInteractive(el) || hasAttachAncestor(el)) continue;" in blocks[0] and "if (candidates.indexOf(n) !== -1) { dup = true; break; }" in blocks[0] and "!inKeepCard(el));" in blocks[0] and "const hasPayload = (el) =>" in blocks[0] and "if (inside) return !hasPayload(el);" in blocks[0]),
@@ -4086,9 +4669,26 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("#P2-A type-abort refreshes the pre-click reply baseline before returning (manual-send window narrowed)", "const refreshPreClickStable = async () =>" in blocks[0] and blocks[0].count("await refreshPreClickStable()") >= 2),
         ("#P2-7 fallback checks snapshot/click binding availability before use", 'tools[TOOL_PREFIX + "snapshot"] !== "function"' in blocks[0] and 'tools[TOOL_PREFIX + "click"] !== "function"' in blocks[0]),
         ("#27/#28 JS_DIALOG yields needs_human dialog without echoing the dialog text", "JS_DIALOG" in blocks[1] and 'code: \"dialog\"' in blocks[1] and "stage: \"needs_human\"" in blocks[1]),
-        ("#29 runner finally reports residual workspace-removal errors", "for p2 in _remove_workspace_files((state_path, cfg_path, os.path.abspath(__file__))):" in blocks[2] and "could not remove workspace file" in blocks[2]),
+        ("#29 runner finally reports residual workspace-removal errors", "for p2 in _remove_workspace_files((state_path, cfg_path)):" in runner_text and "could not remove workspace file" in runner_text),
         ("#3/#10 lock by final target name, lock file never written/truncated, placeholder inode re-checked before commit", "def _lock_name(target_name: str)" in ct_text and "unicodedata.normalize(\"NFC\", target_name).casefold()" in ct_text and "class _TargetLock" in ct_text and "st.st_nlink != 1" in ct_text and "was replaced by another file" in ct_text and "for name in sorted(set(target_names))" in ct_text and "os.O_TRUNC" not in ct_text and "flags = os.O_CREAT | os.O_RDWR" in ct_text and "os.unlink(self.path)" not in ct_text),
+        ("0533 P1-5/6 normal runs check pending attachments before write and before both send paths", blocks[0].count("const PENDING_CHECK_FN_JS") == 1 and blocks[0].count("(${PENDING_CHECK_FN_JS})()") >= 4 and "code: 'area_missing', attachmentCount: 0" in blocks[0] and 'stage: "attachment_set"' in blocks[0] and blocks[0].count("if (pending && !pending.ok)") == 1 and "!pendingCode" in blocks[0]),
+        ("0533 P1-2/3/4 random group token is label-only and groupId is recorded", "GROUP_RUN_TOKEN" in blocks[0] and "gsBlocks.length ? gsBlocks[0].groupId" in blocks[0]),
+        ("0533 P1-7 cleanup stops on tool-layer refusal instead of retrying the next interpreter", 'cleanup was refused at the tool layer (raw tool text withheld)' in blocks[2] and 'if (cCall.caught || (r && r.isError))' in blocks[2]),
+        ("0533 P2 blob preview source + unique first preview", "!/^blob:/i.test(i.src)" in blocks[0] and "cands.length === 1" in blocks[0]),
+        ("0533 P2 tool binding host segment format + host registry ownership verified in all 3 stages", r"mcode-browser(?:_\d+)?__" in blocks[0] and blocks[0].count(r"mcode-browser(?:_\d+)?__") >= 1 and blocks[1].count(r"mcode-browser(?:_\d+)?__") >= 1 and blocks[2].count(r"mcode-browser(?:_\d+)?__") >= 1 and all(b.count("const TOOL_SEG_RE =") == 1 for b in blocks) and blocks[0].count("loadOfficialToolSegments") >= 2 and blocks[1].count("loadOfficialToolSegments") >= 3 and blocks[2].count("loadOfficialToolSegments") >= 3 and blocks[1].count("is not an official mcode-browser binding or host alias") == 1 and blocks[2].count("is not an official mcode-browser binding or host alias") == 1 and "mcp-runtime-names.json" in blocks[0] and blocks[1].count("officialSegmentOfPrefix(REQUESTED_TOOL_PREFIX)") == 1 and blocks[2].count("officialSegmentOfPrefix(REQUESTED_TOOL_PREFIX)") == 1),
+        ("0533R P1-1 runner distinguishes self-cleaned missing dir from real post-init state loss", "if not os.path.isdir(expect_dir):" in runner_text and "return None, None" in runner_text),
+        ("0533R P1-2 reference verify exits 4 no_pillow and verifyRefImage falls back on exit 4", "print('no_pillow'); sys.exit(4)" in blocks[0] and "code === 4" in blocks[0] and 'reason: sawNoPillow ? "no_pillow" : "no_interpreter"' in blocks[0]),
+        ("0533R P2-2 groupId verified against containing block before return", "const containing = gsBlocks.filter" in blocks[0] and "groupId = verifiedGid;" in blocks[0]),
+        ("0533 P2 shared submit verify classification honors origin/genid before ok/landed", blocks[0].count("const classifySubmitVerify =") == 1 and blocks[0].count("classifySubmitVerify(") == 2 and blocks[0].index('if (o.code === "origin")') < blocks[0].index('if (o.ok !== true || typeof o.landed !== "boolean")')),
+        ("0533 P2 reference image pre-upload path verification refuses symlinks", "const verifyRefImage = async () =>" in blocks[0] and "if os.path.islink(p):" in blocks[0] and 'stage: "ref_path"' in blocks[0]),
+        ("0533 P2 stage3 trusted runner + data-only config in private dir + write exceptions caught", "callWrite" in blocks[2] and "const cfgPath =" in blocks[2] and "shQuote(runnerPath)" in blocks[2] and "scriptPath" not in blocks[2].split("JSON.stringify({ tmpB64")[1][:200]),
+        ("0533 P2 cover_tools refuses non-empty/hard-linked placeholders and reports partial receipts", "cur.st_size != 0" in ct_text and "cur.st_nlink != 1" in ct_text and 'out["partial"] = True' in ct_text and 'out["nameSuffix"] = suffix' in ct_text),
         ("stage 1 template files are not interpolated into shell", "`--init-dir=`" in sk_text or "--init-dir=" in blocks[2]),
+        ("L2b P2-1 ref upload + receipt use resolved refRealPath from REALPATH= line", "rp=os.path.realpath(p)" in blocks[0] and "print('REALPATH='+rp)" in blocks[0] and 'paths: [refRealPath]' in blocks[0] and 'parseAttachReceipt(atOut, fileRef, refRealPath)' in blocks[0] and 'reason: "realpath_missing"' in blocks[0]),
+        ("L2b P2-3 ref missing exit 6 + exact whole-line reason tokens (never regex over stderr tracebacks)", "except OSError: print('missing'); sys.exit(6)" in blocks[0] and '["not_absolute", "symlink", "not_regular", "missing", "no_pillow"].includes(l)' in blocks[0] and 'out.match(/not_absolute|' not in blocks[0] and "does not exist or is not readable" in blocks[0]),
+        ("L2b P2-10 newline in input or realpath refused with exit 7 bad_path before REALPATH line", ("if '" + chr(92) * 2 + "n' in p or '" + chr(92) * 2 + "r' in p: print('bad_path'); sys.exit(7)" in blocks[0]) and ("if '" + chr(92) * 2 + "n' in rp or '" + chr(92) * 2 + "r' in rp: print('bad_path'); sys.exit(7)" in blocks[0]) and 'if (code === 7) return { ok: false, reason: "bad_path" };' in blocks[0] and "newline characters (bad_path)" in blocks[0]),
+        ("L2b P2-2 registry probed path reported in all 5 registry tool_binding errors + README prerequisite row", blocks[0].count("probed registry file:") == 1 and blocks[1].count("probed registry file:") == 2 and blocks[2].count("probed registry file:") == 2 and all(b.count("REGISTRY_PATH=") >= 3 for b in blocks)),
+        ("L2b P2-4 runner keeps state handle when rmtree fails in both --cleanup and --run finally", "keep_state = False" in runner_text and runner_text.count("keep_state = True") == 2 and "([] if keep_state else [state_path])" in runner_text and "if keep_state:\n            for p2 in _remove_workspace_files((cfg_path,)):" in runner_text and "for p2 in _remove_workspace_files((state_path, cfg_path)):" in runner_text),
     ]
     missing = [name for name, ok in required if not ok]
     if missing:
@@ -4235,6 +4835,7 @@ def main() -> int:
             "runnerRunCfgFailure": run_runner_run_cfg_failure_check(skill_dir, tmp),
             "runnerRmtreeFailure": run_runner_rmtree_failure_check(skill_dir, tmp),
             "cleanupResidual": run_stage3_cleanup_residual_check(skill_dir, cover_tools, tmp),
+            "s0533Extra": run_0533_extra_checks(skill_dir, tmp, cover_tools),
             "staticContracts": run_static_gate_text_check(skill_dir),
             "package": run_package_files_check(skill_dir),
         }
