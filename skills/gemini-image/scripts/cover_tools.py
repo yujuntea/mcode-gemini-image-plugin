@@ -311,11 +311,16 @@ def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bo
             targets = []
             for name, kind in group:
                 p = checked(out_dir / name)
+                # Save the verified regular file's identity and permission bits at planning time. The commit re-checks
+                # this exact snapshot; it never re-reads permissions from a path that may have been swapped for a symlink.
+                # Only rwx permission bits are kept (mode & 0o777): setuid/setgid/sticky are never inherited onto the new file.
+                snap = None
                 if os.path.lexists(p):
                     st = os.lstat(p)
                     if stat.S_ISLNK(st.st_mode) or _is_reparse(st) or not stat.S_ISREG(st.st_mode):
                         raise ValueError(f"refusing to overwrite a non-regular file: {p}")
-                targets.append((p, kind, False, None))
+                    snap = (st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode) & 0o777)
+                targets.append((p, kind, False, None, snap))
             return targets, "", locks
         except BaseException:
             _release_locks(locks)
@@ -333,27 +338,53 @@ def plan_targets(out_dir: Path, prefix: str, mode: str, h900: int, overwrite: bo
                 owner = _reserve(p)
                 if owner is None:
                     raise _NameTaken()
-                reserved.append((p, kind, True, owner))
+                reserved.append((p, kind, True, owner, None))
             return reserved, ("" if k == 0 else f"-{k}"), locks
         except _NameTaken:
-            _release([(p, owner) for p, _k, _r, owner in reserved if owner is not None])
+            _release([(p, owner) for p, _k, _r, owner, _s in reserved if owner is not None])
             _release_locks(locks)
         except BaseException:
             # An unexpected failure (OSError, a target escaping out_dir, ...) must not leave placeholders behind.
-            _release([(p, owner) for p, _k, _r, owner in reserved if owner is not None])
+            _release([(p, owner) for p, _k, _r, owner, _s in reserved if owner is not None])
             _release_locks(locks)
             raise
     raise ValueError(f"could not reserve free output names in {out_dir}")
 
 
-def safe_save(im: Image.Image, target: Path, fmt: str, keep_mode: bool = False, expected_owner=None, **kw) -> None:
+_NO_OVERWRITE = object()
+
+
+def _verify_overwrite_target(target: Path, snapshot) -> None:
+    """Re-check the planning-time target snapshot right before commit.
+
+    snapshot is None when the target did not exist at planning; otherwise it is (st_dev, st_ino, rwx-mode) of a verified
+    regular non-symlink file (mode keeps only the rwx bits, never setuid/setgid/sticky). Any change (new file appeared, target disappeared, became a symlink/reparse point/non-regular
+    file, or a different inode) refuses the overwrite; permissions are only ever taken from the saved snapshot.
+    """
+    if snapshot is None:
+        if os.path.lexists(target):
+            raise ValueError(f"the overwrite target {target} changed after planning (a file appeared); refusing to write over it")
+        return
+    try:
+        cur = os.lstat(target)
+    except OSError as e:
+        raise ValueError(f"the overwrite target {target} disappeared before it could be committed: {e}") from e
+    dev, ino, _mode = snapshot
+    if stat.S_ISLNK(cur.st_mode) or _is_reparse(cur) or not stat.S_ISREG(cur.st_mode):
+        raise ValueError(f"the overwrite target {target} changed into a non-regular file or symlink; refusing to write over it")
+    if (cur.st_dev, cur.st_ino) != (dev, ino):
+        raise ValueError(f"the overwrite target {target} was replaced by another file after planning; refusing to write over it")
+
+
+def safe_save(im: Image.Image, target: Path, fmt: str, expected_owner=None, overwrite_snapshot=_NO_OVERWRITE, **kw) -> None:
     """Write through an exclusive temp file in the target directory, then atomically replace.
 
     Permissions: a NEW file (including one that replaces this run's own 0-byte placeholder) stays 0600 — private, and never
-    wider than any umask; only an explicit --overwrite of an existing file keeps that file's mode, so an overwrite can never
-    widen access. For a reserved target, expected_owner is the (st_dev, st_ino) record of this run's placeholder: right
-    before the atomic replace the path must still be that very inode, otherwise the commit is refused and the temp file is
-    removed (another task replaced the placeholder in the meantime).
+    wider than any umask; an explicit --overwrite keeps only the rwx permission bits (mode & 0o777) saved from the verified
+    regular target at planning time and re-checks that target's identity/type right before the replace (a target swapped for a symlink or another
+    file is refused, and permissions are never re-read from an unverified path). For a reserved target, expected_owner is
+    the (st_dev, st_ino) record of this run's placeholder: right before the atomic replace the path must still be that
+    very inode, otherwise the commit is refused and the temp file is removed.
     """
     fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix="." + target.name + ".", suffix=".part")
     try:
@@ -361,11 +392,13 @@ def safe_save(im: Image.Image, target: Path, fmt: str, keep_mode: bool = False, 
             im.save(fh, format=fmt, **kw)
             fh.flush()
             os.fsync(fh.fileno())
-        if keep_mode:
-            try:
-                os.chmod(tmp, stat.S_IMODE(os.lstat(target).st_mode))
-            except OSError:
-                pass
+        if overwrite_snapshot is not _NO_OVERWRITE:
+            _verify_overwrite_target(target, overwrite_snapshot)
+            if overwrite_snapshot is not None:
+                try:
+                    os.chmod(tmp, overwrite_snapshot[2])
+                except OSError:
+                    pass
         if expected_owner is not None:
             try:
                 cur = os.lstat(target)
@@ -457,21 +490,21 @@ def main() -> int:
 
         out_dir.mkdir(parents=True, exist_ok=True)
         targets, suffix, locks = plan_targets(out_dir, prefix, args.mode, h900, args.overwrite)
-        reserved = [(p, owner) for p, _kind, is_reserved, owner in targets if is_reserved and owner is not None]
-        pending = {str(p) for p, _k, is_reserved, _o in targets if is_reserved}
-        for path, kind, is_reserved, owner in targets:
-            keep_mode = not is_reserved
+        reserved = [(p, owner) for p, _kind, is_reserved, owner, _snap in targets if is_reserved and owner is not None]
+        pending = {str(p) for p, _k, is_reserved, _o, _s in targets if is_reserved}
+        for path, kind, is_reserved, owner, overwrite_snap in targets:
             expected_owner = owner if is_reserved else None
+            save_kw = {"expected_owner": expected_owner} if is_reserved else {"overwrite_snapshot": overwrite_snap}
             if kind == "png":
-                safe_save(im, path, "PNG", keep_mode=keep_mode, expected_owner=expected_owner)
+                safe_save(im, path, "PNG", **save_kw)
                 written.append({"file": str(path), "w": w, "h": h})
             elif kind == "jpg900":
-                safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", keep_mode=keep_mode, expected_owner=expected_owner, quality=92)
+                safe_save(crop.resize((900, h900), Image.LANCZOS), path, "JPEG", **save_kw, quality=92)
                 written.append({"file": str(path), "w": 900, "h": h900})
             else:
                 wbig = 2400
                 hbig = max(1, round(wbig / args.aspect))
-                safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", keep_mode=keep_mode, expected_owner=expected_owner, quality=92)
+                safe_save(crop.resize((wbig, hbig), Image.LANCZOS), path, "JPEG", **save_kw, quality=92)
                 written.append({"file": str(path), "w": wbig, "h": hbig})
             # This file is complete: it is no longer a placeholder to release on a later failure.
             pending.discard(str(path))

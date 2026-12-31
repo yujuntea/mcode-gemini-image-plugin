@@ -43,12 +43,21 @@ def main():
     state_path = ''
     if mode == '--init':
         if len(sys.argv) < 3:
-            sys.stderr.write('usage: --init <statePath> | --run <cfgPath> <statePath> | --cleanup <cfgPath> <statePath> [--init-dir=<hex>]\n')
+            sys.stderr.write('usage: --init <statePath> | --run <cfgPath> <statePath> | --cleanup [<cfgPath>] <statePath> [--init-dir=<hex>]\n')
             return 2
         state_path = sys.argv[2]
+    elif mode == '--cleanup':
+        rest = [a for a in sys.argv[2:] if not a.startswith('--init-dir=')]
+        if len(rest) == 1:
+            state_path = rest[0]
+        elif len(rest) == 2:
+            cfg_path, state_path = rest[0], rest[1]
+        else:
+            sys.stderr.write('usage: --init <statePath> | --run <cfgPath> <statePath> | --cleanup [<cfgPath>] <statePath> [--init-dir=<hex>]\n')
+            return 2
     else:
         if len(sys.argv) < 4:
-            sys.stderr.write('usage: --init <statePath> | --run <cfgPath> <statePath> | --cleanup <cfgPath> <statePath> [--init-dir=<hex>]\n')
+            sys.stderr.write('usage: --init <statePath> | --run <cfgPath> <statePath> | --cleanup [<cfgPath>] <statePath> [--init-dir=<hex>]\n')
             return 2
         cfg_path = sys.argv[2]
         state_path = sys.argv[3]
@@ -117,6 +126,29 @@ def main():
             return None, 'state file has no tmpDir; the private directory cannot be located: check ' + tempfile.gettempdir() + ' for gemini_cover_* and remove it manually'
         return handle, None
 
+    def _cleanup_run_state():
+        """Single cleanup path shared by --cleanup and --run's finally: return residual messages, never raise.
+
+        On a failed rmtree the state file handle is KEPT (only the config is removed) so a retry can still locate and
+        remove the private directory; otherwise the state file and any known config path are removed.
+        """
+        residual = []
+        handle, problem = _load_state(expect_dir)
+        if problem:
+            residual.append(problem)
+        keep_state = False
+        if handle:
+            err = _trusted_rmtree(handle)
+            if err:
+                residual.append(err)
+                keep_state = True
+        cfg_files = (cfg_path,) if cfg_path else ()
+        if keep_state:
+            residual.extend(_remove_workspace_files(cfg_files))
+        else:
+            residual.extend(_remove_workspace_files(cfg_files + (state_path,)))
+        return residual
+
     if mode == '--init':
         _add_trusted_user_site(here)
         try:
@@ -174,22 +206,7 @@ def main():
         return 0
 
     if mode == '--cleanup':
-        residual = []
-        handle, problem = _load_state(expect_dir)
-        if problem:
-            residual.append(problem)
-        keep_state = False
-        if handle:
-            err = _trusted_rmtree(handle)
-            if err and not err.startswith('missing handle'):
-                residual.append(err)
-                keep_state = True
-        # The runner itself is a trusted installed script and is NEVER removed: only the state file and the private
-        # config are workspace/run data. On a failed rmtree of a located private dir, KEEP the state handle so a retry
-        # can still locate and remove that directory (only cfg is dropped); otherwise a retry without --init-dir would
-        # exit 0 while the private directory is still on disk.
-        to_remove = [cfg_path] + ([] if keep_state else [state_path])
-        residual.extend(_remove_workspace_files(tuple(to_remove)))
+        residual = _cleanup_run_state()
         if residual:
             sys.stderr.write('residual: ' + '; '.join(residual) + '\n')
             return 6
@@ -222,21 +239,8 @@ def main():
         sys.stderr.write('runner --run failed before the decode started: ' + str(e) + '\n')
         return 5
     finally:
-        handle, problem = _load_state(expect_dir)
-        if problem:
-            sys.stderr.write('residual: ' + problem + '\n')
-        keep_state = False
-        if handle:
-            err = _trusted_rmtree(handle)
-            if err and not err.startswith('missing handle'):
-                sys.stderr.write('residual: ' + err + '\n')
-                keep_state = True
-        if keep_state:
-            for p2 in _remove_workspace_files((cfg_path,)):
-                sys.stderr.write('residual: ' + p2 + '\n')
-        else:
-            for p2 in _remove_workspace_files((state_path, cfg_path)):
-                sys.stderr.write('residual: ' + p2 + '\n')
+        for r in _cleanup_run_state():
+            sys.stderr.write('residual: ' + r + '\n')
 
 
 sys.exit(main())
