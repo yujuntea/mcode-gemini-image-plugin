@@ -1211,6 +1211,14 @@ async function runScenario(cfg) {
           __pv.parentElement = innerCard;
           cards.push(outer, innerCard, sib);
         }
+        if (cfg.outerSiblingCardDirect) {
+          const outer = mkCardEl('attachment-list', composerArea, null);
+          const sib = mkCardEl('attachment-card', outer, () => false);
+          sib.querySelector = (sel) => (/img|input\[type=file\]/.test(String(sel || '')) ? { tagName: 'IMG' } : null);
+          outer.contains = (x) => x === outer || x === sib || x === __pv;
+          __pv.parentElement = outer;
+          cards.push(outer, sib);
+        }
       }
       if (cfg.attachPushesOldReplyLazy) imgs.push(mkImg({ src: 'blob:old-reply-lazy-' + n, w: 1024, alt: '', inArea: true, parentElement: oldReplyNode }));
       if (cfg.attachPushesUserMsgLazy) imgs.push(mkImg({ src: 'blob:user-msg-lazy-' + n, w: 1024, alt: '' }));
@@ -1349,6 +1357,7 @@ async function runScenario(cfg) {
     previewCardNestedOnly: await runScenario({ originOkAtUnhide: true, previewCardShape: 'nestedOnly' }),
     previewCardWithRemove: await runScenario({ originOkAtUnhide: true, previewCardShape: 'withRemove' }),
     outerSiblingCard: await runScenario({ originOkAtUnhide: true, outerSiblingCard: true }),
+    outerSiblingCardDirect: await runScenario({ originOkAtUnhide: true, outerSiblingCardDirect: true }),
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -3010,6 +3019,10 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
     rr = osc["result"]
     if (rr.get("stage") != "attachment_set" or rr.get("ok") is not False or (rr.get("extraAttachments") or 0) < 1 or osc["state"]["sendClicks"]):
         raise AssertionError(f"P2-D1: a new attachment card inside an outer matching container (not the preview's own card) must still be counted as an extra attachment: {osc}")
+    oscd = out["outerSiblingCardDirect"]
+    rr = oscd["result"]
+    if (rr.get("stage") != "attachment_set" or rr.get("ok") is not False or (rr.get("extraAttachments") or 0) < 1 or oscd["state"]["sendClicks"]):
+        raise AssertionError(f"P2-D1: a new attachment card with its own payload inside a matching container that also wraps the preview directly must still be counted: {oscd}")
 
     em = out["editorMissing"]
     # With the prompt editor missing, upload preparation stops at editor_missing BEFORE any attach_files call: nothing is
@@ -4058,7 +4071,7 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("#P2-2/P1-F2 unified pending-attachment definition (any file input, any image, attachment cards in the confirmed input area, never replies) shared by draft check and edit pre-upload", "const ATTACH_SEL_JS =" in blocks[0] and "const PENDING_ATTACH_FN_JS =" in blocks[0] and blocks[0].count("(${PENDING_ATTACH_FN_JS})(area") >= 2 and "typeof inp.files.length === 'number'" in blocks[0] and "document.querySelectorAll('input[type=file]')" in blocks[0] and blocks[0].count("const findArea = (inp)") >= 2 and 'dchk.code === "area_missing"' in blocks[0] and "the prompt input area could not be located" in blocks[0]),
         ("#P1-F1 reused-tab draft check fails closed when the editor is missing, before any goto", "if (!ed) return { ok: false, onGemini: true, code: 'editor_missing', draftLen: 0, attachmentCount: 0 };" in blocks[0] and 'dchk.code === "editor_missing"' in blocks[0] and 'stage: "editor_missing"' in blocks[0] and "the prompt editor could not be located on the reused tab" in blocks[0]),
         ("#P1-F2 preview diff counts new file-input files, any-size new images and new attachment cards from a pre-upload baseline", "const diffAttachments = (keepEl) =>" in blocks[0] and "__preUploadFileCounts" in blocks[0] and "__preUploadAttachCards" in blocks[0] and "fi === inp ? 1 : 0" in blocks[0] and "window.__geminiExtraAttachments = diffAttachments(" in blocks[0] and "naturalWidth" not in blocks[0].split("const diffAttachments = (keepEl) =>")[1].split("const BROWSER_OPS")[0]),
-        ("#P2-D1 attachment cards count top-level non-interactive matches and skip only the confirmed preview card subtree", "const isInteractive = (el) =>" in blocks[0] and "const inKeepCard = (el) =>" in blocks[0] and "const nearestAttachAncestor = (n) =>" in blocks[0] and blocks[0].count("const hasAttachAncestor = (el) =>") == 1 and "if (isInteractive(el) || hasAttachAncestor(el)) continue;" in blocks[0] and "if (candidates.indexOf(n) !== -1) { dup = true; break; }" in blocks[0] and "!inKeepCard(el));" in blocks[0]),
+        ("#P2-D1 attachment cards count top-level non-interactive matches and skip only the confirmed preview card subtree", "const isInteractive = (el) =>" in blocks[0] and "const inKeepCard = (el) =>" in blocks[0] and "const nearestAttachAncestor = (n) =>" in blocks[0] and blocks[0].count("const hasAttachAncestor = (el) =>") == 1 and "if (isInteractive(el) || hasAttachAncestor(el)) continue;" in blocks[0] and "if (candidates.indexOf(n) !== -1) { dup = true; break; }" in blocks[0] and "!inKeepCard(el));" in blocks[0] and "const hasPayload = (el) =>" in blocks[0] and "if (inside) return !hasPayload(el);" in blocks[0]),
         ("#P2-F1 stage 2/3 tool errors return fixed withheld text only", "temporary browser tool error (raw tool text withheld)" in blocks[1] and "const TERMINAL_MSG =" in blocks[1] and "errText.slice(0, 400)" not in blocks[1] and "error: errText" not in blocks[1] and blocks[2].count("raw tool text withheld") >= 6 and 'String((init && init.output) || "").slice(0, 300)' not in blocks[2] and 'String(wrB64.output || "").slice(0, 300)' not in blocks[2]),
         ("#P2-F2 cleanup only trusts a numeric exit code 0; unknown receipts surface cleanupFailed with fixed text", 'typeof r.data.exitCode === "number" && r.data.exitCode === 0' in blocks[2] and "cleanup returned no successful exit code (raw tool text withheld)" in blocks[2] and "the cleanup bash call threw (raw tool text withheld)" in blocks[2] and "!(r.data && r.data.exitCode !== 0)" not in blocks[2]),
         ("#P2-A type-abort refreshes the pre-click reply baseline before returning (manual-send window narrowed)", "const refreshPreClickStable = async () =>" in blocks[0] and blocks[0].count("await refreshPreClickStable()") >= 2),

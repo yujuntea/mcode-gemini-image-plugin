@@ -260,16 +260,19 @@ const PREVIEW_FINDER_FN_JS = `() => {
     const keepCard = keepEl ? nearestAttachAncestor(keepEl) : null;
     // Only the confirmed preview's own attachment card is excluded: elements inside it (labels, remove buttons) are part of
     // that preview. A separate new card inside an outer matching container (or a sibling of the preview card) is NOT skipped.
+    const hasPayload = (el) => { try { return !!(typeof el.querySelector === 'function' && el.querySelector('img, input[type=file]')); } catch (e) { return false; } };
     const inKeepCard = (el) => {
       if (!keepEl || !el) return false;
       if (el === keepEl || containsKeep(el)) return true;
       if (keepCard) {
         if (el === keepCard) return true;
-        try { if (typeof keepCard.contains === 'function' && keepCard.contains(el)) return true; } catch (e) {}
+        let inside = false;
+        try { inside = !!(typeof keepCard.contains === 'function' && keepCard.contains(el)); } catch (e) {}
+        if (inside) return !hasPayload(el);
         return false;
       }
       const near = nearestAttachAncestor(el);
-      if (near) { try { if (typeof near.contains === 'function' && near.contains(keepEl)) return true; } catch (e) {} }
+      if (near) { try { if (typeof near.contains === 'function' && near.contains(keepEl)) return !hasPayload(el); } catch (e) {} }
       return false;
     };
     try {
