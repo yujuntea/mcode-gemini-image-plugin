@@ -395,17 +395,21 @@ def safe_save(im: Image.Image, target: Path, fmt: str, expected_owner=None, over
     """
     fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix="." + target.name + ".", suffix=".part")
     try:
+        tmp_identity = None
         with os.fdopen(fd, "wb") as fh:
             im.save(fh, format=fmt, **kw)
             fh.flush()
             os.fsync(fh.fileno())
-        if overwrite_snapshot is not _NO_OVERWRITE:
-            _verify_overwrite_target(target, overwrite_snapshot)
-            if overwrite_snapshot is not None:
-                try:
-                    os.chmod(tmp, overwrite_snapshot[2])
-                except OSError:
-                    pass
+            tmp_identity = os.fstat(fh.fileno())
+            if overwrite_snapshot is not _NO_OVERWRITE:
+                _verify_overwrite_target(target, overwrite_snapshot)
+                if overwrite_snapshot is not None:
+                    # Set the saved rwx bits on the STILL-OPEN temp fd (never by path, so a swapped temp path can never be
+                    # chmod-ed). Platforms without os.fchmod skip the mode copy instead of falling back to os.chmod(path).
+                    try:
+                        os.fchmod(fh.fileno(), overwrite_snapshot[2])
+                    except (AttributeError, OSError):
+                        pass
         if expected_owner is not None:
             try:
                 cur = os.lstat(target)
@@ -421,6 +425,19 @@ def safe_save(im: Image.Image, target: Path, fmt: str, expected_owner=None, over
                 raise ValueError(f"the reserved placeholder {target} is no longer empty; refusing to overwrite another program's content")
             if cur.st_nlink != 1:
                 raise ValueError(f"the reserved placeholder {target} has {cur.st_nlink} hard links; refusing to write over it")
+        # The commit path must still be the very temp file that was written (saved fstat identity, regular non-link file).
+        try:
+            cur_tmp = os.lstat(tmp)
+        except OSError as e:
+            raise ValueError(f"the temporary output file {tmp} disappeared before commit: {e}") from e
+        if (
+            stat.S_ISLNK(cur_tmp.st_mode)
+            or _is_reparse(cur_tmp)
+            or not stat.S_ISREG(cur_tmp.st_mode)
+            or tmp_identity is None
+            or (cur_tmp.st_dev, cur_tmp.st_ino) != (tmp_identity.st_dev, tmp_identity.st_ino)
+        ):
+            raise ValueError(f"the temporary output file {tmp} was replaced or is not the file that was written; refusing to commit it")
         os.replace(tmp, target)
     except BaseException:
         try:

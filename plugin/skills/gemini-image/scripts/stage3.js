@@ -126,6 +126,14 @@ const interpreterStarted = (r) => !!(r && !r.isError && r.data && typeof r.data.
 // directory and state file (even when its receipt lacks a numeric exit code or exits non-zero after starting), so the
 // interpreter is remembered for a BOUND cleanup; cleanup() itself refuses any --cleanup without this run's --init-dir.
 const interpreterMayHaveRun = (r) => !!(r && !r.isError && !launchFailed(r));
+// B8: an --init that exited 3 (no Pillow) / 126 / 127 / 9009 without printing any residual line created nothing, so it must
+// NOT be registered for cleanup and must not trigger the missing-handle cleanup warning. Real residual lines always stay.
+const interpreterCreatedNothing = (r) => {
+  if (!r || r.isError) return false;
+  const code = r.data && typeof r.data.exitCode === 'number' ? r.data.exitCode : null;
+  if (!(code === 3 || code === 126 || code === 127 || code === 9009)) return false;
+  return !residualText(String(r.output || ""));
+};
 // A bash tool that moved a long-running command to the background reports status "background" with a taskId instead of
 // an exit code: never treat that as a failure, and never run cleanup concurrently with the still-running runner.
 const backgroundReceipt = (r) => {
@@ -170,9 +178,9 @@ let initToolCaught = !!initCall.caught;
 // A background --init receipt is checked BEFORE any failure/fallback classification: the runner is still running in the
 // background, so it must neither be treated as failed nor trigger a second concurrent --init with another interpreter.
 const initBgEarly = backgroundReceipt(init);
-if (initBgEarly) return { ok: false, pending: true, stage: "runner_pending", taskId: initBgEarly.taskId, stateFile: STATE_REL, error: "the Stage 3 runner --init is still running in the background; wait for it to finish (read the background task output) and re-verify before retrying — nothing was decoded or treated as failed", interpreter: py, tabId, browser: BROWSER };
+if (initBgEarly) return { ok: false, pending: true, stage: "runner_pending", taskId: initBgEarly.taskId, stateFile: STATE_REL, error: "the Stage 3 runner --init is still running in the background; wait for it to finish (read the background task output) and re-verify before retrying — do NOT re-run Stage 3 before that background task is confirmed finished, otherwise the old private directory is left behind; nothing was decoded or treated as failed", interpreter: py, tabId, browser: BROWSER };
 initRuns.push({ py, r: init });
-if (interpreterMayHaveRun(init)) cleanupInterpreters.push(py);
+if (interpreterMayHaveRun(init) && !interpreterCreatedNothing(init)) cleanupInterpreters.push(py);
 let initDenied = !!(initCall.caught || (init && init.isError));
 const initExitCode = init && init.data && typeof init.data.exitCode === "number" ? init.data.exitCode : null;
 const initText = String((init && (init.output || (init.error && init.error.message))) || "");
@@ -205,10 +213,10 @@ if (initFailed) {
         // check exists to avoid). Residuals only, never a cleanup attempt.
         for (const attempt of initRuns) { const t = residualText(String((attempt.r && attempt.r.output) || "")); if (t) residuals.push(t); }
         const bg2Parts = residuals.filter((v, i, a) => a.indexOf(v) === i);
-        return { ok: false, pending: true, stage: "runner_pending", taskId: initBg2.taskId, stateFile: STATE_REL, error: "the Stage 3 runner --init is still running in the background; wait for it to finish (read the background task output) and re-verify before retrying — nothing was decoded or treated as failed", ...(bg2Parts.length ? { cleanupFailed: true, cleanupError: bg2Parts.join("; ").slice(0, 600) } : {}), interpreter: py, tabId, browser: BROWSER };
+        return { ok: false, pending: true, stage: "runner_pending", taskId: initBg2.taskId, stateFile: STATE_REL, error: "the Stage 3 runner --init is still running in the background; wait for it to finish (read the background task output) and re-verify before retrying — do NOT re-run Stage 3 before that background task is confirmed finished, otherwise the old private directory is left behind; nothing was decoded or treated as failed", ...(bg2Parts.length ? { cleanupFailed: true, cleanupError: bg2Parts.join("; ").slice(0, 600) } : {}), interpreter: py, tabId, browser: BROWSER };
       }
       initRuns.push({ py, r: init });
-      if (interpreterMayHaveRun(init)) cleanupInterpreters.push(py);
+      if (interpreterMayHaveRun(init) && !interpreterCreatedNothing(init)) cleanupInterpreters.push(py);
       initDenied = !!(initCall2.caught || (init && init.isError));
     }
   }
@@ -217,17 +225,37 @@ if (initFailed) {
 // still decodes (and the residual is reported separately through cleanupNote).
 const parseReceiptObj = (text) => {
   const lines = String(text || "").split(String.fromCharCode(10));
+  const firstObject = (t) => {
+    // Whole-line JSON.parse first: a clean receipt parses even when paths contain braces or quotes.
+    try { const v = JSON.parse(t); if (v && typeof v === "object" && !Array.isArray(v)) return v; } catch (e) {}
+    // Fallback: scan for the first balanced {...} while skipping string contents and escapes, so a lone brace inside a
+    // filename or a glued "residual: ..." diagnostic after the JSON can never break the structure.
+    for (let start = 0; start < t.length; start++) {
+      if (t.charAt(start) !== "{") continue;
+      let depth = 0, inStr = false, esc = false, end = -1;
+      for (let k = start; k < t.length; k++) {
+        const ch = t.charAt(k);
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === "\\") esc = true;
+          else if (ch === "\"") inStr = false;
+          continue;
+        }
+        if (ch === "\"") { inStr = true; continue; }
+        if (ch === "{") depth += 1;
+        else if (ch === "}") { depth -= 1; if (depth === 0) { end = k; break; } }
+      }
+      if (end <= start) continue;
+      try { const v = JSON.parse(t.slice(start, end + 1)); if (v && typeof v === "object" && !Array.isArray(v)) return v; } catch (e) {}
+      break;
+    }
+    return null;
+  };
   for (let i = lines.length - 1; i >= 0; i--) {
     const t = lines[i].trim();
     if (!t.startsWith("{")) continue;
-    let depth = 0;
-    let end = -1;
-    for (let k = 0; k < t.length; k++) {
-      if (t.charAt(k) === "{") depth += 1;
-      else if (t.charAt(k) === "}") { depth -= 1; if (depth === 0) { end = k; break; } }
-    }
-    if (end <= 0) continue;
-    try { const v = JSON.parse(t.slice(0, end + 1)); if (v && typeof v === "object" && !Array.isArray(v)) return v; } catch (e) {}
+    const v = firstObject(t);
+    if (v) return v;
   }
   return null;
 };
@@ -307,7 +335,7 @@ if (wrCfgCall.caught || (wrCfgCall.value && wrCfgCall.value.isError)) {
 const runCall = await callBash({ command: py + " -I " + RUNNER_CMD + " --run " + shQuote(cfgPath) + " " + shQuote(STATE_REL) + expectArg });
 const run = runCall.caught ? { isError: true, output: runCall.caught } : runCall.value;
 const runBg = backgroundReceipt(run);
-if (runBg) return { ok: false, pending: true, stage: "runner_pending", taskId: runBg.taskId, stateFile: STATE_REL, configPath: cfgPath, error: "the Stage 3 decode runner is still running in the background; wait for that task to finish (its finally block cleans the temp directory) before deciding anything — cleanup was not run concurrently and the run is NOT treated as failed", interpreter: py, toolPrefix: TOOL_PREFIX, tabId, browser: BROWSER };
+if (runBg) return { ok: false, pending: true, stage: "runner_pending", taskId: runBg.taskId, stateFile: STATE_REL, configPath: cfgPath, error: "the Stage 3 decode runner is still running in the background; wait for that task to finish (its finally block cleans the temp directory) before deciding anything — do NOT re-run Stage 3 before that background task is confirmed finished, otherwise the old private directory is left behind; cleanup was not run concurrently and the run is NOT treated as failed", interpreter: py, toolPrefix: TOOL_PREFIX, tabId, browser: BROWSER };
 if (!run || run.isError) {
   await cleanup();
   return { ok: false, error: "the decode runner could not be started", detail: "the decode runner could not be started (raw tool text withheld)", ...cleanupNote(), interpreter: py, tabId, browser: BROWSER };

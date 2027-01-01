@@ -44,7 +44,7 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
       if (!preClickStable) return { ok: false, fatal: true, code: 'attribution_unverified', error: "the pre-click reply baseline (window.__geminiPreClickStable) is missing; refusing to attribute any new reply to this run" };
       ${REPLY_ROOT_HELPERS_JS}
       const isGenAlt = (el) => /AI\\s*generated|AI\\s*生成/i.test(el.alt || '');
-      const inComposer = (el) => !!(el.closest && el.closest(${JSON.stringify(AREA_SEL_JS)}));
+      const inComposer = ${IN_COMPOSER_FN_JS};
       const isNew = (i) => i.src && !base.has(i.src) && !(baseImgs && baseImgs.has(i));
       const bigEnough = (i) => Math.max(i.naturalWidth || 0, i.naturalHeight || 0) >= 800 && (i.getBoundingClientRect().width || 0) > 100;
       // Enumerate ALL new outermost model-reply roots since the pre-click baseline — not only roots that already hold a
@@ -75,8 +75,14 @@ while (Date.now() - t0 < MAX_WAIT_MS) {
           const pool = all.filter((i) => isNew(i) && !/预览图|preview/i.test(i.alt || '') && bigEnough(i) && !inComposer(i) && stableOf(i) === root);
           if (pool.length) {
             const target = pool[pool.length - 1];
+            const candSrc = target.src;
             if (window.__geminiGenId !== EXPECTED) return { ok: false, fatal: true, code: 'genid', expected: EXPECTED, actual: window.__geminiGenId || null, error: "the page generation id changed while waiting; refusing to read another run's image" };
             try { await target.decode(); } catch (e) {}
+            // Re-enumerate the reply roots AFTER the async decode: another reply may have appeared, or the candidate may
+            // have moved to another root / changed src / detached. Re-check before writing anything to the canvas.
+            const rootsAfter = newRoots();
+            if (rootsAfter.length > 1) return { ok: false, fatal: true, code: 'ambiguous_replies', replies: rootsAfter.length, error: "multiple new model replies appeared since the pre-click baseline; refusing to guess which one belongs to this run" };
+            if (rootsAfter.length !== 1 || rootsAfter[0] !== root || target.isConnected === false || target.src !== candSrc || stableOf(target) !== root) { await sleep(1000); continue; }
             const c = document.createElement('canvas');
             c.width = target.naturalWidth; c.height = target.naturalHeight;
             c.getContext('2d').drawImage(target, 0, 0);

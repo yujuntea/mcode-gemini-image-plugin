@@ -1,10 +1,8 @@
 const PROMPT = inputs.prompt;
 const ASPECT = inputs.aspectRatio || "16:9";
-const GROUP_TASK = inputs.groupTask || "Gemini 生图";
 const __browserRes = normalizeBrowserParam(inputs.browser);
 const BROWSER = __browserRes.ok ? __browserRes.browser : "chrome";
 const SEND_CONFIRMED = inputs.sendConfirmed === true;
-const GROUP_SERIAL_CONFIRMED = inputs.serialGroupConfirmed === true;
 const RAW_TAB_ID = inputs.tabId;
 const TAB_ID_PROVIDED = !(RAW_TAB_ID === undefined || RAW_TAB_ID === null || RAW_TAB_ID === "");
 const RAW_REF = inputs.refImagePath;
@@ -26,15 +24,14 @@ if (!PROMPT || typeof PROMPT !== "string") return ret({ ok: false, stage: "valid
 if (!/^\d+:\d+$/.test(ASPECT)) return ret({ ok: false, stage: "validate", error: "inputs.aspectRatio must look like 16:9" });
 if (!__browserRes.ok) return ret({ ok: false, stage: "validate", error: 'inputs.browser must be "chrome" or "edge"' });
 if (HAS_REF && !REF_PATH) return ret({ ok: false, stage: "validate", error: "inputs.refImagePath must be a non-empty string when provided" });
+// inputs.tabId is the caller's authorized tab (positive integer). A missing or invalid value is reported as
+// tab_required AFTER the send-authorization gate and BEFORE resolveBrowserBinding / any bash or browser call.
 let EXPLICIT_TAB_ID = null;
 if (TAB_ID_PROVIDED) {
   const rawStr = String(RAW_TAB_ID).trim();
   const n = typeof RAW_TAB_ID === "number" ? RAW_TAB_ID : (/^\d+$/.test(rawStr) ? Number(rawStr) : NaN);
-  if (!Number.isSafeInteger(n) || n <= 0) return ret({ ok: false, stage: "validate", error: "inputs.tabId must be a positive integer tab id; omit it to open a new tab" });
-  EXPLICIT_TAB_ID = n;
+  if (Number.isSafeInteger(n) && n > 0) EXPLICIT_TAB_ID = n;
 }
-// A reference-image edit WITHOUT inputs.tabId reuses the normal generation group ownership + serial confirmation flow
-// below to open a fresh workbench; an explicit tabId edits that caller-owned tab directly.
 // Optional same-origin workbench URL override (e.g. https://gemini.google.com/image?hl=en to force the English UI); default stays /image
 const WORKBENCH_URL = (typeof inputs.workbenchUrl === "string" && inputs.workbenchUrl.trim()) ? inputs.workbenchUrl.trim() : "https://gemini.google.com/image";
 if (!/^https:\/\/gemini\.google\.com(\/[^\s]*)?$/.test(WORKBENCH_URL)) return ret({ ok: false, stage: "validate", error: "inputs.workbenchUrl must be an https://gemini.google.com URL with no whitespace (e.g. https://gemini.google.com/image?hl=en)" });
@@ -57,20 +54,22 @@ if (SEND_CONFIRMED !== true) {
     browser: BROWSER,
   });
 }
+// This plugin never opens tabs: without a caller-supplied positive integer inputs.tabId it stops here, before the
+// browser binding is resolved (resolveBrowserBinding shells out via tools.bash) and before any browser call, file
+// write, reference-image verification or snapshot creation.
+if (!EXPLICIT_TAB_ID) {
+  return ret({ ok: false, stage: "tab_required", error: "this plugin never opens tabs: open a Gemini workbench tab yourself (for example with your own browser tool) and pass its id as inputs.tabId; nothing was opened, navigated, typed or sent" });
+}
 const GEN_ID = (HAS_REF ? "edit_" : "") + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
 const UP_TOKEN = "geu_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
 const UP_LABEL = "gemini-edit-upload-" + UP_TOKEN;
-// The group title is the stable, readable task name (the host's one-group-per-session contract; a random per-run
-// prefix would rename the shared group on every probe). Per-run uniqueness lives only in GEN_ID / tab ownership checks.
-// Auto tab_open cannot atomically guarantee a brand-new tab (another task could insert a blank tab between probe and
-// tab_open), so callers must explicitly confirm serial use of this session's group before any auto tab_open.
-const GROUP_HEADER_RE = /^Your MiniMax Code tab group\b.*\(groupId\s+(\d+),\s*\d+\s+tab\(s\)/;
 // Single definition of a pending (unsent) attachment inside the confirmed prompt input area: any file held by any file
 // input (any accept type, including PDF/documents), any image in the area (no size threshold), and file-card / attachment
 // elements. Shared by the reused-tab draft check, the edit pre-upload check and the preview extra-attachment check.
 const ATTACH_SEL_JS = '[data-test-id*="attachment"], [class*="attachment"], [class*="file-chip"], [class*="file-preview"], [class*="file-card"], [class*="upload-chip"], [class*="upload-file"], [class*="attached-file"]';
 // Dedicated operation controls (remove / close / select / replace ...) inside or beside a card are skipped, but a clickable
 // document attachment card itself is still an attachment: never exclude a whole card just because it has a button role.
+const HAS_FILE_FN_JS = `(s) => /[.](?:[A-Za-z][A-Za-z0-9]{1,7}|[0-9](?:z|gp|g2)|[chmrd])(?:$|[^A-Za-z0-9])/i.test(String(s == null ? '' : s))`;
 const ATTACH_OP_FN_JS = `(el) => {
   const interactive = (n) => { try { return !!(typeof n.matches === 'function' && n.matches('button, [role="button"], input, select, textarea, a[href]')); } catch (e) { return false; } };
   const partsOf = (n) => {
@@ -93,7 +92,7 @@ const ATTACH_OP_FN_JS = `(el) => {
   // always belongs to an attachment card, never to an operation control. Real extensions include letter-led ones of
   // any length (pdf, docx, c, h) and digit-led archives/videos (7z, 3gp), while size/version/abbreviation tokens such
   // as 1.5MB, v2.1 and e.g. are NOT file names.
-  const hasFile = (s) => /[.](?:[A-Za-z][A-Za-z0-9]{1,7}|[0-9](?:z|gp|g2)|[chmrd])(?:$|[^A-Za-z0-9])/i.test(s);
+  const hasFile = ${HAS_FILE_FN_JS};
   if (parts.some(hasFile)) return false;
   // A short label led by an operation verb (or its Chinese equivalent) is an operation control: leading glyph/space
   // decoration (×, ✕, X) and descriptive suffixes (file size, version) are tolerated as long as no file name is
@@ -182,6 +181,7 @@ const PREVIEW_FINDER_FN_JS = `() => {
     const baseOf = (el) => { let n = 0; for (const x of baseFileCounts) { if (x && x.el === el) { n = (typeof x.n === "number" ? x.n : 0); break; } } return n; };
     const isAttachMatch = (n) => { if (!n) return false; try { if (typeof n.matches === 'function' && n.matches(ATTACH_SEL)) return true; } catch (e) {} try { const cls = typeof n.getAttribute === 'function' ? (n.getAttribute('class') || '') : ''; const tid = typeof n.getAttribute === 'function' ? (n.getAttribute('data-test-id') || '') : ''; return /attachment|file-chip|file-preview|file-card|upload-chip|upload-file|attached-file/i.test(String(cls) + ' ' + String(tid)); } catch (e) { return false; } };
     const isOpControl = ${ATTACH_OP_FN_JS};
+    const hasFile = ${HAS_FILE_FN_JS};
     const containsEl = (a, b) => {
       if (!a || !b) return false;
       if (a === b) return true;
@@ -221,7 +221,7 @@ const PREVIEW_FINDER_FN_JS = `() => {
         if (/remove|delete|close|dismiss|name|label|thumb|size|icon/i.test(c)) return true;
         let txt = '';
         try { txt = String(el.innerText || el.textContent || '').trim(); } catch (e) {}
-        return !/[.][A-Za-z][A-Za-z0-9]{1,7}(?:$|[^A-Za-z0-9])/.test(txt);
+        return !hasFile(txt);
       }
       return false;
     };
@@ -238,9 +238,6 @@ const PREVIEW_FINDER_FN_JS = `() => {
         if (!img || img === keepEl || img.isConnected === false || !img.src || inReply(img) || !within(img)) continue;
         if (preSrcs && preSrcs.has(img.src)) continue;
         if (preImgs && preImgs.has(img)) continue;
-        if (keepCard && containsEl(keepCard, img) && !isCardish(img) && !isInteractive(img) && !containsEl(img, keepEl)) {
-          if (!hasPayload(img) && !/card|attachment|preview/i.test(classOf(img))) continue;
-        }
         extra += 1;
       }
     } catch (e) {}
@@ -281,7 +278,7 @@ const shQuoteRef = (s) => '"' + String(s).replace(/(["\\$`])/g, "\\$1") + '"';
 const __bindRes = await resolveBrowserBinding(null);
 if (!__bindRes.ok) return ret({ ...__bindRes, browser: BROWSER });
 TOOL_PREFIX = __bindRes.prefix;
-const REQUIRED_OPS = EXPLICIT_TAB_ID ? (HAS_REF ? ["evaluate", "snapshot", "attach_files"] : ["evaluate", "goto"]) : (HAS_REF ? ["group_status", "tab_open", "goto", "evaluate", "snapshot", "attach_files"] : ["group_status", "tab_open", "goto", "evaluate"]);
+const REQUIRED_OPS = HAS_REF ? ["evaluate", "snapshot", "attach_files"] : ["evaluate", "goto"];
 const missingOps = REQUIRED_OPS.filter((op) => typeof tools[TOOL_PREFIX + op] !== "function");
 if (missingOps.length) return ret({ ok: false, stage: "tool_binding", error: "the mcode-browser binding " + TOOL_PREFIX + " is missing required tools: " + missingOps.join(", "), browser: BROWSER });
 const mb = (n) => (args) => tools[TOOL_PREFIX + n]({ ...(args || {}), browser: BROWSER });
@@ -291,37 +288,8 @@ function unwrap(r) {
 }
 // Safe diagnostics: a tool returning undefined / null must never make JSON.stringify(...).slice throw.
 const diag = (x) => { let d; try { d = typeof x === "string" ? x : JSON.stringify(x); } catch (e) { d = String(x); } if (d === undefined) d = "undefined"; return String(d).slice(0, 300); };
-// Group errors (probe/create) classify NEEDS_HUMAN / not-connected from BOTH a thrown call and an error receipt, while
-// the public detail stays fixed and sanitized.
-const classifyGroupError = (call, r) => {
-  const texts = [];
-  if (call && call.caught) texts.push(String(call.caught));
-  if (r) { texts.push(String(r.output || "")); if (r.error && r.error.message) texts.push(String(r.error.message)); }
-  const s = texts.join("\n");
-  return { needsHuman: /NEEDS_HUMAN|need_human|human handoff|not connected|ENOENT|还没连上/i.test(s) };
-};
-// Previously kept groups (optional inputs.keptGroupIds): after this run touched the shared group (group_status/tab_open),
-// re-apply the non-closing keep so probing never silently drops another task's/user's kept state — on early exits too.
-const KEPT_GROUP_IDS = [];
-try {
-  if (Array.isArray(inputs.keptGroupIds)) for (const v of inputs.keptGroupIds) { const n = Number(v); if (Number.isSafeInteger(n) && n > 0 && !KEPT_GROUP_IDS.includes(n)) KEPT_GROUP_IDS.push(n); }
-} catch (e) {}
-let groupTouched = false;
-const restoreKeptGroups = async () => {
-  if (!groupTouched || !KEPT_GROUP_IDS.length) return null;
-  if (!TOOL_PREFIX || typeof tools[TOOL_PREFIX + "group_done"] !== "function") return { restored: false, reason: "group_done_unavailable", groupIds: KEPT_GROUP_IDS.slice() };
-  const failed = [];
-  for (const gid of KEPT_GROUP_IDS) {
-    const c = await callTool(() => tools[TOOL_PREFIX + "group_done"]({ groupId: gid, keep: true, browser: BROWSER }));
-    const r = c.value;
-    const txt = String((r && r.output) || "");
-    if (c.caught || !r || r.isError || !(txt.includes("Kept ") && txt.includes("tab(s) in group"))) failed.push(gid);
-  }
-  return failed.length ? { restored: false, failedGroupIds: failed } : { restored: true, groupIds: KEPT_GROUP_IDS.slice() };
-};
-const retGroup = async (o) => { const keep = await restoreKeptGroups(); return ret(keep ? { ...o, keptGroupRestore: keep } : o); };
-// Terminal-receipt return for Stage 1 only (it wraps retGroup); Stage 2/3 use terminalReceiptOf + their own return shapes.
-const terminalRet = async (o, hit, fallbackCode) => await retGroup(terminalData(o, hit, fallbackCode));
+// Legacy optional group inputs (groupTask / serialGroupConfirmed / keptGroupIds) are accepted but ignored: this plugin
+// never opens tabs and never creates, reuses or keeps any tab group.
 // ONE shared input-area locator (review #21): every stage that must find the explicit prompt input area uses this same
 // definition instead of maintaining a divergent copy. It walks up from the prompt editor and returns the nearest ancestor
 // that has explicit input-area semantics, encloses both the editor and the upload control and holds no model reply.
@@ -372,196 +340,36 @@ const DRAFT_CHECK_EXPR = `(() => {
   return { ok: true, onGemini: true, draftLen: norm(raw).length, attachmentCount: att.count, busy };
 })()`;
 
-// Shared strict group_status block parser (first probe, explicit-tab ownership check, auto-create and second check).
-const parseGroupBlocks = (text) => {
-  const blocks = [];
-  let cur = null;
-  for (const ln of String(text || "").split("\n")) {
-    const tl = ln.match(/^\s*•\s+tabId\s+(\d+)\s*:(.*)$/);
-    const h = tl ? null : ln.trim().match(GROUP_HEADER_RE);
-    if (h) { cur = { groupId: Number(h[1]), tabIds: [], unownedTabIds: [] }; blocks.push(cur); continue; }
-    if (!cur) continue;
-    if (tl) {
-      const id = Number(tl[1]);
-      cur.tabIds.push(id);
-      // A tab line reads: • tabId N: "title" (url) [active]. A URL the host will not reveal prints an approval marker instead of (url).
-      // Take the LAST balanced parenthesised group as the URL (the title itself may contain parentheses).
-      const rest = tl[2].replace(/\s*\[[^\]]*\]\s*$/, "");
-      let url = null;
-      if (rest.endsWith(")")) {
-        let depth = 0;
-        for (let i = rest.length - 1; i >= 0; i--) {
-          const ch = rest[i];
-          if (ch === ")") depth += 1;
-          else if (ch === "(") { depth -= 1; if (depth === 0) { url = rest.slice(i + 1, rest.length - 1).trim(); break; } }
-        }
-      }
-      if (url === null || url === "" || !/^[a-z][a-z0-9+.-]*:/i.test(url) || /^about:blank$/i.test(url)) cur.unownedTabIds.push(id);
-      continue;
-    }
-    cur = null;
-  }
-  return blocks;
-};
-// Structured group_status data (when the host provides r.data with a positive numeric groupId and a tabs array) is
-// preferred; otherwise fall back to the strict text block parser above. The raw tool text is never scanned loosely.
-const structuredGroupBlocks = (r) => {
-  try {
-    let d = r && r.data;
-    if (typeof d === "string") { try { d = JSON.parse(d); } catch (e) { d = null; } }
-    if (d && typeof d === "object" && !Array.isArray(d) && d.result && typeof d.result === "object") d = d.result;
-    if (!d || typeof d !== "object" || Array.isArray(d)) return null;
-    const gid = d.groupId;
-    const tabs = Array.isArray(d.tabs) ? d.tabs : null;
-    if (!Number.isSafeInteger(gid) || gid <= 0 || !tabs) return null;
-    const tabIds = [], unownedTabIds = [];
-    for (const t of tabs) {
-      const id = t && Number(t.tabId !== undefined ? t.tabId : t.id);
-      if (!Number.isSafeInteger(id) || id <= 0) continue;
-      tabIds.push(id);
-      const u = t && t.url !== undefined ? t.url : (t && t.href !== undefined ? t.href : t);
-      if (u && typeof u === "string" && /^about:blank$/i.test(u)) unownedTabIds.push(id);
-      else if (!t || typeof t !== "object" || typeof u !== "string" || !/^[a-z][a-z0-9+.-]*:/i.test(u)) unownedTabIds.push(id);
-    }
-    return [{ groupId: gid, tabIds, unownedTabIds }];
-  } catch (e) { return null; }
-};
-const groupBlocksOf = (r) => {
-  const sb = structuredGroupBlocks(r);
-  return sb || parseGroupBlocks(String((r && r.output) || ""));
-};
 const t0 = Date.now();
-let tabId = EXPLICIT_TAB_ID;
-let groupId = undefined;
-const GROUP_PROBE_TASK = GROUP_TASK;
-if (EXPLICIT_TAB_ID) {
-  // An explicit inputs.tabId is the caller's confirmed tab (recorded by this flow or named by the user): it is used
-  // directly with NO group_status probe, NO tab_open and NO group ownership check. A normal generation may navigate it
-  // to the workbench after the unsent-draft check; a reference-image edit stays on the current Gemini conversation and
-  // never navigates it. Host-side tab permissions still apply (a tab the host refuses fails closed as a terminal receipt).
-  groupId = undefined;
-  if (!HAS_REF) {
-    const dcall = await callTool(() => mb("evaluate")({ tabId, maxChars: 400, expression: DRAFT_CHECK_EXPR }));
-    const dchkTerm = terminalReceiptOf(dcall, dcall.caught ? null : dcall.value);
-    if (dchkTerm) return await retGroup(terminalData({ tabId, browser: BROWSER }, dchkTerm));
-    const dchk = dcall.caught ? { err: dcall.caught } : unwrap(dcall.value);
-    if (!dchk || typeof dchk !== "object" || dchk.err || dchk.ok !== true) {
-      if (dchk && typeof dchk === "object" && dchk.code === "editor_missing") {
-        return await retGroup({ ok: false, stage: "editor_missing", error: "the Gemini prompt box could not be located on the reused tab; nothing was navigated, written or sent — confirm the page state before reusing this tab", detail: "the prompt editor could not be located on the reused tab", tabId, browser: BROWSER });
-      }
-      if (dchk && typeof dchk === "object" && dchk.code === "area_missing") {
-        return await retGroup({ ok: false, stage: "composer_check", error: "could not locate the reused tab's prompt input area (the prompt box and its image upload control are not inside one explicit prompt input area); nothing was navigated, written or sent — ask the user to check the page before reusing this tab", detail: "the prompt input area could not be located on the reused tab", tabId, browser: BROWSER });
-      }
-      return await retGroup({ ok: false, stage: "composer_check", error: "could not verify whether the reused tab holds an unsent draft; nothing was navigated, written or sent", detail: "draft check tool error or unparsable receipt (raw tool text withheld)", tabId, browser: BROWSER });
+const tabId = EXPLICIT_TAB_ID;
+// inputs.tabId is the caller's confirmed tab: it is used directly. A normal generation may navigate it to the
+// workbench after the unsent-draft check; a reference-image edit stays on the current Gemini conversation and never
+// navigates it. Host-side tab permissions still apply (a tab the host refuses fails closed as a terminal receipt).
+if (!HAS_REF) {
+  const dcall = await callTool(() => mb("evaluate")({ tabId, maxChars: 400, expression: DRAFT_CHECK_EXPR }));
+  const dchkTerm = terminalReceiptOf(dcall, dcall.caught ? null : dcall.value);
+  if (dchkTerm) return ret(terminalData({ tabId, browser: BROWSER }, dchkTerm));
+  const dchk = dcall.caught ? { err: dcall.caught } : unwrap(dcall.value);
+  if (!dchk || typeof dchk !== "object" || dchk.err || dchk.ok !== true) {
+    if (dchk && typeof dchk === "object" && dchk.code === "editor_missing") {
+      return ret({ ok: false, stage: "editor_missing", error: "the Gemini prompt box could not be located on the reused tab; nothing was navigated, written or sent — confirm the page state before reusing this tab", detail: "the prompt editor could not be located on the reused tab", tabId, browser: BROWSER });
     }
-    if (dchk.busy === true) {
-      return await retGroup({ ok: false, stage: "tab_busy", error: "this reused tab is currently generating for another run (a stop button is visible); the tab was NOT navigated and nothing was uploaded, written or sent — wait for that run and continue it with its own tabId/genId, or retry later", tabId, browser: BROWSER });
+    if (dchk && typeof dchk === "object" && dchk.code === "area_missing") {
+      return ret({ ok: false, stage: "composer_check", error: "could not locate the reused tab's prompt input area (the prompt box and its image upload control are not inside one explicit prompt input area); nothing was navigated, written or sent — ask the user to check the page before reusing this tab", detail: "the prompt input area could not be located on the reused tab", tabId, browser: BROWSER });
     }
-    if (dchk.draftLen > 0 || dchk.attachmentCount > 0) {
-      return await retGroup({ ok: false, stage: "composer_not_empty", error: "the reused Gemini tab holds unsent draft text or attachments; the tab was NOT navigated and nothing was written or sent — ask the user to clear or keep that content first", draftLen: dchk.draftLen || 0, attachmentCount: dchk.attachmentCount || 0, tabId, browser: BROWSER });
-    }
-    const gCall = await callTool(() => mb("goto")({ tabId, url: WORKBENCH_URL }));
-    const gTerm = terminalReceiptOf(gCall, gCall.caught ? null : gCall.value);
-    if (gTerm) return await retGroup(terminalData({ tabId, browser: BROWSER }, gTerm));
-    const g = gCall.caught ? { isError: true } : gCall.value;
-    if (!g || g.isError) return await retGroup({ ok: false, stage: "reuse_goto", error: "failed to navigate explicit inputs.tabId to Gemini workbench", detail: "goto tool error (raw tool text withheld)", tabId, browser: BROWSER });
+    return ret({ ok: false, stage: "composer_check", error: "could not verify whether the reused tab holds an unsent draft; nothing was navigated, written or sent", detail: "draft check tool error or unparsable receipt (raw tool text withheld)", tabId, browser: BROWSER });
   }
-} else {
-// Ownership probe, asked WITHOUT creating: a group this run creates itself comes with one about:blank tab that belongs to
-// this run, while a group that already existed may hold another task's or the user's blank tab. tab_open reuses the first
-// unreserved blank tab in the group AND navigates it inside the same call, so ownership has to be settled before it runs.
-// The serial confirmation gate does not depend on any browser result: check it BEFORE the first group_status probe so
-// an unconfirmed run never touches the shared group (probing resets meta.kept on the session's group).
-if (!GROUP_SERIAL_CONFIRMED) {
-  return ret({ ok: false, stage: "serial_confirm_required", error: "auto tab_open cannot atomically guarantee that a new tab is created instead of reusing a blank tab inserted by another task between the group_status probe and tab_open; nothing was created, navigated, typed or sent — confirm this session's tab group is used serially (no concurrent generation/task in this session), then re-run with inputs.serialGroupConfirmed: true, or pass a confirmed explicit inputs.tabId, or use a separate session", groupId, browser: BROWSER });
-}
-groupTouched = true;
-const gsProbeCall = await callTool(() => mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false }));
-const gsProbe = gsProbeCall.caught ? { isError: true } : gsProbeCall.value;
-if (!gsProbe || gsProbe.isError) {
-  const cls = classifyGroupError(gsProbeCall, gsProbeCall.caught ? null : gsProbe);
-  return await retGroup({ ok: false, stage: "group", error: "group_status failed", detail: "group_status tool error (raw tool text withheld: it can list tab titles and URLs)", needsHuman: cls.needsHuman, browser: BROWSER });
-}
-// No-group state is only the tool protocol's own first line ("No MiniMax Code group for this task yet. ..."); never scan
-// the whole output, where a tab / page title or another group's name could contain the same words. A real group header
-// ("Your MiniMax Code tab group ... groupId N") always wins.
-const gsProbeLines = String(gsProbe.output || "").split("\n");
-const gsProbeFirst = (gsProbeLines.map((l) => l.trim()).find((l) => l) || "");
-const probeHasGroupHeader = gsProbeLines.some((l) => GROUP_HEADER_RE.test(l.trim()));
-const gsProbeBlocks = groupBlocksOf(gsProbe);
-const noGroupYet = !gsProbeBlocks.length && !probeHasGroupHeader && /^No MiniMax Code group for this task yet\./.test(gsProbeFirst);
-const groupCreatedByThisRun = noGroupYet;
-const gsCall = groupCreatedByThisRun ? await callTool(() => mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: true })) : null;
-const gs = groupCreatedByThisRun ? (gsCall.caught ? { isError: true } : gsCall.value) : gsProbe;
-if (!gs || gs.isError) {
-  const cls = classifyGroupError(gsCall, gsCall.caught ? null : gs);
-  return await retGroup({ ok: false, stage: "group", error: "group_status failed", detail: "group_status tool error (raw tool text withheld: it can list tab titles and URLs)", needsHuman: cls.needsHuman, browser: BROWSER });
-}
-// Parse the group_status TEXT block by block: a block starts at a header line carrying groupId <N> and ends at the first
-// blank or non-tab line. Never scan the whole output — it also lists the user's own tabs and other conversations' groups.
-// A tabId N: line is always a tab line and never a block header, even when the tab title itself contains tab group / groupId <N>.
-const gsBlocks = groupBlocksOf(gs);
-groupId = gsBlocks.length ? gsBlocks[0].groupId : undefined;
-// After asking for autoCreate:true the reply must be a single freshly created group holding exactly one about:blank tab
-// (the tab this run owns and that tab_open will reuse). Never skip the ownership check on the strength of the first
-// text match alone: anything else means ownership is unclear, so stop before creating, navigating or typing anything.
-if (groupCreatedByThisRun && (gsBlocks.length !== 1 || gsBlocks[0].tabIds.length !== 1 || gsBlocks[0].unownedTabIds.length !== 1)) {
-  return await retGroup({ ok: false, stage: "group_create_unverified", error: "group_status(autoCreate:true) did not return one freshly created group with exactly one about:blank tab, so ownership is unclear; nothing was opened, navigated, typed or sent — re-run or pass an explicit inputs.tabId you have confirmed", groupId, tabIds: gsBlocks.length ? gsBlocks[0].tabIds : [], browser: BROWSER });
-}
-const preExistingTabIds = groupCreatedByThisRun ? [] : gsBlocks.reduce((acc, b) => acc.concat(b.tabIds), []);
-// Settle ownership BEFORE tab_open: it reuses the first unreserved blank tab in the group and navigates it in the same call,
-// so once it has run the tab is already gone. Stop here, with nothing opened or navigated, whenever ownership is unclear.
-const unownedTabIds = groupCreatedByThisRun ? [] : (gsBlocks.length ? gsBlocks[0].unownedTabIds : null);
-if (unownedTabIds === null || unownedTabIds.length) {
-  return await retGroup({ ok: false, stage: "open_blank_tab_in_group", error: unownedTabIds === null
-    ? "group_status did not yield a parsable group block, so this run cannot tell which tab tab_open might reuse; nothing was opened, navigated, typed or sent — re-run, or pass an explicit inputs.tabId you have confirmed"
-    : "this session's tab group already holds a blank tab (or a tab whose URL could not be read), so tab_open could hand that tab back and navigate it instead of creating a new one; nothing was opened, navigated, typed or sent — close that tab, or confirm it is free and pass it as inputs.tabId, then re-run",
-    tabIds: unownedTabIds || [], groupId, browser: BROWSER });
-}
-const openedCall = await callTool(() => mb("tab_open")({ url: WORKBENCH_URL, task: GROUP_PROBE_TASK }));
-const opened = openedCall.caught ? { isError: true } : openedCall.value;
-// Prefer the structured tabId; fall back to a line that is ONLY the tool's own tab id announcement (never a loose scan of
-// the whole output/data blob, where a page title or another field could carry a decoy tabId).
-let openedTabId = null;
-try {
-  const od = opened && opened.data && typeof opened.data === "object" ? opened.data : {};
-  const or = od.result && typeof od.result === "object" ? od.result : {};
-  const cand = [od.tabId, or.tabId].find((v) => typeof v === "number" && Number.isSafeInteger(v) && v > 0);
-  if (cand) openedTabId = cand;
-  if (!openedTabId) {
-    const ot = String((opened && opened.output) || "");
-    for (const ln of ot.split("\n")) {
-      const lm = ln.match(/^\s*(?:•\s+)?(?:Created\s+|Opened\s+)?tabId\s+(\d+)\b/) || ln.match(/^\s*Created\s+tabId\s+(\d+)\b/);
-      if (lm) { openedTabId = Number(lm[1]); break; }
-    }
+  if (dchk.busy === true) {
+    return ret({ ok: false, stage: "tab_busy", error: "this reused tab is currently generating for another run (a stop button is visible); the tab was NOT navigated and nothing was uploaded, written or sent — wait for that run and continue it with its own tabId/genId, or retry later", tabId, browser: BROWSER });
   }
-} catch (e) { openedTabId = null; }
-tabId = opened && !opened.isError ? openedTabId : null;
-if (!tabId) return await retGroup({ ok: false, stage: "open", error: "tab_open returned no usable tabId", detail: "tab_open returned no parsable tab id (raw tool text withheld)", browser: BROWSER });
-// Last-resort guard for a blank tab that appeared after the group_status snapshot: tab_open has already navigated it.
-if (preExistingTabIds.includes(tabId)) {
-  return await retGroup({ ok: false, stage: "open_reused_tab", error: "tab_open handed back a tabId that was already listed in this group before the call; tab_open has already navigated that tab to the workbench address, but nothing was typed or sent — confirm the tab is free before passing it as inputs.tabId", tabId, groupId, browser: BROWSER });
-}
-// Only report a groupId verified to hold this run's tabId (never blindly gsBlocks[0] when several blocks were parsed).
-{
-  const containing = gsBlocks.filter((b) => b.tabIds.includes(tabId));
-  if (containing.length === 1) groupId = containing[0].groupId;
-  else {
-    let verifiedGid = undefined;
-    try {
-      const gs2Call = await callTool(() => mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false }));
-      const gs2Term = terminalReceiptOf(gs2Call, gs2Call.caught ? null : gs2Call.value);
-      if (gs2Term) return await retGroup(terminalData({ tabId, groupId, browser: BROWSER }, gs2Term));
-      const gs2 = gs2Call.caught ? { isError: true } : gs2Call.value;
-      if (gs2 && !gs2.isError) {
-        const gs2Blocks = groupBlocksOf(gs2);
-        const uniq = [...new Set(gs2Blocks.filter((b) => b.tabIds.includes(tabId)).map((b) => b.groupId))];
-        if (uniq.length === 1) verifiedGid = uniq[0];
-      }
-    } catch (e) { verifiedGid = undefined; }
-    groupId = verifiedGid;
+  if (dchk.draftLen > 0 || dchk.attachmentCount > 0) {
+    return ret({ ok: false, stage: "composer_not_empty", error: "the reused Gemini tab holds unsent draft text or attachments; the tab was NOT navigated and nothing was written or sent — ask the user to clear or keep that content first", draftLen: dchk.draftLen || 0, attachmentCount: dchk.attachmentCount || 0, tabId, browser: BROWSER });
   }
-}
+  const gCall = await callTool(() => mb("goto")({ tabId, url: WORKBENCH_URL }));
+  const gTerm = terminalReceiptOf(gCall, gCall.caught ? null : gCall.value);
+  if (gTerm) return ret(terminalData({ tabId, browser: BROWSER }, gTerm));
+  const g = gCall.caught ? { isError: true } : gCall.value;
+  if (!g || g.isError) return ret({ ok: false, stage: "reuse_goto", error: "failed to navigate explicit inputs.tabId to Gemini workbench", detail: "goto tool error (raw tool text withheld)", tabId, browser: BROWSER });
 }
 // The wait helper never swallows a tool refusal: a thrown call or an error receipt stops the run (terminal) so no
 // further page operation, prompt write or baseline save happens after the refusal. Returns { ok: true } or { ok:false, hit }.
@@ -573,9 +381,9 @@ const sleepInPage = async (ms) => {
   if (call.caught || !r || r.isError) return { ok: false, hit: null };
   return { ok: true };
 };
-if (!HAS_REF || !EXPLICIT_TAB_ID) {
+if (!HAS_REF) {
   const waitRes = await sleepInPage(1500);
-  if (!waitRes.ok) return terminalRet({ tabId, groupId, browser: BROWSER }, waitRes.hit, "tool_error");
+  if (!waitRes.ok) return ret(terminalData({ tabId, browser: BROWSER }, waitRes.hit, "tool_error"));
 }
 
 // ---- Reference-image edit (runs only when inputs.refImagePath was passed) ----
@@ -596,16 +404,28 @@ const REF_VERIFY_CODE = [
   "if '\\n' in p or '\\r' in p: fail('bad_path', 7)",
   "rp=os.path.realpath(p)",
   "if '\\n' in rp or '\\r' in rp: fail('bad_path', 7)",
-  "# One no-follow open: a symlink at the final component fails ELOOP; fstat, the 50 MiB size bound and the read all",
-  "# use this same fd, so a post-check swap of the path can never change the bytes that get verified and snapshotted.",
-  "flags=os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)",
+  "# Refuse a symlink / Windows reparse point at the final component BEFORE opening (lstat; works even where O_NOFOLLOW",
+  "# is missing), then open with O_NOFOLLOW | O_NONBLOCK and verify fstat matches the lstat identity and is a regular",
+  "# file BEFORE reading anything: a FIFO (which would block) or a swapped symlink is rejected. The same fd is used for",
+  "# the 50 MiB size bound, the read and the snapshot, so a post-check swap never changes the verified bytes.",
+  "try:",
+  "    lst=os.lstat(p)",
+  "except OSError:",
+  "    fail('missing', 6)",
+  "if stat.S_ISLNK(lst.st_mode) or (getattr(lst, 'st_file_attributes', 0) & 0x400) or getattr(lst, 'st_reparse_tag', 0):",
+  "    fail('symlink', 3)",
+  "flags=os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)",
   "try: fd=os.open(p, flags)",
   "except OSError as e:",
-  "    eloop=getattr(errno, 'ELOOP', -1)",
-  "    fail('symlink' if getattr(e, 'errno', None) == eloop else 'missing', 3 if getattr(e, 'errno', None) == eloop else 6)",
+  "    en=getattr(e, 'errno', None)",
+  "    if en == getattr(errno, 'ELOOP', -1): fail('symlink', 3)",
+  "    fail('missing', 6)",
   "try:",
   "    st=os.fstat(fd)",
   "    if not stat.S_ISREG(st.st_mode): fail('not_regular', 5)",
+  "    try: same=os.path.samestat(st, os.lstat(p))",
+  "    except OSError: same=False",
+  "    if not same: fail('symlink', 3)",
   "    if st.st_size > 52428800: fail('too_large', 9)",
   "    try:",
   "        from PIL import Image",
@@ -721,6 +541,12 @@ const verifyRefImage = async () => {
       const cp = await cleanupPartial(parsed);
       return withCleanup({ ok: false, reason: "tool_refused" }, { attempted: true, ok: cp.attempted ? cp.ok : false, flagged: cp.flagged });
     }
+    if (r && r.data && r.data.status === "background") {
+      // A background verification call may still create (or have created) a private snapshot: its cleanup state is
+      // UNKNOWN. Carry the host background task id verbatim (null when absent) so the caller can wait for it; the
+      // run must NOT be re-run while that task may still be creating or deleting the snapshot.
+      return { ok: false, reason: "background_pending", taskId: (r.data.taskId === undefined ? null : r.data.taskId) };
+    }
     if (code === 0) {
       if (parsed && parsed.ok === true && typeof parsed.realPath === "string" && parsed.realPath && typeof parsed.snapshotDir === "string" && parsed.snapshotDir && typeof parsed.snapshotToken === "string" && parsed.snapshotToken) {
         return carryCleanupFailed ? { ok: true, realPath: parsed.realPath, snapshotDir: parsed.snapshotDir, snapshotToken: parsed.snapshotToken, snapshotCleanupFailed: true } : { ok: true, realPath: parsed.realPath, snapshotDir: parsed.snapshotDir, snapshotToken: parsed.snapshotToken };
@@ -759,24 +585,23 @@ const cleanupRefSnapshot = async () => {
   return ok;
 };
 // Unified exit for every return from here on: the reference snapshot is released only NOW — after the page confirmed
-// the preview and the submission, or on any failure/early exit — then previously kept groups are re-applied and the
-// shared return (with snapshotCleanupFailed / domRestoreFailed / promptWritten) is built.
+// the preview and the submission, or on any failure/early exit — then the shared return (with snapshotCleanupFailed /
+// domRestoreFailed / promptWritten) is built.
 const finish = async (o) => {
   await cleanupRefSnapshot();
-  const keep = await restoreKeptGroups();
-  return ret(keep ? { ...o, keptGroupRestore: keep } : o);
+  return ret(o);
 };
 if (HAS_REF) {
   // #25: a reused tab may still be generating for another run. Check BEFORE upload, prompt write or baseline
   // initialization: a busy tab is reported without touching its genId, baselines or cached image.
   const busyCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 400, expression: `(() => { if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, code: 'origin', origin: location.origin }; const stop = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); }); return { ok: true, busy: stop, hasGenId: !!window.__geminiGenId, origin: location.origin }; })()` }));
   const busyTerm = terminalReceiptOf(busyCall, busyCall.caught ? null : busyCall.value);
-  if (busyTerm) return await finish(terminalData({ tabId, groupId, browser: BROWSER }, busyTerm));
-  if (busyCall.caught || !busyCall.value || busyCall.value.isError) return await finish(terminalData({ tabId, groupId, browser: BROWSER }, null, "composer_check"));
+  if (busyTerm) return await finish(terminalData({ tabId, browser: BROWSER }, busyTerm));
+  if (busyCall.caught || !busyCall.value || busyCall.value.isError) return await finish(terminalData({ tabId, browser: BROWSER }, null, "composer_check"));
   const busy = unwrap(busyCall.value);
-  if (busy && busy.code === "origin") return await finish({ ok: false, stage: "origin", error: "current tab origin is not https://gemini.google.com; nothing was uploaded or sent", origin: busy.origin, tabId, groupId, browser: BROWSER });
-  if (!busy || busy.ok !== true) return await finish({ ok: false, stage: "composer_check", error: "could not check whether this tab is currently generating before a reference edit; nothing was uploaded, written or sent — verify the page first", tabId, groupId, browser: BROWSER });
-  if (busy.busy === true) return await finish({ ok: false, stage: "tab_busy", error: "this tab is currently generating for another run (a stop button is visible); nothing was uploaded, written or sent and its genId, baselines and cached image were left untouched — wait for that run and continue it with its own tabId/genId (Stage 2), or retry later", tabId, groupId, browser: BROWSER });
+  if (busy && busy.code === "origin") return await finish({ ok: false, stage: "origin", error: "current tab origin is not https://gemini.google.com; nothing was uploaded or sent", origin: busy.origin, tabId, browser: BROWSER });
+  if (!busy || busy.ok !== true) return await finish({ ok: false, stage: "composer_check", error: "could not check whether this tab is currently generating before a reference edit; nothing was uploaded, written or sent — verify the page first", tabId, browser: BROWSER });
+  if (busy.busy === true) return await finish({ ok: false, stage: "tab_busy", error: "this tab is currently generating for another run (a stop button is visible); nothing was uploaded, written or sent and its genId, baselines and cached image were left untouched — wait for that run and continue it with its own tabId/genId (Stage 2), or retry later", tabId, browser: BROWSER });
   const refCheck = await verifyRefImage();
   if (!refCheck.ok) {
     const refErrMsg = refCheck.reason === "no_pillow"
@@ -789,8 +614,10 @@ if (HAS_REF) {
       ? "the reference image is larger than the 50 MiB verification limit (too_large): pass a smaller image file and retry; nothing was uploaded, written or sent"
       : refCheck.reason === "receipt_unconfirmed"
       ? "the reference image verification receipt had no numeric exit code, so the snapshot state could not be confirmed (receipt_unconfirmed): nothing was uploaded, written or sent — check the temp directory for gemini_ref_* and re-verify before retrying; do not assume the image is invalid"
+      : refCheck.reason === "background_pending"
+      ? "the reference image verification was moved to a background task (background_pending): it is still running and the snapshot cleanup state is UNKNOWN — wait for that background task to finish, then check the temp directory for gemini_ref_* and decide manually; do NOT re-run this stage or retry the upload directly (nothing was uploaded/written or sent; this run never re-runs itself)"
       : "the reference image failed the pre-upload verification (" + refCheck.reason + "): it must be an absolute path to a regular non-symlink image file that Pillow can decode; nothing was uploaded, written or sent — re-confirm the file with the user before retrying";
-    return await finish({ ok: false, stage: "ref_path", error: refErrMsg, reason: refCheck.reason, ...(refCheck.snapshotCleanupFailed ? { snapshotCleanupFailed: true, snapshotCleanupError: REF_CLEANUP_FAIL_MSG } : {}), tabId, browser: BROWSER });
+    return await finish({ ok: false, stage: "ref_path", error: refErrMsg, reason: refCheck.reason, ...(refCheck.reason === "background_pending" ? { taskId: (refCheck.taskId === undefined ? null : refCheck.taskId) } : {}), ...(refCheck.snapshotCleanupFailed ? { snapshotCleanupFailed: true, snapshotCleanupError: REF_CLEANUP_FAIL_MSG } : {}), tabId, browser: BROWSER });
   }
   refRealPath = refCheck.realPath;
   refSnapshotDir = refCheck.snapshotDir;
@@ -877,12 +704,12 @@ if (HAS_REF) {
     })()`,
   }));
   const unTerm = terminalReceiptOf(unCall, unCall.caught ? null : unCall.value);
-  if (unTerm) return await finish(terminalData({ tabId, groupId, browser: BROWSER }, unTerm, "unhide"));
+  if (unTerm) return await finish(terminalData({ tabId, browser: BROWSER }, unTerm, "unhide"));
   const un = unCall.caught ? { err: unCall.caught } : unwrap(unCall.value);
   if (!un || un.ok !== true) {
     if (!un || !un.originMismatch) {
       const preRestore = await restoreUpload();
-      if (preRestore && preRestore.terminal) return await finish(terminalData({ tabId, groupId, browser: BROWSER }, preRestore.terminal, "unhide"));
+      if (preRestore && preRestore.terminal) return await finish(terminalData({ tabId, browser: BROWSER }, preRestore.terminal, "unhide"));
     }
     const code = un && un.code;
     const stage = (un && un.originMismatch) ? "origin" : (code === "editor_missing" ? "editor_missing" : (code === "upload_area" ? "upload_area" : (code === "composer_not_empty" ? "composer_not_empty" : "unhide")));
@@ -1042,7 +869,7 @@ if (HAS_REF) {
   }
   if (uploadTerminal) {
     referenceAttached = attachState === "attached";
-    const td = terminalData({ tabId, groupId, browser: BROWSER, attachOutcome: attachState }, uploadTerminal, attachStage === "pre_attach_check" ? "pre_attach_check" : "attach");
+    const td = terminalData({ tabId, browser: BROWSER, attachOutcome: attachState }, uploadTerminal, attachStage === "pre_attach_check" ? "pre_attach_check" : "attach");
     return await finish({ ...td, error: "a browser tool call was refused or returned a terminal error during reference upload/restore; stopping without any further page operation" + (referenceAttached ? " (the reference image IS attached and its confirmed receipt is preserved)" : " (no confirmed reference upload)") + (promptWritten === true ? "" : (promptWritten === null ? "; whether the prompt was written is UNKNOWN and nothing was sent" : "; the prompt was not written and nothing was sent")) + (uploadDomRestoreFailed ? "; the temporary upload control may still be visible (domRestoreFailed)" : "") + " (raw tool text withheld)" });
   }
   if (attachState === "refused") return await finish({ ok: false, stage: attachStage, error: (attachStage === "pre_attach_check" ? "pre-attach check failed" : "attach_files refused the reference image (" + attachReason + ")") + ": the reference image was NOT uploaded and nothing was written or sent", reason: attachReason, tabId, browser: BROWSER });
@@ -1051,7 +878,7 @@ if (HAS_REF) {
   // run's complete refImagePath, with no warning line). Every later result carries referenceAttached: true.
   referenceAttached = true;
   if (uploadDomRestoreFailed) {
-    return await finish({ ok: false, stage: "upload_restore", error: "the temporary upload control could not be confirmed restored on the page after the reference upload: stopping without writing the prompt or sending (the reference image IS attached and its confirmed receipt is preserved); the restore handle was kept in the page (domRestoreFailed) — re-verify the page and restore it before any further action (raw tool text withheld)", tabId, groupId, browser: BROWSER });
+    return await finish({ ok: false, stage: "upload_restore", error: "the temporary upload control could not be confirmed restored on the page after the reference upload: stopping without writing the prompt or sending (the reference image IS attached and its confirmed receipt is preserved); the restore handle was kept in the page (domRestoreFailed) — re-verify the page and restore it before any further action (raw tool text withheld)", tabId, browser: BROWSER });
   }
   // Upload proof: the attach counts only when a new blob: image element of at least 100px appears inside the prompt
   // box's explicit input area (never body/html/page root) and outside every model-reply container. A historical reply or
@@ -1062,7 +889,7 @@ if (HAS_REF) {
   }));
   const thumbTerm = terminalReceiptOf(thumbCall, thumbCall.caught ? null : thumbCall.value);
   if (thumbTerm) {
-    const td = terminalData({ tabId, groupId, browser: BROWSER }, thumbTerm);
+    const td = terminalData({ tabId, browser: BROWSER }, thumbTerm);
     return await finish({ ...td, error: "a browser tool call was refused or returned a terminal error during reference preview confirmation; stopping without any further page operation" + (referenceAttached ? " (the reference image IS attached)" : " (no confirmed reference upload)") + " (raw tool text withheld)" });
   }
   const thumb = thumbCall.caught ? { err: thumbCall.caught } : unwrap(thumbCall.value);
@@ -1119,7 +946,6 @@ const BASELINE_INIT_JS = `
   // send) keeps this seed so Stage 2 can still find the manually requested reply; both click paths overwrite it right
   // before clicking, so a reply that existed at click time is always excluded.
   window.__geminiPreClickStable = new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]);
-  window.__preSetupSrcs = new Set(imgs.map(i => i.src));
   window.__geminiBaseSrcs = new Set(imgs.map(i => i.src));
   window.__geminiBaseImgs = new Set(imgs);
   window.__geminiCoverPng = null;
@@ -1136,7 +962,7 @@ const wrTerm = terminalReceiptOf(wrCall, wrCall.caught ? null : wrCall.value);
 // (promptWritten: null), never "not written". Stop here without any further page operation, baseline save or send.
 if (wrTerm) {
   promptWritten = null;
-  const td = terminalData({ tabId, groupId, browser: BROWSER, promptWritten: null }, wrTerm);
+  const td = terminalData({ tabId, browser: BROWSER, promptWritten: null }, wrTerm);
   return await finish({ ...td, error: "a browser tool call was refused or returned a terminal error during the prompt write: whether the prompt was written is UNKNOWN; stopping without any further page operation, baseline save or send" + (referenceAttached ? " (the reference image IS attached)" : "") + " (raw tool text withheld)" });
 }
 const wr = wrCall.caught ? { err: wrCall.caught } : unwrap(wrCall.value);
@@ -1158,7 +984,7 @@ if (!wr || typeof wr !== "object" || wr.err || wr.ok !== true) {
   const baseMsg = (wr && wr.err) || (!executedWrite && !preWriteRefusal)
     ? (HAS_REF ? "edit prompt write expression failed; whether the prompt was written is UNKNOWN (nothing was sent)" : "prompt write expression failed; whether the prompt was written is UNKNOWN (nothing was sent)")
     : (HAS_REF ? "edit prompt input read-back mismatch after in-page write (the prompt WAS written; the reference image may already be attached; do not re-run blindly); refusing to click send" : "prompt input read-back mismatch after in-page write (the prompt WAS written); refusing to click send");
-  return await finish({ ok: false, stage: "type", baselineReady: false, error: baseMsg + " — the stage-2 baseline was NOT saved (baselineReady: false): check the page state first and do not blindly re-run", genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: (wr && typeof wr === "object") ? { code: wr.code || null, wrote: !!wr.wrote, toolError: !!wr.err } : null });
+  return await finish({ ok: false, stage: "type", baselineReady: false, error: baseMsg + " — the stage-2 baseline was NOT saved (baselineReady: false): check the page state first and do not blindly re-run", genId: GEN_ID, tabId, browser: BROWSER, detail: (wr && typeof wr === "object") ? { code: wr.code || null, wrote: !!wr.wrote, toolError: !!wr.err } : null });
 }
 promptWritten = true;
 // Prepare: save the pre-send baseline + genId, pick the aspect ratio, re-read the prompt. No send happens here.
@@ -1223,7 +1049,7 @@ const PREPARE_EXPR = `(async () => {
       // Match each field (aria-label / innerText / textContent) separately so duplicated button text cannot create a fake
       // boundary, and require a non-digit boundary on both sides of the wanted ratio.
       const hasWantInField = (raw) => {
-        const n = String(raw || '').split(/\s+/).join('').split(String.fromCharCode(0x3000)).join('').split('：').join(':');
+        const n = String(raw || '').split(/\\s+/).join('').split(String.fromCharCode(0x3000)).join('').split('：').join(':');
         let pos = n.indexOf(want);
         while (pos !== -1) {
           const before = pos > 0 ? n.charAt(pos - 1) : '';
@@ -1287,13 +1113,13 @@ const PREPARE_EXPR = `(async () => {
 const prepCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 1600, expression: PREPARE_EXPR }));
 const prepTerm = terminalReceiptOf(prepCall, prepCall.caught ? null : prepCall.value);
 if (prepTerm) {
-  const prepTd = terminalData({ tabId, groupId, genId: GEN_ID, baselineReady: false, promptWritten, referenceAttached, browser: BROWSER }, prepTerm, "prepare_unknown");
+  const prepTd = terminalData({ tabId, genId: GEN_ID, baselineReady: false, promptWritten, referenceAttached, browser: BROWSER }, prepTerm, "prepare_unknown");
   return await finish({ ...prepTd, error: "the prepare step was refused or returned a terminal browser error after the prompt was written; nothing was sent" + (referenceAttached ? " (the reference image IS attached)" : "") + ", and the stage-2 baseline was NOT confirmed (baselineReady: false) — verify the page before running Stage 2 (raw tool text withheld)" });
 }
 const prep = prepCall.caught ? { err: prepCall.caught } : unwrap(prepCall.value);
 if (!prep || typeof prep !== "object" || prep.err || prep.ok !== true) {
   if (prep && prep.code === "origin") return await finish({ ok: false, stage: originStage(), error: originMsg("the prompt was prepared"), origin: prep.origin, tabId, browser: BROWSER });
-  return await finish({ ok: false, stage: "prepare_unknown", baselineReady: false, promptWritten, referenceAttached, error: "the prepare expression failed or returned an unparsable result; nothing was sent and the stage-2 baseline was NOT confirmed (baselineReady: false)" + (promptWritten ? " (the prompt was written)" : "") + (referenceAttached ? " (the reference image IS attached)" : ""), detail: "prepare tool error or unparsable receipt (raw tool text withheld)", genId: GEN_ID, tabId, groupId, browser: BROWSER });
+  return await finish({ ok: false, stage: "prepare_unknown", baselineReady: false, promptWritten, referenceAttached, error: "the prepare expression failed or returned an unparsable result; nothing was sent and the stage-2 baseline was NOT confirmed (baselineReady: false)" + (promptWritten ? " (the prompt was written)" : "") + (referenceAttached ? " (the reference image IS attached)" : ""), detail: "prepare tool error or unparsable receipt (raw tool text withheld)", genId: GEN_ID, tabId, browser: BROWSER });
 }
 if (!HAS_REF && prep.pendingCode) {
   if (prep.pendingCode === "area_missing") return await finish({ ok: false, stage: "composer_check", error: "could not locate the prompt input area right before sending; the send button was NOT clicked", tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
@@ -1307,7 +1133,7 @@ if (HAS_REF && prep.extraAttachments > 0) {
   return await finish({ ok: false, stage: "attachment_set", error: "additional unapproved attachments appeared in the prompt box input area before sending; the send button was NOT clicked — verify the attachments before any re-run", extraAttachments: prep.extraAttachments, tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
 }
 if (prep.promptReady !== true) {
-  return await finish({ ok: false, stage: "type", baselineReady: true, promptReady: false, error: "prompt read-back failed right before sending (the editor content changed); the send button was NOT clicked", genId: GEN_ID, tabId, groupId, browser: BROWSER });
+  return await finish({ ok: false, stage: "type", baselineReady: true, promptReady: false, error: "prompt read-back failed right before sending (the editor content changed); the send button was NOT clicked", genId: GEN_ID, tabId, browser: BROWSER });
 }
 // Send: re-check origin and re-read the prompt immediately before the click, inside the same page expression.
 // There is no snapshot/click fallback path any more: the single in-page click either lands (proven by
@@ -1322,24 +1148,13 @@ const SUBMIT_VERIFY_EXPR = `(async () => {
   if (!onGemini()) return { ok: false, code: 'origin', origin: location.origin };
   const g0 = window.__geminiGenId;
   if (g0 !== ${JSON.stringify(GEN_ID)}) return { ok: false, code: 'genid', genId: g0 || null };
-  const respSel = ${JSON.stringify(RESP_SEL)};
-  const stableSel = ${JSON.stringify(STABLE_RESP_SEL)};
   const baseImgs = window.__geminiBaseImgs instanceof Set ? window.__geminiBaseImgs : null;
   const baseSrcs = window.__geminiBaseSrcs instanceof Set ? window.__geminiBaseSrcs : null;
   const baseResp = window.__geminiBaseResponses instanceof Set ? window.__geminiBaseResponses : null;
   const preGen = window.__geminiPreClickGenerating === true;
   const preClickStable = window.__geminiPreClickStable instanceof Set ? window.__geminiPreClickStable : null;
-  const replyAncestors = (el) => { const out = []; let n = el && el.parentElement ? el.parentElement : null; while (n) { if (typeof n.matches === 'function') { try { if (n.matches(respSel)) out.push(n); } catch (e) {} } n = n.parentElement || null; } return out; };
-  const stableOf = (el) => {
-    let p = el && el.parentElement ? el.parentElement : null;
-    let root = null;
-    while (p) {
-      if (typeof p.matches === 'function') { try { if (p.matches(stableSel)) root = p; } catch (e) {} }
-      p = p.parentElement || null;
-    }
-    return root;
-  };
-  const inComposer = (el) => { try { return !!(el && el.closest && el.closest('.hidden-uploader, [class*="composer"], [class*="input-area"], form')); } catch (e) { return false; } };
+  ${REPLY_ROOT_HELPERS_JS}
+  const inComposer = ${IN_COMPOSER_FN_JS};
   const newReplyImage = () => [...document.querySelectorAll('img')].some(i => {
     if (!i || !i.isConnected || !i.src) return false;
     if ((i.naturalWidth || 0) < 100) return false;
@@ -1347,7 +1162,7 @@ const SUBMIT_VERIFY_EXPR = `(async () => {
     if (baseSrcs && baseSrcs.has(i.src)) return false;
     if (baseImgs && baseImgs.has(i)) return false;
     if (inComposer(i)) return false;
-    const anc = replyAncestors(i);
+    const anc = respChainOf(i);
     if (!anc.length) return false;
     if (!baseResp) return false;
     if (anc.some(n => baseResp.has(n))) return false;
@@ -1441,11 +1256,11 @@ const sndTerm = terminalReceiptOf(sndCall, sndCall.caught ? null : sndCall.value
 if (sndTerm) {
   // The send call may already have clicked (a dialog or refusal can arrive in a receipt that still reaches us): keep
   // submitState unknown, the written flag, genId and baselineReady so the caller never assumes it was not sent.
-  const td = terminalData({ baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, submitState: "unknown", terminal: true, code: sndTerm.code, needsHuman: !!sndTerm.needsHuman }, sndTerm);
+  const td = terminalData({ baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, submitState: "unknown", terminal: true, code: sndTerm.code, needsHuman: !!sndTerm.needsHuman }, sndTerm);
   return await finish({ ...td, error: "a browser tool call was refused or returned a terminal error during send: it is UNKNOWN whether the send button was clicked; nothing further was done — the pre-send baseline and genId are preserved, verify the page and do NOT blindly re-send (raw tool text withheld)" });
 }
 if (sndCall.caught) {
-  return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression threw before a receipt could be read: it is unknown whether the send button was clicked; the pre-send baseline and genId are preserved and nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "send tool error (raw tool text withheld)", toolThrew: true });
+  return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression threw before a receipt could be read: it is unknown whether the send button was clicked; the pre-send baseline and genId are preserved and nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, detail: "send tool error (raw tool text withheld)", toolThrew: true });
 }
 const snd = unwrap(sndCall.value);
 // Receipt validation: an explicit origin refusal is safe to report as "not sent". Anything else must be a COMPLETE receipt
@@ -1453,16 +1268,16 @@ const snd = unwrap(sndCall.value);
 // about whether the click happened, so it is send_unknown (there is no fallback click path any more).
 const sndIsObject = !!snd && typeof snd === "object" && !Array.isArray(snd);
 if (!sndIsObject || snd.err) {
-  return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression failed or returned an unparsable result: it is unknown whether the send button was clicked; the pre-send baseline and genId are preserved and nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "send receipt unparsable or tool error (raw tool text withheld)" });
+  return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression failed or returned an unparsable result: it is unknown whether the send button was clicked; the pre-send baseline and genId are preserved and nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, detail: "send receipt unparsable or tool error (raw tool text withheld)" });
 }
-if (snd.code === "origin") return await finish({ ok: false, stage: originStage(), error: originMsg("sending"), origin: snd.origin, tabId, groupId, browser: BROWSER });
+if (snd.code === "origin") return await finish({ ok: false, stage: originStage(), error: originMsg("sending"), origin: snd.origin, tabId, browser: BROWSER });
 if (snd.code === "preview_lost") { previewOk = false; return await finish({ ok: false, stage: "preview_lost", error: "the reference preview disappeared from the prompt box's input area right before the send button could be clicked; the prompt was NOT sent and nothing was clicked", tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER }); }
 if (snd.code === "attachment_set") return await finish({ ok: false, stage: "attachment_set", error: "additional unapproved attachments appeared in the prompt box input area right before sending; the prompt was NOT sent and nothing was clicked", extraAttachments: snd.extraAttachments || 0, tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
 if (snd.code === "area_missing") return await finish({ ok: false, stage: "composer_check", error: "could not locate the prompt input area right before the send click; the prompt was NOT sent and nothing was clicked", tabId, genId: GEN_ID, baselineReady: true, browser: BROWSER });
-if (snd.code === "genid") return await finish({ ok: false, stage: "genid", error: "the page generation id changed before the send button was clicked: another run may own this page now; nothing was clicked", genId: GEN_ID, actualGenId: snd.genId || null, baselineReady: true, tabId, groupId, browser: BROWSER });
-if (snd.sendAmbiguous) return await finish({ ok: false, stage: "send_ambiguous", error: "more than one send button matched inside the confirmed prompt input area (or its form); nothing was clicked — snapshot the page and verify which control sends the prompt", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER });
+if (snd.code === "genid") return await finish({ ok: false, stage: "genid", error: "the page generation id changed before the send button was clicked: another run may own this page now; nothing was clicked", genId: GEN_ID, actualGenId: snd.genId || null, baselineReady: true, tabId, browser: BROWSER });
+if (snd.sendAmbiguous) return await finish({ ok: false, stage: "send_ambiguous", error: "more than one send button matched inside the confirmed prompt input area (or its form); nothing was clicked — snapshot the page and verify which control sends the prompt", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER });
 if (snd.ok !== true || typeof snd.sent !== "boolean") {
-  return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression returned an incomplete receipt (ok or sent missing, or sent not boolean): it is unknown whether the send button was clicked; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: diag(snd) });
+  return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send expression returned an incomplete receipt (ok or sent missing, or sent not boolean): it is unknown whether the send button was clicked; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, detail: diag(snd) });
 }
 let promptReady = snd.promptReady === true;
 if (snd.sent !== true) {
@@ -1473,23 +1288,23 @@ if (snd.sent !== true) {
     : (snd.generatingBefore ? "this tab is already generating another response (a stop button is visible)"
     : (promptReady !== true ? "the prompt read-back no longer matches right before the click"
     : "the send button was disabled or not clickable"));
-  return await finish({ ok: false, stage, submitted: false, promptReady, baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, error: why + "; nothing was clicked and the prompt was NOT sent — check the page, then send manually or re-run Stage 1 after verifying nothing was submitted" });
+  return await finish({ ok: false, stage, submitted: false, promptReady, baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, error: why + "; nothing was clicked and the prompt was NOT sent — check the page, then send manually or re-run Stage 1 after verifying nothing was submitted" });
 }
 // Direct in-page click: confirm the submission with the bounded post-click check.
 const verCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 1200, expression: SUBMIT_VERIFY_EXPR }));
 const verTerm = terminalReceiptOf(verCall, verCall.caught ? null : verCall.value);
 if (verTerm) {
-  const td2 = terminalData({ baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, submitState: "unknown", terminal: true, code: verTerm.code, needsHuman: !!verTerm.needsHuman }, verTerm);
+  const td2 = terminalData({ baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, submitState: "unknown", terminal: true, code: verTerm.code, needsHuman: !!verTerm.needsHuman }, verTerm);
   return await finish({ ...td2, error: "the send button was clicked in-page and the post-click check returned a terminal error: it is UNKNOWN whether the prompt went out; nothing was clicked again — verify the page before doing anything else (raw tool text withheld)" });
 }
 if (verCall.caught) {
-  return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the post-click check threw: it is unknown whether the prompt went out; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "post-click check tool error (raw tool text withheld)", toolThrew: true });
+  return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the post-click check threw: it is unknown whether the prompt went out; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, detail: "post-click check tool error (raw tool text withheld)", toolThrew: true });
 }
 const verKind = classifySubmitVerify(unwrap(verCall.value));
-if (verKind.kind === "origin") return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the tab left https://gemini.google.com right after the in-page click; treat the submission state as unknown and verify the page before doing anything else", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER });
-if (verKind.kind === "genid") return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the page generation id changed right after the in-page click: another run may own this page now; nothing was clicked again; verify the page before doing anything else", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: String(verKind.obj.genId || "") });
-if (verKind.kind === "unknown") return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the post-click check failed or returned an incomplete receipt: it is unknown whether the prompt went out; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: "post-click check failed or returned an incomplete receipt (raw tool text withheld)" });
-if (verKind.kind === "not_landed") return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the page shows no sign that this prompt was sent (prompt still in the editor, not generating, no new image in a new stable reply): it is unknown whether the click landed; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, groupId, browser: BROWSER, detail: diag(verKind.obj) });
+if (verKind.kind === "origin") return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the tab left https://gemini.google.com right after the in-page click; treat the submission state as unknown and verify the page before doing anything else", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER });
+if (verKind.kind === "genid") return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the page generation id changed right after the in-page click: another run may own this page now; nothing was clicked again; verify the page before doing anything else", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, detail: String(verKind.obj.genId || "") });
+if (verKind.kind === "unknown") return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the post-click check failed or returned an incomplete receipt: it is unknown whether the prompt went out; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, detail: "post-click check failed or returned an incomplete receipt (raw tool text withheld)" });
+if (verKind.kind === "not_landed") return await finish({ ok: false, stage: "send_unknown", submitState: "unknown", error: "the send button was clicked in-page but the page shows no sign that this prompt was sent (prompt still in the editor, not generating, no new image in a new stable reply): it is unknown whether the click landed; nothing was clicked again", baselineReady: true, genId: GEN_ID, tabId, browser: BROWSER, detail: diag(verKind.obj) });
 const submitted = true;
 const ratioOk = !!prep.ratioOk;
 return await finish({
@@ -1500,7 +1315,6 @@ return await finish({
   promptReady,
   genId: GEN_ID,
   tabId,
-  groupId,
   reusedExplicitTab: !!EXPLICIT_TAB_ID,
   browser: BROWSER,
   ms: Date.now() - t0,

@@ -5,7 +5,7 @@ Requires `node` on PATH and `python3` with Pillow. Browser `evaluate` expression
 guards, prompt editor read-back/insertText verification, Stage 2 inner loop, Stage 3 meta/slice
 reader and Local-Edit preparation/upload/DOM-restore are executed FOR REAL against an
 instrumented fake DOM inside Node harnesses (only tool boundaries such as
-tab_open/goto/locate/type/snapshot/attach_files are mocked, timers sleep simulated instantly).
+goto/evaluate/locate/type/snapshot/attach_files are mocked, timers sleep simulated instantly).
 Node harness timeouts are 120s.
 
 Checks:
@@ -22,19 +22,15 @@ Checks:
    `-post'er`) work, no command-substitution side effects, the runner's own data/state/config/temp
    files are all cleaned up by its ownership-checked --cleanup/--run, and non-Gemini origin
    (hostOk=false) or genId mismatch refuses with zero disk writes and zero bash invocations.
-3. Stage 1 JS template in a shared group (pre-populated Gemini tabs 901/902, tab 901 title
-   containing decoy text `tabId 999`, official `group_status` generic advice tail):
-   - two interleaved default runs each open a new tab, never goto, each sends its own prompt
-     (recorded at sendBtn.click time) with isolated per-tab genIds;
-   - interleaved explicit (901) + default run keeps B off tab 901 and explicit goto uses
-     browser='chrome'; single explicit member 901 reuse works; foreign non-member 999 rejected
-     before goto/type despite poison title; tab_open failure has no fallback to 901/902;
-   - non-Gemini origin after open aborts at stage='origin' before locate/type/send;
-   - prompt read-back enforcement (L2b-P1-1): insertText returning false with stale input
-     'OLD_PROMPT' (type skipped / type tool error / type stale Current value:"OLD_PROMPT")
-     aborts at stage='type' with zero send clicks; type stale + working fallback insertText
-     recovers and sends ONLY the new prompt (never OLD_PROMPT);
-   - every `stage: "..."` value emitted by Stage 1 code is documented in the SKILL stage guide.
+3. Stage 1 JS template on explicit caller-authorized tabs (901/902 plus foreign 999):
+   - two interleaved explicit runs (901/902) each goto their own tab, each sends its own prompt
+     (recorded at sendBtn.click time) with isolated per-tab genIds; no group tool is ever called;
+   - a run without tabId (or with a non-positive-integer tabId) stops at stage='tab_required'
+     after the sendConfirmed gate and before resolveBrowserBinding/tools.bash, with zero browser
+     calls and zero file writes; invalid browser stays at validate;
+   - explicit tab reuse works; a foreign tab id 999 is accepted as caller-authorized and
+     navigated once; non-Gemini origin on an explicit tab aborts at stage='origin' before
+     locate/type/send;
 4. Stage 2 JS template: non-Gemini origin and missing `__geminiBaseSrcs` return fatal ok=false
    on first evaluate; normal new blob image is drawn and returned with genId.
 5. Reference-image edit mode (merged into the Stage 1 block): refuses non-Gemini origin before DOM touch/upload; picks tagged
@@ -42,14 +38,12 @@ Checks:
    restores aria-label/aria-hidden/css/token via real restoreUpload execution; enforces prompt
    read-back after attach: insertText false / type stale leaves OLD_EDIT_PROMPT → stage='type'
    with zero send clicks, while fallback insertText recovery sends only the new prompt.
-6. keep/close static call contracts: lexer-based balanced-paren extractor skips single/double
-   quotes, backtick templates, escapes, and line/block comments (strings masked to `""` in the
-   code view used for checks, so `)` inside strings cannot truncate a call and keywords inside
-   strings/comments cannot spoof checks). Every group_done(...) call site (including
-   `group_done"](` bracket form) must have literal `keep: true`, groupId, browser, and no
-   task/GROUP_TASK or tabId in its code view; every tab_close(...) must have tabId and no groupId.
-   Self-tests cover N2 `note: ")"` hiding `task`, escaped quotes, backtick/comment parens,
-   comment-only `keep: true` spoofing, and unbalanced input raising AssertionError.
+6. tab_close static call contract and no-group-tool doc contract: lexer-based balanced-paren
+   extractor skips single/double quotes, backtick templates, escapes, and line/block comments
+   (strings masked to blank in the code view used for checks, so parens inside strings cannot
+   truncate a call). Every tab_close(...) must have tabId and browser and no groupId; SKILL.md
+   must document no group tool invocation. Self-tests cover string-paren calls, escaped quotes,
+   backtick/comment parens, bracket-form calls and unbalanced input raising AssertionError.
 7. cover_tools.py crop aspect/size consistency (default and --aspect 1) and `--prefix=-poster`.
 8. Bilingual metadata and English-UI decoys: plugin.json display fields and the SKILL frontmatter
    description must keep real English copy (brand words stripped) before the Chinese segment;
@@ -174,6 +168,9 @@ const tools = {
     if (String(command) === 'python -I --version' && process.env.REG_PROBE_PY_DECLINED === '1') {
       return { isError: true, output: 'The user declined this command.' };
     }
+    if (cmdMode(command) === 'init' && command.startsWith('python3 ') && process.env.REG_INIT_PILLOW_RESIDUAL === '1') {
+      return { isError: false, output: 'Pillow is required by this runner: No module named PIL' + String.fromCharCode(10) + 'residual: private directory left behind after a failed --init: /tmp/gemini_cover_first_probe' + String.fromCharCode(10), data: { exitCode: 3 } };
+    }
     if (cmdMode(command) === 'init' && process.env.REG_INIT_FAIL_PILLOW_CLEAN === '1') {
       return { isError: false, output: 'Pillow is required by this runner: No module named PIL' + String.fromCharCode(10), data: { exitCode: 3 } };
     }
@@ -225,6 +222,9 @@ const tools = {
     // the real tools.bash reports "command not found" as isError:false + exitCode 127 (never isError:true)
     if (command.startsWith('python ') && process.env.REG_BASH_127 === '1') {
       return { isError: false, output: '/bin/bash: line 1: python: command not found', data: { exitCode: 127 } };
+    }
+    if (cmdMode(command) === 'cleanup' && cleanupsSoFar === 1 && process.env.REG_CLEANUP_FIRST_DECLINED === '1') {
+      return { isError: true, output: 'The user declined the cleanup bash command.' };
     }
     if (cmdMode(command) === 'cleanup' && process.env.REG_CLEANUP_DECLINED === '1') {
       return { isError: true, output: 'The user declined the cleanup bash command.' };
@@ -327,9 +327,9 @@ const tools = {
     return { isError: false, output: r };
   },
 };
-if (process.env.REG_ONLY_GROUP_STATUS === '1') {
+if (process.env.REG_ONLY_TAB_CLOSE === '1') {
   delete tools['mcp__mcode-browser__evaluate'];
-  tools['mcp__mcode-browser__group_status'] = async () => ({ isError: false, output: 'ok' });
+  tools['mcp__mcode-browser__tab_close'] = async () => ({ isError: false, output: 'ok' });
 }
 const runner = new AsyncFunction('inputs', 'tools', stage3Code);
 runner(inputs, tools).then((r) => {
@@ -347,12 +347,10 @@ function makeTools(opts = {}) {
     decoySendClicks: 0, decoySentTextsByTab: {}, baselineWrites: 0, snapshotCalls: 0,
     clickCalls: 0, locateCalls: 0, typeCalls: 0, evaluatedKinds: [], ratioClicks: 0, ratioDecoyClicks: 0, groupDoneCalls: [], attachCalls: [], extraSendClicks: 0,
   };
-  let lastOpenedId = null;
-  const openedIds = [];
-  let gsCallSeq = 0;
   const locByTab = {
     901: { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app/abc?token=SECRET#frag' },
     902: { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' },
+    903: { protocol: 'https:', hostname: 'accounts.google.com', origin: 'https://accounts.google.com', href: 'https://accounts.google.com/signin?continue=SECRET#frag' },
   };
   const en = opts.uiLang === 'en';
   const L = en
@@ -411,6 +409,9 @@ function makeTools(opts = {}) {
     };
     fakeUploadInput.parentElement = editorArea;
     pdfUploadInput.parentElement = editorArea;
+    // Late unapproved attachment visible ONLY inside the prompt-write expression (opts.attachBeforeWrite): the draft
+    // check before the write must not see it (state.__inWriteExpr is only set while the write expression runs).
+    const lateWritePdfInput = { accept: 'application/pdf', files: [{ name: 'LATE_UNCONFIRMED.pdf', size: 4321 }], isConnected: true, __inArea: true, parentElement: editorArea };
     const attachButtonEl = { tagName: 'BUTTON', isConnected: true, __inArea: true, parentElement: editorArea, matches: (sel) => /button/.test(String(sel || '')), getAttribute: (k) => (k === 'class' ? 'attachment-button' : (k === 'role' ? 'button' : null)) };
     const mkAttachEl = (label) => ({ tagName: 'DIV', isConnected: true, __inArea: true, parentElement: editorArea, matches: (sel) => /button|role/.test(String(sel || '')), getAttribute: (k) => (k === 'aria-label' ? label : (k === 'role' ? 'button' : null)), innerText: label, textContent: label });
     const clickableDocCard = mkAttachEl('report.pdf');
@@ -562,9 +563,9 @@ function makeTools(opts = {}) {
             return [rn];
           }
           if (sel === 'img') return imgs;
-          if (sel === 'input[type=file]') return opts.draftAreaMissing ? [] : (opts.draftFileInputHasPdf ? [fakeUploadInput, pdfUploadInput] : [fakeUploadInput]);
+          if (sel === 'input[type=file]') return opts.draftAreaMissing ? [] : ((opts.attachBeforeWrite && state.__inWriteExpr) ? [fakeUploadInput, lateWritePdfInput] : (opts.draftFileInputHasPdf ? [fakeUploadInput, pdfUploadInput] : [fakeUploadInput]));
           if (String(sel).indexOf('data-test-id*="attachment"') !== -1) return [...(opts.draftAreaAttachButton ? [attachButtonEl] : []), ...(opts.draftAreaClickableCard ? [clickableDocCard] : []), ...(opts.draftAreaOpOnly ? [opControlOnly] : []), ...(opts.draftAreaVerbAriaCard ? [verbAriaCard] : []), ...(opts.draftAreaSubtreeVerbCard ? [subtreeVerbCard] : []), ...(opts.draftAreaNestedCard ? [nestedRemoveCard, nestedRemoveBtn] : []), ...(opts.draftAreaNonWhitelistOpOnly ? [glyphOpOnly, enGlyphOpOnly, sizeOpOnly, versionOpOnly, egOpOnly] : []), ...(opts.draftAreaSingleExtCard ? [r1SingleExtCard] : []), ...(opts.draftAreaDigitExtCard ? [r1DigitExtCard] : []), ...(opts.draftAreaGlyphOpOnly ? [glyphOnlyOp, glyphLeadOp] : []), ...(opts.draftAreaUpperSingleExtCard ? [r1UpperSingleExtCard] : []), ...(opts.draftAreaUpperDigitExtCard ? [r1UpperDigitExtCard] : [])];
-          if (sel === 'button') return opts.stopButtonPresent ? [stopBtn] : [];
+          if (sel === 'button') return (opts.stopButtonPresent || (opts.stopButtonAtSend && state.__inSendExpr)) ? [stopBtn] : [];
           if (sel === 'button, [role=button]') {
             if (opts.revertDuringSendPoll) { pollCalls += 1; if (pollCalls >= 2) { sendBtn.disabled = false; setEditorText(editor, 'CHANGED_DURING_POLL'); } }
             if (opts.sendPollDrift) { pollCalls += 1; if (pollCalls >= 3) { sendBtn.disabled = false; setEditorText(editor, 'DRIFTED_DURING_POLL'); } }
@@ -609,93 +610,9 @@ function makeTools(opts = {}) {
   }
 
   const mb = {
-    group_status: async (a) => {
-      rec('group_status', null, { browser: a.browser, task: a.task, autoCreate: a.autoCreate });
-      gsCallSeq += 1;
-      await sleepNode(4);
-      if (gsCallSeq > 1 && opts.groupStatusSecondRefused) return { isError: true, output: opts.groupStatusSecondRefusedOutput || 'The user declined the group_status command.' };
-      if (opts.groupStatusStructured) {
-        const tids = [901, 902].concat(openedIds);
-        return { isError: false, output: 'Generic browser group summary with changed wording and no header block.', data: { result: { groupId: 611, tabs: tids.map((t) => ({ tabId: t, url: 'https://gemini.google.com/image' })) } } };
-      }
-      if (opts.groupStatusThrows) throw new Error(opts.groupStatusThrowsMsg || 'SECRET_GROUP_THROW raw bridge error');
-      if (opts.groupStatusFails) {
-        return { isError: true, output: opts.groupStatusNeedsHuman
-          ? 'NEEDS_HUMAN (enable_extension) 用户的 Chrome 装了 MiniMax Code 扩展，但它被关掉了。请让用户启用扩展后重试。'
-          : 'MiniMax Code error: Browser not connected (ENOENT). MiniMax Code 扩展已安装，但还没连上本机程序。请让用户确认：Chrome 已打开，chrome://extensions 里 MiniMax Code 处于开启状态，工具栏图标显示 ON。刚安装或刚开启扩展时，等 30 秒再调用一次 group_status。' };
-      }
-      if (opts.groupStatusUnparsable) {
-        return { isError: false, output: 'Group 555 is not available any more: it was closed, or the user renamed it and took it over.' };
-      }
-      if (opts.singleForeignGroup) {
-        const tids = [911, 912];
-        return { isError: false, output: 'Your MiniMax Code tab group "Foreign" (groupId 888, ' + tids.length + ' tab(s), last used just now):\n' + tids.map((t) => '  • tabId ' + t + ': "Gemini" (https://gemini.google.com/image)').join('\n') };
-      }
-      if (opts.multiGroupNonFirst) {
-        const blk = (gid, tids, title) => 'Your MiniMax Code tab group "' + title + '" (groupId ' + gid + ', ' + tids.length + ' tab(s), last used just now):\n' + tids.map((t) => '  • tabId ' + t + ': "Gemini" (https://gemini.google.com/image)').join('\n');
-        if (gsCallSeq > 1) {
-          const secondTids = opts.multiGroupUnresolvable ? [7771, 7772] : [lastOpenedId];
-          return { isError: false, output: blk(555, [901, 902], 'FirstGroup') + '\n\n' + blk(777, secondTids, 'OwnedGroup') };
-        }
-        return { isError: false, output: blk(555, [901, 902], 'FirstGroup') + '\n\n' + blk(777, [911, 912], 'OwnedGroup') };
-      }
-      if (opts.contradictoryProbe && a.autoCreate === false) {
-        return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).\nYour MiniMax Code tab group "Shared" (groupId 555, 1 tab(s), last used just now):\n  • tabId 903: "about:blank" (about:blank)' };
-      }
-      // The real extension creates a group WITH one about:blank tab, and only emits one header block: other conversations'
-      // groups are listed as bare titles, without groupId or tab lines.
-      if (opts.freshGroupBadCreate && a.autoCreate === false) {
-        return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).' };
-      }
-      if (opts.freshGroupBadCreate) {
-        return { isError: false, output: 'Your MiniMax Code tab group "Shared" (groupId 556, 2 tab(s), last used just now) — in the user tab window:' };
-      }
-      if (opts.freshGroup && a.autoCreate === false) {
-        return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).' };
-      }
-      if (opts.freshGroup) {
-        return { isError: false, output: 'Your MiniMax Code tab group "Shared" (groupId 556, 1 tab(s), last used just now) — in the user\'s Chrome window:\n  • tabId 903: "about:blank" (about:blank)\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page).' };
-      }
-      const memberTitle = opts.noGroupTitleDecoy ? 'No MiniMax Code group for this task yet. (tab)' : (opts.memberTitleLooksLikeHeader ? 'Gemini (tab group groupId 999)' : 'Gemini (讨论 tabId 999)');
-      const tabLines = [
-        '  • tabId 901: "' + memberTitle + '" (https://gemini.google.com/app/abc)',
-        '  • tabId 902: "Gemini" (https://gemini.google.com/image)',
-      ];
-      for (const oid of openedIds) { if (!tabLines.some((l) => l.indexOf('tabId ' + oid + ':') !== -1)) tabLines.push('  • tabId ' + oid + ': "Gemini" (https://gemini.google.com/image)'); }
-      if (opts.blankTabInGroup) tabLines.push('  • tabId ' + opts.blankTabInGroup + ': "about:blank" (about:blank)');
-      if (opts.unreadableUrlTab) tabLines.push('  • tabId ' + opts.unreadableUrlTab + ': [unapproved website — call snapshot or goto on this tabId to request access]');
-      if (opts.unreadableUrlParenTab) tabLines.push('  • tabId ' + opts.unreadableUrlParenTab + ': "Gemini" (unapproved website — call snapshot or goto on this tabId to request access)');
-      if (opts.urlWithParensTab) tabLines.push('  • tabId ' + opts.urlWithParensTab + ': "Foo (bar) - Wikipedia" (https://en.wikipedia.org/wiki/Foo_(bar))');
-      if (opts.blankTabTitleWithParens) tabLines.push('  • tabId ' + opts.blankTabTitleWithParens + ': "(untitled)" (about:blank)');
-      let out = 'Your MiniMax Code tab group "Shared" (groupId 555, ' + tabLines.length + ' tab(s), last used just now) — in the user\'s Chrome window:\n' + tabLines.join('\n') + '\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page). When the browser part of the task is done, call group_done (keep=true only if the user should look at the result).';
-      if (opts.otherGroups) out += '\n\nOther MiniMax Code groups (belong to other conversations — do not touch): ' + opts.otherGroups.map((t) => '"' + t + '"').join(', ');
-      if (opts.ownTabs) out += '\n\nUser\'s own browser tabs (act on them by tabId, or tab_adopt to move one into your group):\n' + opts.ownTabs.map((t) => '  • tabId ' + t + ': "新标签页" (chrome://newtab/)').join('\n');
-      if (opts.ownTabsLookLikeHeader) out += '\n\nUser\'s own browser tabs (act on them by tabId, or tab_adopt to move one into your group):\n' + opts.ownTabsLookLikeHeader.map((t) => '  • tabId ' + t + ': "tab group groupId 999" (https://example.com/lookalike)').join('\n');
-      return { isError: false, output: out };
-    },
-    tab_open: async (a) => {
-      await sleepNode(5);
-      if (opts.tabOpenFails) { rec('tab_open', null, { browser: a.browser, task: a.task, url: a.url }); return { isError: true, output: 'simulated tab_open failure' }; }
-      const id = opts.freshGroup ? 903 : (opts.tabOpenReusesExisting ? 902 : state.nextId++);
-      lastOpenedId = id;
-      if (!openedIds.includes(id)) openedIds.push(id);
-      rec('tab_open', id, { browser: a.browser, task: a.task, url: a.url });
-      if (!opts.tabOpenReusesExisting || opts.freshGroup) {
-        locByTab[id] = opts.originFailForNewTabs
-          ? { protocol: 'https:', hostname: 'accounts.google.com', origin: 'https://accounts.google.com', href: 'https://accounts.google.com/signin?continue=SECRET#frag' }
-          : { protocol: 'https:', hostname: 'gemini.google.com', origin: 'https://gemini.google.com', href: 'https://gemini.google.com/image' };
-      }
-      return { isError: false, output: (opts.tabOpenDecoy ? 'Notice: tabId 77 belongs to another tool line\n' : '') + 'Created tabId ' + id + ' in group "Shared".' };
-    },
     goto: async (a) => { rec('goto', a.tabId, { browser: a.browser, url: a.url }); await sleepNode(3); return { isError: false, output: 'navigated' }; },
     locate: async (a) => { state.locateCalls += 1; rec('locate', a.tabId, { query: a.query, browser: a.browser }); await sleepNode(2); return { isError: false, output: '[e1] textbox "' + L.editor + '"' }; },
     type: async (a) => { state.typeCalls += 1; rec('type', a.tabId, { text: a.text, browser: a.browser }); await sleepNode(2); return { isError: false, output: 'typed' }; },
-    group_done: async (a) => {
-      state.groupDoneCalls.push(a);
-      rec('group_done', null, { groupId: a.groupId, keep: a.keep, browser: a.browser, task: a.task });
-      if (opts.groupDoneFails) return { isError: true, output: 'simulated group_done failure' };
-      return { isError: false, output: 'Kept 1 tab(s) in group "Shared" (collapsed, excluded from auto-cleanup).' };
-    },
     attach_files: async (a) => {
       state.attachCalls.push(a);
       rec('attach_files', a.tabId, { browser: a.browser });
@@ -764,9 +681,18 @@ function makeTools(opts = {}) {
         if (opts.driftAtPreClickRecheck) { state.rechecks = (state.rechecks || 0) + 1; if (state.rechecks >= 2) setEditorText(editor, 'DRIFTED_BEFORE_CLICK'); }
         if (opts.driftBeforeFallback) setEditorText(editor, 'DRIFTED_BEFORE_FALLBACK');
         if (opts.newImageBeforeFallback) imgs.push({ src: 'blob:new-before-fallback-' + a.tabId, alt: '', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }) });
-        if (opts.wipePreBaseline) delete win.__preSetupSrcs;
       }
-      const out = await runPageExpr(ex, win, fakeDoc, loc);
+      // Write-time / send-time late state: only the write (or send) expression itself sees the late attachment (or the
+      // stop button); the draft check before the write must not, so the late guard (not the draft check) has to stop it.
+      if (opts.attachBeforeWrite && isWrite) state.__inWriteExpr = true;
+      if (opts.stopButtonAtSend && isSend) state.__inSendExpr = true;
+      let out;
+      try {
+        out = await runPageExpr(ex, win, fakeDoc, loc);
+      } finally {
+        if (opts.attachBeforeWrite && isWrite) delete state.__inWriteExpr;
+        if (opts.stopButtonAtSend && isSend) delete state.__inSendExpr;
+      }
       if (isSend) state.sendExprDone = true;
       try {
         if (out && typeof out === 'object' && typeof out.tag === 'string' && out.tag.indexOf('gemini-send-target-') === 0) { state.sendTagByTab = state.sendTagByTab || {}; state.sendTagByTab[a.tabId] = out.tag; }
@@ -794,7 +720,7 @@ function makeTools(opts = {}) {
   } else if (opts.toolBinding === 'suffixAlias') {
     for (const k of Object.keys(mb)) { tools['mcp__mcode-browser_2__' + k] = mb[k]; }
   } else {
-    for (const k of Object.keys(mb)) { if (opts.toolBinding === 'missing' && k === 'tab_open') continue; tools['mcp__mcode-browser__' + k] = mb[k]; }
+    for (const k of Object.keys(mb)) { if (opts.toolBinding === 'missing' && k === 'goto') continue; tools['mcp__mcode-browser__' + k] = mb[k]; }
   }
   if (opts.toolBinding !== 'empty') {
     tools.bash = async (a) => {
@@ -808,180 +734,161 @@ function makeTools(opts = {}) {
 }
 const runner = new AsyncFunction('inputs', 'tools', code);
 async function s(fnOpts, runInputs) {
+  // Every full-flow scenario runs on an explicit caller-authorized tab (tabId 901) unless it supplies its own tabId;
+  // the tab_required cases use sRaw below, which injects nothing.
+  const inputs = (runInputs && runInputs.tabId === undefined && runInputs.sendConfirmed !== undefined) ? { tabId: 901, ...runInputs } : runInputs;
   const { tools, state, editorsByTab, decoysByTab } = makeTools(fnOpts);
-  const r = await runner(runInputs, tools);
+  const r = await runner(inputs, tools);
   const tid = r && r.tabId;
   let nestedStamps = null;
   if (state && Array.isArray(state.__nestedNodes)) nestedStamps = state.__nestedNodes.map((n) => (n && n.getAttribute ? n.getAttribute('data-gemini-gen-token') : null));
   delete state.__nestedNodes; delete state.__nestedList; delete state.__nestedInner; delete state.__nestedImg;
   return { r, state, nestedStamps, editorText: editorsByTab[tid] ? editorsByTab[tid].innerText : null, decoyText: decoysByTab[tid] ? decoysByTab[tid].innerText : null };
 }
-const CONF = { sendConfirmed: true, serialGroupConfirmed: true };
+async function sRaw(fnOpts, runInputs) {
+  const { tools, state, editorsByTab, decoysByTab } = makeTools(fnOpts);
+  const r = await runner(runInputs, tools);
+  return { r, state };
+}
+const CONF = { sendConfirmed: true };
 (async () => {
   const out = {};
   {
     const { tools, state } = makeTools();
     const [ra, rb] = await Promise.all([
-      runner({ prompt: 'PROMPT_A', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF }, tools),
-      runner({ prompt: 'PROMPT_B', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF }, tools),
+      runner({ prompt: 'PROMPT_A', aspectRatio: '16:9', tabId: 901, ...CONF }, tools),
+      runner({ prompt: 'PROMPT_B', aspectRatio: '16:9', tabId: 902, ...CONF }, tools),
     ]);
     out.interleaved = { ra, rb, state };
   }
   {
     const { tools, state } = makeTools();
     const [ra, rb] = await Promise.all([
-      runner({ prompt: 'PROMPT_MIX_A', aspectRatio: '16:9', groupTask: 'SharedTask', tabId: 901, ...CONF }, tools),
-      runner({ prompt: 'PROMPT_MIX_B', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF }, tools),
+      runner({ prompt: 'PROMPT_MIX_A', aspectRatio: '16:9', tabId: 901, ...CONF }, tools),
+      runner({ prompt: 'PROMPT_MIX_B', aspectRatio: '16:9', tabId: 902, ...CONF }, tools),
     ]);
     out.mixed = { ra, rb, state };
   }
-  out.explicitReuse = await s({}, { prompt: 'PROMPT_C', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ rc: x.r, state: x.state }));
-  out.foreignTab = await s({}, { prompt: 'PROMPT_FOREIGN', groupTask: 'SharedTask', tabId: 999, ...CONF }).then((x) => ({ rf: x.r, state: x.state }));
-  out.originFail = await s({ originFailForNewTabs: true }, { prompt: 'PROMPT_ORIGIN', groupTask: 'SharedTask', ...CONF }).then((x) => ({ ro: x.r, state: x.state }));
-  out.openFail = await s({ tabOpenFails: true }, { prompt: 'PROMPT_D', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rf: x.r, state: x.state }));
-  out.reusedBlankTab = await s({ tabOpenReusesExisting: true }, { prompt: 'PROMPT_REUSE', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rr: x.r, state: x.state }));
-  out.groupError = await s({ groupStatusFails: true }, { prompt: 'PROMPT_GROUP', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rg: x.r, state: x.state }));
-  out.groupErrorNeedsHuman = await s({ groupStatusFails: true, groupStatusNeedsHuman: true }, { prompt: 'PROMPT_GROUP_NH', groupTask: 'SharedTask', ...CONF }).then((x) => ({ rg: x.r, state: x.state }));
-  out.invalidTabZero = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 0, ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
-  out.invalidTabText = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 'abc', ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
-  out.invalidTabFloat = await s({}, { prompt: 'P', groupTask: 'SharedTask', tabId: 12.5, ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
-  out.invalidBrowser = await s({}, { prompt: 'P', groupTask: 'SharedTask', browser: 'firefox', ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
-  out.noConfirm = await s({}, { prompt: 'PROMPT_NOCONFIRM', groupTask: 'SharedTask' }).then((x) => ({ rn: x.r, state: x.state, editorText: x.editorText }));
-  out.edgeBinding = await s({}, { prompt: 'PROMPT_EDGE', groupTask: 'SharedTask', browser: 'edge', ...CONF }).then((x) => ({ re: x.r, state: x.state }));
-  out.writeFails = await s({ insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.writeFailsPreSaveFails = await s({ insertFails: true, preSaveFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.writeToolError = await s({ writeToolFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.editorMissing = await s({ editorMissing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.prepareFails = await s({ prepareFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.revertBeforePrepare = await s({ revertBeforePrepare: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.revertBeforeSend = await s({ revertBeforeSend: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendReceiptLost = await s({ sendReceiptLost: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendReceiptEmpty = await s({ incompleteReceipt: {} }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendReceiptNoSent = await s({ incompleteReceipt: { ok: true, promptReady: true, origin: 'https://gemini.google.com' } }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendReceiptSentNotBool = await s({ incompleteReceipt: { ok: true, sent: 'yes', promptReady: true, origin: 'https://gemini.google.com' } }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackClickDoesNothing = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, clickDoesNothing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendBtnMissingFallbackWorks = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendBtnMissingSnapshotLineZh = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: '发送消息' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackClickFails = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, clickFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackGenerating = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, stopButtonPresent: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackDrifted = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, driftBeforeFallback: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackDriftedAtPreClick = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, driftAtPreClickRecheck: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackNewImage = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, newImageBeforeFallback: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackNoPreBaseline = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, wipePreBaseline: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.noConfirmWriteFails = await s({ insertFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask' }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendPollDrift = await s({ sendPollDrift: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendPollOriginDrift = await s({ originDriftDuringSendPoll: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.multiLineHappy = await s({}, { prompt: 'LINE1\nLINE2\nLINE3', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.multiLineFallback = await s({ insertFails: true, textContentFallbackWorks: true }, { prompt: 'LINE1\nLINE2\nLINE3', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.decoyFirst = await s({ decoyVisibleFirst: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
-  out.enHappy = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.enSnapshotFallback = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.enBareSend = await s({ uiLang: 'en', sendLabel: 'Send' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.enSnapshotDoubleSpace = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: 'Send  message' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.enDecoyFirst = await s({ uiLang: 'en', decoyVisibleFirst: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
-  out.enDomDecoyLooksLikeSend = await s({ uiLang: 'en', domDecoyLabel: 'Send message feedback' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.enSnapDecoyLooksLikeSend = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "Send message" (Send feedback)' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.workbenchUrlEn = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://gemini.google.com/image?hl=en', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.workbenchUrlEvil = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://evil.example.com/image', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.workbenchUrlLookalike = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, workbenchUrl: 'https://gemini.google.com.evil.com/image', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.workbenchUrlNewline = await s({}, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', workbenchUrl: 'https://gemini.google.com/\n@evil.example.com', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitOwnTab = await s({ ownTabs: [777] }, { prompt: 'PROMPT_OWN', groupTask: 'SharedTask', tabId: 777, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitSecondGroupTab = await s({ otherGroups: ['Other', 'Third'] }, { prompt: 'PROMPT_SECOND', groupTask: 'SharedTask', tabId: 888, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitOtherGroupTitleLooksLikeHeader = await s({ otherGroups: ['tab group groupId 999'] }, { prompt: 'PROMPT_OTHER_LIKE', groupTask: 'SharedTask', tabId: 888, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.freshGroup = await s({ freshGroup: true }, { prompt: 'PROMPT_FRESH', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.freshGroupExplicitTab = await s({ freshGroup: true }, { prompt: 'PROMPT_FRESH_EXPLICIT', groupTask: 'SharedTask', tabId: 888, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.blankTabInGroup = await s({ blankTabInGroup: 903 }, { prompt: 'PROMPT_BLANK', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.directClickDoesNothing = await s({ directClickDoesNothing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.directClickUnrelatedImg = await s({ directClickDoesNothing: true, directClickAddsUnrelatedImg: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.directClickOldReplyImg = await s({ directClickDoesNothing: true, directClickAddsOldReplyImg: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.directClickNewReplyImg = await s({ directClickDoesNothing: true, directClickAddsNewReplyImg: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.directClickGenIdChanged = await s({ genIdDriftBeforeSend: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.directClickRemovesEditor = await s({ directClickRemovesEditor: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.directClickChangesEditorText = await s({ directClickSetsText: 'OTHER_NONEMPTY_TEXT' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.fallbackClickChangesEditorText = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, fallbackClickSetsText: 'OTHER_NONEMPTY_TEXT' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.freshGroupBadCreate = await s({ freshGroupBadCreate: true }, { prompt: 'PROMPT_FRESH_BAD', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.blankTabWithNoGroupTitleDecoy = await s({ noGroupTitleDecoy: true, blankTabInGroup: 903 }, { prompt: 'PROMPT_DECOY_BLANK', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.contradictoryProbeHeader = await s({ contradictoryProbe: true, blankTabInGroup: 903 }, { prompt: 'PROMPT_CONTRADICT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.unreadableUrlTab = await s({ unreadableUrlTab: 904 }, { prompt: 'PROMPT_UNREADABLE', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.unreadableUrlParenTab = await s({ unreadableUrlParenTab: 907 }, { prompt: 'PROMPT_UNREADABLE_PAREN', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.urlWithParensTab = await s({ urlWithParensTab: 905 }, { prompt: 'PROMPT_PARENS', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.blankTabTitleWithParens = await s({ blankTabTitleWithParens: 906 }, { prompt: 'PROMPT_BLANK_PARENS', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.groupStatusUnparsable = await s({ groupStatusUnparsable: true }, { prompt: 'PROMPT_UNPARSED', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitMemberTitleLooksLikeHeader = await s({ memberTitleLooksLikeHeader: true }, { prompt: 'PROMPT_MEMBER_LIKE', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitOwnTabTitleLooksLikeHeader = await s({ ownTabsLookLikeHeader: [778] }, { prompt: 'PROMPT_OWN_LIKE', groupTask: 'SharedTask', tabId: 778, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.toolBindingEmpty = await s({ toolBinding: 'empty' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.toolBindingTwo = await s({ toolBinding: 'two' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.toolBindingMissing = await s({ toolBinding: 'missing' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitDraftNotEmpty = await s({ initialDraft: 'USER_UNSENT_DRAFT' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.explicitDraftDataAttachment = await s({ draftAreaDataAttachment: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitReplyBlobAllowsReuse = await s({ draftReplyBlob: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitDraftCheckError = await s({ draftCheckFails: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.tabOpenDecoyLine = await s({ tabOpenDecoy: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitDraftOuterAttachment = await s({ draftNestedArea: true, draftAreaDataAttachment: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitDraftAreaMissing = await s({ draftAreaMissing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitDraftFileInputPdf = await s({ draftFileInputHasPdf: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitDraftPersistentAttachButton = await s({ draftAreaAttachButton: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitDraftSmallImage = await s({ draftAreaSmallImage: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitEditorMissingWithDraft = await s({ editorMissing: true, initialDraft: 'USER_UNSENT_DRAFT' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.writeComposerNotEmpty = await s({ fillDraftBeforeWrite: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.evalThrowsOnWrite = await s({ evalThrowsOnWrite: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.evalThrowsOnSend = await s({ evalThrowsOnSend: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.directGenerating = await s({ stopButtonPresent: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.explicitReuseBusy = await s({ stopButtonPresent: true }, { prompt: 'PROMPT_BUSY_REUSE', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.secondGroupStatusRefused = await s({ multiGroupNonFirst: true, groupStatusSecondRefused: true }, { prompt: 'PROMPT_GS2_REFUSED', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.structuredGroupAuto = await s({ groupStatusStructured: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.structuredGroupExplicit = await s({ groupStatusStructured: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.nestedReplyStamp = await s({ directClickDoesNothing: true, directClickAddsNestedReply: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, nestedStamps: x.nestedStamps }));
-  out.nestedReplyStampDelayed = await s({ directClickDoesNothing: true, directClickAddsNestedReply: true, directClickAddsNestedReplyDelayed: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, nestedStamps: x.nestedStamps }));
-  out.terminalPermissionDenied = await s({ sleepRefused: 'Permission denied: browser cannot control this page' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.terminalBothFields = await s({ sleepRefused: 'ECONNRESET temporary socket error', sleepRefusedError: 'Permission denied by browser bridge' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.explicitDraftInput = await s({ inputEditor: true, initialDraft: 'INPUT_DRAFT' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorValue: null }));
-  out.inputEditorHappy = await s({ inputEditor: true }, { prompt: 'INPUT_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.serialUnconfirmed = await s({}, { prompt: 'PROMPT_SERIAL', groupTask: 'SharedTask', sendConfirmed: true }).then((x) => ({ res: x.r, state: x.state }));
-  out.groupStatusThrows = await s({ groupStatusThrows: true }, { prompt: 'PROMPT_GROUP_THROW', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.ratioDisabled = await s({ ratioItemDisabled: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.ratioClickNoop = await s({ ratioClickNoop: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.domDecoySameLabelOutside = await s({ domDecoyLabel: '发送' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendAmbiguousInArea = await s({ extraSendInArea: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.enSendMessageDecoyOutside = await s({ uiLang: 'en', domDecoyLabel: 'Send message' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.snapFallbackSameLabelDecoy = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "发送"' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.terminalWaitRefused = await s({ sleepRefused: 'Do not retry the same call; user declined browser action' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.terminalWaitNeedsHuman = await s({ sleepRefused: 'NEEDS_HUMAN (enable_extension): enable the extension' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.terminalWaitThrows = await s({ sleepRefusedThrows: 'browser tool refused: user declined browser action' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.terminalWriteRefused = await s({ writeRefused: 'Do not retry the same call: user declined browser action' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.sleepSuccessDialog = await s({ successDialogKind: 'sleep' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.writeUnknownReceipt = await s({ writeUnknownReceipt: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.groupStatusThrowsNeedsHuman = await s({ groupStatusThrows: true, groupStatusThrowsMsg: 'NEEDS_HUMAN (enable_extension): enable the extension' }, { prompt: 'PROMPT_GROUP_NH', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.groupStatusThrowsNotConnected = await s({ groupStatusThrows: true, groupStatusThrowsMsg: 'MiniMax Code error: Browser not connected (ENOENT).' }, { prompt: 'PROMPT_GROUP_NC', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.keptRestoreOnEarlyExit = await s({ blankTabInGroup: 903 }, { prompt: 'PROMPT_KEPT', groupTask: 'SharedTask', keptGroupIds: [555], ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.keptRestoreSerialEarly = await s({}, { prompt: 'PROMPT_KEPT_SERIAL', groupTask: 'SharedTask', keptGroupIds: [555], sendConfirmed: true }).then((x) => ({ res: x.r, state: x.state }));
-  out.keptRestoreGroupDoneFails = await s({ blankTabInGroup: 903, groupDoneFails: true }, { prompt: 'PROMPT_KEPT_FAIL', groupTask: 'SharedTask', keptGroupIds: [555], ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.refNoTabSerial = await s({}, { prompt: 'EDIT_PROMPT', refImagePath: '/tmp/ref.png', groupTask: 'SharedTask', sendConfirmed: true }).then((x) => ({ res: x.r, state: x.state }));
-  out.refNoTabBlankInGroup = await s({ blankTabInGroup: 903 }, { prompt: 'EDIT_PROMPT', refImagePath: '/tmp/ref.png', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.refNoTabOpenReused = await s({ tabOpenReusesExisting: true }, { prompt: 'EDIT_PROMPT', refImagePath: '/tmp/ref.png', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftClickableCard = await s({ draftAreaClickableCard: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftOpControlOnly = await s({ draftAreaOpOnly: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.ratioDecoyMenu = await s({ ratioDecoyMenu: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftVerbAriaCard = await s({ draftAreaVerbAriaCard: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftSubtreeVerbCard = await s({ draftAreaSubtreeVerbCard: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftNestedCard = await s({ draftAreaNestedCard: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftNonWhitelistOpOnly = await s({ draftAreaNonWhitelistOpOnly: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.ratioMenuDelayed = await s({ ratioMenuDelayed: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.ratioNoOpenedMenu = await s({ ratioDecoyMenu: true, ratioNoOpen: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftSingleExtCard = await s({ draftAreaSingleExtCard: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftDigitExtCard = await s({ draftAreaDigitExtCard: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftGlyphOpOnly = await s({ draftAreaGlyphOpOnly: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.ratioAsyncUnrelated = await s({ ratioAsyncUnrelated: true, ratioMenuDelayQueries: 5 }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftUpperSingleExtCard = await s({ draftAreaUpperSingleExtCard: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.draftUpperDigitExtCard = await s({ draftAreaUpperDigitExtCard: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.ratioBtnDuplicate = await s({ ratioClickNoop: true, aspectAria: '宽高比 16:9', aspectInnerText: '宽高比 16:9' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.ratioBtnWrong = await s({ ratioClickNoop: true, aspectAria: '宽高比 4:3', aspectInnerText: '宽高比 4:3' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendButtonMissing = await s({ sendBtnMissing: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
-  out.sendTerminal = await s({ terminalOnKind: { send: 'Tab 77 no longer exists (closed by the user)' } }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendVerifyTerminal = await s({ terminalOnKind: { verify: 'Tab 77 no longer exists (closed by the user)' } }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.sendSuccessDialog = await s({ successDialogKind: 'send' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.prepareSuccessDialog = await s({ successDialogKind: 'prepare' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
-  out.writeSuccessDialog = await s({ successDialogKind: 'write' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitReuse = await s({}, { prompt: 'PROMPT_C', tabId: 901, ...CONF }).then((x) => ({ rc: x.r, state: x.state }));
+  out.foreignTab = await s({}, { prompt: 'PROMPT_FOREIGN', tabId: 999, ...CONF }).then((x) => ({ rf: x.r, state: x.state }));
+  out.originFail = await s({ originFailForNewTabs: true }, { prompt: 'PROMPT_ORIGIN', tabId: 903, ...CONF }).then((x) => ({ ro: x.r, state: x.state }));
+  out.invalidTabZero = await s({}, { prompt: 'P', tabId: 0, ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
+  out.invalidTabText = await s({}, { prompt: 'P', tabId: 'abc', ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
+  out.invalidTabFloat = await s({}, { prompt: 'P', tabId: 12.5, ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
+  out.invalidBrowser = await s({}, { prompt: 'P', browser: 'firefox', ...CONF }).then((x) => ({ ri: x.r, state: x.state }));
+  out.noConfirm = await s({}, { prompt: 'PROMPT_NOCONFIRM', }).then((x) => ({ rn: x.r, state: x.state, editorText: x.editorText }));
+  out.tabRequiredNoTab = await sRaw({}, { prompt: 'PROMPT_NOTAB', aspectRatio: '16:9', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.edgeBinding = await s({}, { prompt: 'PROMPT_EDGE', browser: 'edge', ...CONF }).then((x) => ({ re: x.r, state: x.state }));
+  out.writeFails = await s({ insertFails: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.writeFailsPreSaveFails = await s({ insertFails: true, preSaveFails: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.writeToolError = await s({ writeToolFails: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.editorMissing = await s({ editorMissing: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.prepareFails = await s({ prepareFails: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.revertBeforePrepare = await s({ revertBeforePrepare: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.revertBeforeSend = await s({ revertBeforeSend: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendReceiptLost = await s({ sendReceiptLost: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendReceiptEmpty = await s({ incompleteReceipt: {} }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendReceiptNoSent = await s({ incompleteReceipt: { ok: true, promptReady: true, origin: 'https://gemini.google.com' } }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendReceiptSentNotBool = await s({ incompleteReceipt: { ok: true, sent: 'yes', promptReady: true, origin: 'https://gemini.google.com' } }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackClickDoesNothing = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, clickDoesNothing: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendBtnMissingFallbackWorks = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendBtnMissingSnapshotLineZh = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: '发送消息' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackClickFails = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, clickFails: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackGenerating = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, stopButtonPresent: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackDrifted = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, driftBeforeFallback: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackDriftedAtPreClick = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, driftAtPreClickRecheck: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackNewImage = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, newImageBeforeFallback: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.noConfirmWriteFails = await s({ insertFails: true }, { prompt: 'NEW_PROMPT', }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendPollDrift = await s({ sendPollDrift: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendPollOriginDrift = await s({ originDriftDuringSendPoll: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.multiLineHappy = await s({}, { prompt: 'LINE1\nLINE2\nLINE3', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.multiLineFallback = await s({ insertFails: true, textContentFallbackWorks: true }, { prompt: 'LINE1\nLINE2\nLINE3', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.decoyFirst = await s({ decoyVisibleFirst: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
+  out.enHappy = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSnapshotFallback = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enBareSend = await s({ uiLang: 'en', sendLabel: 'Send' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSnapshotDoubleSpace = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapshotSendLabel: 'Send  message' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enDecoyFirst = await s({ uiLang: 'en', decoyVisibleFirst: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, decoyText: x.decoyText }));
+  out.enDomDecoyLooksLikeSend = await s({ uiLang: 'en', domDecoyLabel: 'Send message feedback' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSnapDecoyLooksLikeSend = await s({ uiLang: 'en', sendBtnMissing: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "Send message" (Send feedback)' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlEn = await s({ uiLang: 'en' }, { prompt: 'NEW_PROMPT', workbenchUrl: 'https://gemini.google.com/image?hl=en', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlEvil = await s({}, { prompt: 'NEW_PROMPT', workbenchUrl: 'https://evil.example.com/image', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlLookalike = await s({}, { prompt: 'NEW_PROMPT', tabId: 901, workbenchUrl: 'https://gemini.google.com.evil.com/image', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.workbenchUrlNewline = await s({}, { prompt: 'NEW_PROMPT', workbenchUrl: 'https://gemini.google.com/\n@evil.example.com', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitCallerTabDirect = await s({}, { prompt: 'PROMPT_CALLER_TAB', tabId: 777, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickDoesNothing = await s({ directClickDoesNothing: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickUnrelatedImg = await s({ directClickDoesNothing: true, directClickAddsUnrelatedImg: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickOldReplyImg = await s({ directClickDoesNothing: true, directClickAddsOldReplyImg: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickNewReplyImg = await s({ directClickDoesNothing: true, directClickAddsNewReplyImg: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickGenIdChanged = await s({ genIdDriftBeforeSend: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickRemovesEditor = await s({ directClickRemovesEditor: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directClickChangesEditorText = await s({ directClickSetsText: 'OTHER_NONEMPTY_TEXT' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.fallbackClickChangesEditorText = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, fallbackClickSetsText: 'OTHER_NONEMPTY_TEXT' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.toolBindingEmpty = await s({ toolBinding: 'empty' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.toolBindingTwo = await s({ toolBinding: 'two' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.toolBindingMissing = await s({ toolBinding: 'missing' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftNotEmpty = await s({ initialDraft: 'USER_UNSENT_DRAFT' }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.explicitDraftDataAttachment = await s({ draftAreaDataAttachment: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitReplyBlobAllowsReuse = await s({ draftReplyBlob: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftCheckError = await s({ draftCheckFails: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftOuterAttachment = await s({ draftNestedArea: true, draftAreaDataAttachment: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftAreaMissing = await s({ draftAreaMissing: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftFileInputPdf = await s({ draftFileInputHasPdf: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftPersistentAttachButton = await s({ draftAreaAttachButton: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitDraftSmallImage = await s({ draftAreaSmallImage: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitEditorMissingWithDraft = await s({ editorMissing: true, initialDraft: 'USER_UNSENT_DRAFT' }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.writeComposerNotEmpty = await s({ fillDraftBeforeWrite: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.evalThrowsOnWrite = await s({ evalThrowsOnWrite: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.evalThrowsOnSend = await s({ evalThrowsOnSend: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.directGenerating = await s({ stopButtonPresent: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitReuseBusy = await s({ stopButtonPresent: true }, { prompt: 'PROMPT_BUSY_REUSE', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.writePendingAttachmentAtWrite = await s({ attachBeforeWrite: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.stopButtonAtSend = await s({ stopButtonAtSend: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.nestedReplyStamp = await s({ directClickDoesNothing: true, directClickAddsNestedReply: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, nestedStamps: x.nestedStamps }));
+  out.nestedReplyStampDelayed = await s({ directClickDoesNothing: true, directClickAddsNestedReply: true, directClickAddsNestedReplyDelayed: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, nestedStamps: x.nestedStamps }));
+  out.terminalPermissionDenied = await s({ sleepRefused: 'Permission denied: browser cannot control this page' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.terminalBothFields = await s({ sleepRefused: 'ECONNRESET temporary socket error', sleepRefusedError: 'Permission denied by browser bridge' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.explicitDraftInput = await s({ inputEditor: true, initialDraft: 'INPUT_DRAFT' }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorValue: null }));
+  out.inputEditorHappy = await s({ inputEditor: true }, { prompt: 'INPUT_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.legacyInputsIgnored = await s({}, { prompt: 'PROMPT_LEGACY', tabId: 901, sendConfirmed: true, serialGroupConfirmed: false, keptGroupIds: [555] }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioDisabled = await s({ ratioItemDisabled: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioClickNoop = await s({ ratioClickNoop: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.domDecoySameLabelOutside = await s({ domDecoyLabel: '发送' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendAmbiguousInArea = await s({ extraSendInArea: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.enSendMessageDecoyOutside = await s({ uiLang: 'en', domDecoyLabel: 'Send message' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.snapFallbackSameLabelDecoy = await s({ sendBtnMissing: true, hasSnapshotSendBtn: true, snapDecoyLine: '[e10] button "发送"' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.terminalWaitRefused = await s({ sleepRefused: 'Do not retry the same call; user declined browser action' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.terminalWaitNeedsHuman = await s({ sleepRefused: 'NEEDS_HUMAN (enable_extension): enable the extension' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.terminalWaitThrows = await s({ sleepRefusedThrows: 'browser tool refused: user declined browser action' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.terminalWriteRefused = await s({ writeRefused: 'Do not retry the same call: user declined browser action' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.sleepSuccessDialog = await s({ successDialogKind: 'sleep' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.writeUnknownReceipt = await s({ writeUnknownReceipt: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.tabRequiredRefNoTab = await sRaw({}, { prompt: 'EDIT_PROMPT', refImagePath: '/tmp/ref.png', aspectRatio: '16:9', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftClickableCard = await s({ draftAreaClickableCard: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftOpControlOnly = await s({ draftAreaOpOnly: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioDecoyMenu = await s({ ratioDecoyMenu: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftVerbAriaCard = await s({ draftAreaVerbAriaCard: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftSubtreeVerbCard = await s({ draftAreaSubtreeVerbCard: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftNestedCard = await s({ draftAreaNestedCard: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftNonWhitelistOpOnly = await s({ draftAreaNonWhitelistOpOnly: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioMenuDelayed = await s({ ratioMenuDelayed: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioNoOpenedMenu = await s({ ratioDecoyMenu: true, ratioNoOpen: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftSingleExtCard = await s({ draftAreaSingleExtCard: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftDigitExtCard = await s({ draftAreaDigitExtCard: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftGlyphOpOnly = await s({ draftAreaGlyphOpOnly: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioAsyncUnrelated = await s({ ratioAsyncUnrelated: true, ratioMenuDelayQueries: 5 }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftUpperSingleExtCard = await s({ draftAreaUpperSingleExtCard: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.draftUpperDigitExtCard = await s({ draftAreaUpperDigitExtCard: true }, { prompt: 'NEW_PROMPT', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioBtnDuplicate = await s({ ratioClickNoop: true, aspectAria: '宽高比 16:9', aspectInnerText: '宽高比 16:9' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioBtnWrong = await s({ ratioClickNoop: true, aspectAria: '宽高比 4:3', aspectInnerText: '宽高比 4:3' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioFullwidthColonSpaced = await s({ ratioClickNoop: true, aspectAria: '宽高比：1 6:9', aspectInnerText: 'Aspect ratio: 1 6:9' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.ratioPlainColonSpaced = await s({ ratioClickNoop: true, aspectAria: '宽高比 1 6:9', aspectInnerText: 'Aspect ratio 1 6:9' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendButtonMissing = await s({ sendBtnMissing: true }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.sendTerminal = await s({ terminalOnKind: { send: 'Tab 77 no longer exists (closed by the user)' } }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendVerifyTerminal = await s({ terminalOnKind: { verify: 'Tab 77 no longer exists (closed by the user)' } }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.sendSuccessDialog = await s({ successDialogKind: 'send' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.prepareSuccessDialog = await s({ successDialogKind: 'prepare' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.writeSuccessDialog = await s({ successDialogKind: 'write' }, { prompt: 'NEW_PROMPT', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -1026,7 +933,7 @@ const mkTab = (label) => {
   };
   return { win, editor, imgs, fakeDoc, oldImg };
 };
-const tabs = { 901: mkTab('tab901') };
+const tabs = { 901: mkTab('tab901'), 902: mkTab('tab902') };
 let nextTab = 1000;
 const evalTool = async (a) => {
   const ex = a.expression || '';
@@ -1038,14 +945,12 @@ const evalTool = async (a) => {
 };
 const tools1 = {
   bash: async () => ({ isError: false, output: JSON.stringify({ ok: true, reason: 'ok', activeDataDir: '/tmp/reg-active-data-dir', registryPath: '/tmp/reg-active-data-dir/mcp-runtime-names.json', segments: ['mcode-browser'] }) + '\n', data: { exitCode: 0 } }),
-  'mcp__mcode-browser__group_status': async () => ({ isError: false, output: 'Your MiniMax Code tab group "g" (groupId 555, 1 tab(s), last used just now) — in the user\'s Chrome window:\n  • tabId 901: "Gemini" (https://gemini.google.com/image)\n\nWork only in these tabs (use goto in the existing tab; tab_open only when you really need a second page).' }),
-  'mcp__mcode-browser__tab_open': async () => { const id = nextTab++; tabs[id] = mkTab('tab' + id); return { isError: false, output: 'Created tabId ' + id + ' in group "g".' }; },
   'mcp__mcode-browser__goto': async () => ({ isError: false, output: 'ok' }),
   'mcp__mcode-browser__evaluate': evalTool,
 };
 const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
 (async () => {
-  const r1 = await new AsyncFn('inputs', 'tools', s1)({ prompt: 'NEW_PROMPT', aspectRatio: '16:9', sendConfirmed: true, serialGroupConfirmed: true }, tools1);
+  const r1 = await new AsyncFn('inputs', 'tools', s1)({ prompt: 'NEW_PROMPT', aspectRatio: '16:9', sendConfirmed: true, tabId: 902, groupTask: 'ignored', serialGroupConfirmed: true }, tools1);
   const t1 = tabs[r1.tabId];
   const baseOk = !!(t1 && t1.win.__geminiBaseSrcs && typeof t1.win.__geminiBaseSrcs.has === 'function' && t1.win.__geminiBaseSrcs.has('blob:old-tab' + r1.tabId));
   if (t1) {
@@ -1175,6 +1080,24 @@ async function scenario(kind) {
     imgs.push(mkImg({ src: 'blob:amb-a', alt: ', AI generated', w: 1344, h: 756, newStableReply: true }));
     imgs.push(mkImg({ src: 'blob:amb-b', alt: '', w: 1344, h: 756, newStableReply: true }));
   }
+  if (kind === 'decodeAddsSecondRoot') {
+    const im = mkImg({ src: 'blob:decode-root-a', alt: ', AI generated', w: 1344, h: 756, newStableReply: true });
+    let added = false;
+    im.decode = async () => { if (!added) { added = true; imgs.push(mkImg({ src: 'blob:decode-root-b', alt: '', w: 100, h: 100, newStableReply: true })); } };
+    imgs.push(im);
+  }
+  if (kind === 'decodeSrcDriftForever') {
+    const im = mkImg({ src: 'blob:decode-drift-0', alt: ', AI generated', w: 1344, h: 756, newStableReply: true });
+    let dn = 0;
+    im.decode = async () => { dn += 1; im.src = 'blob:decode-drift-' + dn; };
+    imgs.push(im);
+  }
+  if (kind === 'decodeSrcChangeOnce') {
+    const im = mkImg({ src: 'blob:decode-once-0', alt: ', AI generated', w: 1344, h: 756, newStableReply: true });
+    let once = false;
+    im.decode = async () => { if (!once) { once = true; im.src = 'blob:decode-once-1'; } };
+    imgs.push(im);
+  }
   if (kind === 'ambiguousWithEmptyReply') {
     // one qualifying new reply root plus a SECOND new reply root with no image yet -> still ambiguous
     imgs.push(mkImg({ src: 'blob:amb-with-empty', alt: ', AI generated', w: 1344, h: 756, newStableReply: true }));
@@ -1291,9 +1214,9 @@ async function scenario(kind) {
     body: { innerText: 'normal page text' },
   };
   const regOut = JSON.stringify({ ok: true, reason: 'ok', activeDataDir: '/tmp/reg-active-data-dir', registryPath: '/tmp/reg-active-data-dir/mcp-runtime-names.json', segments: ['mcode-browser'] }) + '\n';
-  const tools = kind === 'onlyGroupStatus' ? {
+  const tools = kind === 'onlySnapshot' ? {
     bash: async () => ({ isError: false, output: regOut, data: { exitCode: 0 } }),
-    'mcp__mcode-browser__group_status': async () => ({ isError: false, output: 'ok' }),
+    'mcp__mcode-browser__snapshot': async () => ({ isError: false, output: 'ok' }),
   } : {
     bash: async () => ({ isError: false, output: regOut, data: { exitCode: 0 } }),
     'mcp__mcode-browser__evaluate': async (args) => {
@@ -1312,13 +1235,13 @@ async function scenario(kind) {
   const runner = new AsyncFunction('inputs', 'tools', code);
   const inputs = kind === 'genIdMissing'
     ? { tabId: 42, maxWaitMs: 2000, browser: 'chrome' }
-    : { tabId: 42, genId: 'g_stage2_1', maxWaitMs: 2000, browser: 'chrome' };
+    : { tabId: 42, genId: 'g_stage2_1', maxWaitMs: (kind === 'decodeSrcDriftForever' ? 600 : 2000), browser: 'chrome' };
   const result = await runner(inputs, tools);
   return { result, evalCalls, browsers, coverGenId: win.__geminiCoverGenId || null, hasCoverPng: !!win.__geminiCoverPng };
 }
 (async () => {
   const out = {};
-  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'ambiguousReplies', 'ambiguousWithEmptyReply', 'rejectedThenSecondRoot', 'newRootNoImageYet', 'nestedRoots', 'priorOnlyRoot', 'missingPreClick', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrPermissionDenied', 'toolErrThrowsDeclined', 'toolErrBothFields', 'toolErrTransient', 'toolErrUnknown', 'toolErrJsDialog', 'okJsDialog', 'okJsDialogLegacy', 'toolErrSecretUrl', 'evalThrows', 'onlyGroupStatus']) {
+  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'ambiguousReplies', 'ambiguousWithEmptyReply', 'rejectedThenSecondRoot', 'decodeAddsSecondRoot', 'decodeSrcDriftForever', 'decodeSrcChangeOnce', 'newRootNoImageYet', 'nestedRoots', 'priorOnlyRoot', 'missingPreClick', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrPermissionDenied', 'toolErrThrowsDeclined', 'toolErrBothFields', 'toolErrTransient', 'toolErrUnknown', 'toolErrJsDialog', 'okJsDialog', 'okJsDialogLegacy', 'toolErrSecretUrl', 'evalThrows', 'onlySnapshot']) {
     out[k] = await scenario(k);
   }
   console.log(JSON.stringify(out));
@@ -1455,6 +1378,8 @@ async function runScenario(cfg) {
     win.__geminiBaseResponses = new Set();
   }
   const cards = [];
+  let previewKeepCard = null;
+  let previewExtraImg = null;
   const mkDocCard = (label, containsFn) => ({ isConnected: true, __inArea: true, parentElement: composerArea, attrs: { class: 'attachment-card', 'aria-label': label }, getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }, setAttribute(k, v) { this.attrs[k] = String(v); }, hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }, removeAttribute(k) { delete this.attrs[k]; }, matches: (sel) => /button|role/.test(String(sel || '')), contains: containsFn || (() => false), getBoundingClientRect: () => ({ width: 120, height: 40 }), closest: () => null });
   if (cfg.clickableDocCardAtStart) cards.push(mkDocCard('report.pdf'));
   const dropUploadedPreview = () => { for (const im of imgs) { if (im.src && im.src.indexOf('blob:uploaded-ref-thumb') === 0) im.isConnected = false; } };
@@ -1527,6 +1452,7 @@ async function runScenario(cfg) {
       if (cfg.refVerifyMode === 'snapshot_failed_clean') return { isError: false, output: JSON.stringify({ ok: false, reason: 'snapshot_failed', snapshotCleanupFailed: false, snapshotDir: '', snapshotToken: '' }) + String.fromCharCode(10), data: { exitCode: 8 } };
       if (cfg.refVerifyMode === 'no_exit_code') return { isError: false, output: JSON.stringify({ ok: true, reason: 'ok', realPath: cfg.refVerifyRealPath || refImagePath, snapshotDir: '/tmp/gemini_ref_mock', snapshotToken: 'regtok' }) + String.fromCharCode(10), data: {} };
       if (cfg.refVerifyMode === 'declined') return { isError: true, output: 'The user declined' };
+      if (cfg.refVerifyMode === 'background') return { isError: false, output: '', data: { status: 'background', taskId: 'bg-ref-1' } };
       return { isError: false, output: rok(cfg.refVerifyRealPath || refImagePath), data: { exitCode: 0 } };
     },
     'mcp__mcode-browser__goto': async (a) => {
@@ -1601,7 +1527,6 @@ async function runScenario(cfg) {
         if (cfg.driftAtPreClickRecheck && state.rechecks >= 2) setEditorText(editor, 'DRIFTED_EDIT_BEFORE_CLICK');
         if (cfg.driftBeforeFallback) setEditorText(editor, 'DRIFTED_EDIT_BEFORE_FALLBACK');
         if (cfg.newImageBeforeFallback) imgs.push({ src: 'blob:new-edit-before-fallback', alt: '', naturalWidth: 1344, getBoundingClientRect: () => ({ width: 300, height: 200 }) });
-        if (cfg.wipePreBaseline) delete win.__preSetupSrcs;
         if (cfg.genIdDriftBeforeFallback && state.rechecks === 1) win.__geminiGenId = 'other_run_gen';
         if (cfg.previewLostBeforeFallback) dropUploadedPreview();
       }
@@ -1614,6 +1539,11 @@ async function runScenario(cfg) {
       if (isRestore && cfg.restoreToolError) return { isError: true, output: 'simulated restore tool error SECRET_RESTORE_RAW' };
       if (isRestore && cfg.restoreDeclined) return { isError: true, output: 'The user declined browser action: restore the upload control' };
       if (isPrepare && cfg.extraClickableCardBeforeSend) cards.push(mkDocCard('extra.pdf'));
+      if (cfg.secondImgInKeepCardAfterConfirm && isPrepare && !previewExtraImg) {
+        previewExtraImg = mkImg({ src: 'blob:extra-in-card-after-confirm', w: 512, alt: '', inArea: true, parentElement: previewKeepCard });
+        previewExtraImg.setAttribute('class', 'thumb');
+        imgs.push(previewExtraImg);
+      }
       if (isSend) state.refCleanupsAtSend = state.refCleanups;
       const r = await runPageExpr(ex, win, fakeDoc, loc);
       if (isSend) state.sendExprDone = true;
@@ -1680,6 +1610,22 @@ async function runScenario(cfg) {
           __pv.parentElement = innerCard;
           cards.push(outer, innerCard, textCard);
         }
+        if (cfg.keepCardTextExt) {
+          const outer = mkCardEl('attachment-card', composerArea, null);
+          const labelEl = mkCardEl('attachment-file attachment-ext', outer, () => false);
+          labelEl.setAttribute('aria-label', cfg.keepCardTextExt);
+          labelEl.innerText = cfg.keepCardTextExt;
+          const innerCard = mkCardEl('attachment-card', outer, (x) => x === __pv || x === labelEl);
+          outer.contains = (x) => x === outer || x === innerCard || x === labelEl || x === __pv;
+          __pv.parentElement = innerCard;
+          cards.push(outer, innerCard, labelEl);
+        }
+        if (cfg.secondImgInKeepCardAfterConfirm) {
+          const card = mkCardEl('attachment-card', composerArea, (x) => x === __pv || (previewExtraImg && x === previewExtraImg));
+          __pv.parentElement = card;
+          cards.push(card);
+          previewKeepCard = card;
+        }
         if (cfg.outerSiblingCard) {
           const outer = mkCardEl('attachment-list', composerArea, null);
           const innerCard = mkCardEl('attachment-card', outer, (x) => x === __pv);
@@ -1715,18 +1661,6 @@ async function runScenario(cfg) {
       if (cfg.attachOutputNoHeader) return { isError: false, output: 'attached' };
       if (cfg.attachOutputWrongPath) return { isError: false, output: 'Attached 1 file(s) to e42:\n- /tmp/other.png\nsettled' };
       return { isError: false, output: 'Attached 1 file(s) to e42:\n- ' + ((args && args.paths && args.paths[0]) || refImagePath) + '\nsettled' };
-    },
-    'mcp__mcode-browser__group_status': async (a) => {
-      state.groupStatusCalls = (state.groupStatusCalls || 0) + 1;
-      state.browsers.push(a && a.browser);
-      if (cfg.groupStatusThrows) throw new Error('SECRET_GROUP_THROW raw bridge error');
-      if (cfg.groupStatusDeclined || (cfg.groupStatusSecondDeclined && state.groupStatusCalls === 2)) return { isError: true, output: 'The user declined the group_status command.' };
-      if (cfg.groupStatusFails) return { isError: true, output: 'MiniMax Code error: Browser not connected (ENOENT).' };
-      if (cfg.groupStatusUnparsable) return { isError: false, output: 'Group 555 is not available any more: it was closed, or the user renamed it and took it over.' };
-      if (cfg.noGroupAtAll) return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).' };
-      if (cfg.foreignGroupOnly) return { isError: false, output: 'Your MiniMax Code tab group "OtherTask" (groupId 888, 1 tab(s), last used just now):\n  • tabId 778: "Gemini" (https://gemini.google.com/app/other)' };
-      const tids = [777].concat(cfg.extraGroupTabIds || []);
-      return { isError: false, output: 'Your MiniMax Code tab group "Shared" (groupId 555, ' + tids.length + ' tab(s), last used just now) — in the user\'s Chrome window:\n' + tids.map((t) => '  • tabId ' + t + ': "Gemini" (https://gemini.google.com/image)').join('\n') };
     },
     'mcp__mcode-browser__locate': async () => { state.locateCalls += 1; return { isError: false, output: '[e5] textbox' }; },
     'mcp__mcode-browser__type': async () => { state.typeCalls += 1; return { isError: false, output: 'typed' }; },
@@ -1800,7 +1734,6 @@ async function runScenario(cfg) {
     fallbackDrifted: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, driftBeforeFallback: true }),
     fallbackDriftedAtPreClick: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, driftAtPreClickRecheck: true }),
     fallbackNewImage: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, newImageBeforeFallback: true }),
-    fallbackNoPreBaseline: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, wipePreBaseline: true }),
     fallbackGenIdChanged: await runScenario({ originOkAtUnhide: true, sendBtnMissing: true, hasSnapshotSendBtn: true, genIdDriftBeforeSend: true }),
     decoyFirst: await runScenario({ originOkAtUnhide: true, decoyVisibleFirst: true }),
     enHappyPath: await runScenario({ originOkAtUnhide: true, uiLang: 'en' }),
@@ -1858,8 +1791,11 @@ async function runScenario(cfg) {
     restoreThrows: await runScenario({ originOkAtUnhide: true, restoreThrows: true }),
     restoreToolError: await runScenario({ originOkAtUnhide: true, restoreToolError: true }),
     restoreDeclined: await runScenario({ originOkAtUnhide: true, restoreDeclined: true }),
-    refForeignGroupTab: await runScenario({ originOkAtUnhide: true, foreignGroupOnly: true }),
-    refGroupStatusDenied: await runScenario({ originOkAtUnhide: true, groupStatusDeclined: true }),
+    refVerifyBackground: await runScenario({ originOkAtUnhide: true, refVerifyMode: 'background' }),
+    keepCardText7z: await runScenario({ originOkAtUnhide: true, keepCardTextExt: 'archive.7z' }),
+    keepCardText3gp: await runScenario({ originOkAtUnhide: true, keepCardTextExt: 'clip.3gp' }),
+    keepCardTextC: await runScenario({ originOkAtUnhide: true, keepCardTextExt: 'main.c' }),
+    secondImgInPreviewCardAfterConfirm: await runScenario({ originOkAtUnhide: true, secondImgInKeepCardAfterConfirm: true }),
     prepareRefused: await runScenario({ originOkAtUnhide: true, prepareRefused: true }),
     busyTab: await runScenario({ originOkAtUnhide: true, stopButtonAtStart: true }),
     busyTabPriorState: await runScenario({ originOkAtUnhide: true, stopButtonAtStart: true, priorTaskState: true }),
@@ -2588,7 +2524,26 @@ def run_runner_swap_state_check(skill_dir: Path, tmp: Path) -> dict:
         raise AssertionError(f"#8/#9/#10 (--run): the finally cleanup with a swapped valid state handle must refuse and report a residual: rc={run.returncode} out={run.stdout} err={run.stderr}")
     if not os.path.isdir(dir_a) or not os.path.isdir(dir_b):
         raise AssertionError(f"#8/#9/#10 (--run): the swapped handle must not delete either private dir: a={os.path.isdir(dir_a)} b={os.path.isdir(dir_b)}")
-    return {"runnerSwapStateRefusedCleanup": True, "runnerSwapStateRefusedRun": True, "runnerSwapStateBothDirsPreserved": True}
+    # B9: an unverifiable run_config.json (here a symlink inside the private dir) must be detected BEFORE rmtree: the
+    # cleanup refuses with exit 6 + the fixed residual, preserving both the private directory and the state handle.
+    ws_d = root / "ws_d"
+    ws_d.mkdir()
+    dcfg = init(ws_d)
+    dir_d = dcfg["tmpDir"]
+    state_d = ws_d / "state.json"
+    expect_d = dir_d.encode("utf-8").hex()
+    victim_cfg = root / "victim_cfg.json"
+    victim_cfg.write_text('{"victim": true}', encoding="utf-8")
+    bad_cfg = Path(dir_d) / "run_config.json"
+    os.symlink(str(victim_cfg), str(bad_cfg))
+    cl_d = subprocess.run([sys.executable, "-I", str(runner), "--cleanup", str(bad_cfg), str(state_d), "--init-dir=" + expect_d], cwd=str(ws_d), capture_output=True, text=True, env=env)
+    if (cl_d.returncode != 6
+            or "config path is not a verified run_config.json inside this run's private directory; preserved for manual inspection" not in cl_d.stderr
+            or "residual:" not in cl_d.stderr):
+        raise AssertionError(f"B9: --cleanup with an unverifiable config inside the private dir must exit 6 with the fixed residual: rc={cl_d.returncode} out={cl_d.stdout!r} err={cl_d.stderr!r}")
+    if not os.path.isdir(dir_d) or not state_d.exists() or victim_cfg.read_text(encoding="utf-8") != '{"victim": true}' or os.path.islink(str(bad_cfg)) is not True:
+        raise AssertionError(f"B9: the private dir, state handle, unverifiable config and its target must all be preserved: dir={os.path.isdir(dir_d)} state={state_d.exists()} victim={victim_cfg.exists()} link={os.path.islink(str(bad_cfg))}")
+    return {"runnerSwapStateRefusedCleanup": True, "runnerSwapStateRefusedRun": True, "runnerSwapStateBothDirsPreserved": True, "runnerCleanupUnverifiedConfigPreservesDir": True}
 
 
 def run_runner_invalid_init_dir_check(skill_dir: Path, tmp: Path) -> dict:
@@ -2705,7 +2660,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         ("neg_meta_throw", {"REG_META_THROW": "1"}, {}, "reading page metadata failed"),
         ("neg_slice_tool_error_secret", {"REG_FAIL_CHUNK_SECRET": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "reading an image slice failed"),
         ("neg_slice_throw", {"REG_CHUNK_THROW": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "reading an image slice failed"),
-        ("neg_only_group_status", {"REG_ONLY_GROUP_STATUS": "1"}, {}, "missing required tool: evaluate"),
+        ("neg_only_tab_close", {"REG_ONLY_TAB_CLOSE": "1"}, {}, "missing required tool: evaluate"),
         ("neg_genid_changed_mid_slices", {"REG_GENID_CHANGE_AFTER": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "genId changed while reading slices"),
         ("neg_slice_origin_jump", {"REG_ORIGIN_JUMP_AFTER": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "tab left https://gemini.google.com while reading an image slice"),
         ("neg_empty_prefix", {}, {"prefix": ""}, "prefix must be a non-empty string"),
@@ -2752,7 +2707,7 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         elif tag in ("neg_meta_tool_error", "neg_slice_tool_error_secret", "neg_meta_throw", "neg_slice_throw"):
             if r.get("terminal") is True or "terminal" in r:
                 raise AssertionError(f"A4: stage3 {tag} is an ordinary transient/tool failure and must NOT be marked terminal: {r}")
-        if tag == "neg_only_group_status" and (r.get("stage") != "tool_binding" or r.get("toolPrefix") != "mcp__mcode-browser__"):
+        if tag == "neg_only_tab_close" and (r.get("stage") != "tool_binding" or r.get("toolPrefix") != "mcp__mcode-browser__"):
             raise AssertionError(f"P2#19: stage3 missing evaluate must fail at tool_binding before any evaluate call: {r}")
         if tag == "neg_slice_origin_jump" and (r.get("code") != "origin" or res_neg["sliceCalls"] < 2):
             raise AssertionError(f"#5: a per-slice origin change after metadata must return the fixed origin code (never read the slice): {r} sliceCalls={res_neg['sliceCalls']}")
@@ -2966,6 +2921,22 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
             or r_bg_init_fb.get("cleanupFailed") is not True
             or "residual: private directory left behind after a failed --init: /tmp/gemini_cover_first_probe" not in str(r_bg_init_fb.get("cleanupError", ""))):
         raise AssertionError(f"fallback interpreter --init background receipt must return runner_pending with the earlier attempt's residual reported and without cleanup: {r_bg_init_fb} {res_bg_init_fb['bashCommands']}")
+    # Two interpreters can be registered for cleanup (the first --init created something and failed, the fallback --init
+    # succeeded): a tool-layer refusal on the FIRST --cleanup must be terminal for cleanup — exactly one --cleanup attempt,
+    # never a second interpreter retry, and the leftover is reported through cleanupFailed.
+    cl_bin = tmp / "cleanup_first_declined_bin"
+    cl_bin.mkdir(parents=True, exist_ok=True)
+    _write_fake_interp(cl_bin / "python3", sys.executable)
+    _write_fake_interp(cl_bin / "python", sys.executable)
+    cl_inputs = {"tabId": 123, "outDir": str(tmp / "cleanup_first_declined_out"), "mode": "raw", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
+    res_cl = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(cl_inputs), "REG_STAGE3": blocks[2], "PATH": str(cl_bin), "REG_INIT_PILLOW_RESIDUAL": "1", "REG_CLEANUP_FIRST_DECLINED": "1", "REG_WRITE_FAIL": "b64"}, tmp, "stage3_cleanup_first_declined", cwd=tmp)
+    r_cl = res_cl["result"]
+    cl_cleanup_cmds = [c for c in res_cl["bashCommands"] if " --cleanup " in c]
+    cl_init_cmds = [c.split(" ")[0] for c in res_cl["bashCommands"] if " --init " in c]
+    if (r_cl.get("ok") is not False or r_cl.get("cleanupFailed") is not True
+            or "cleanup was refused at the tool layer" not in str(r_cl.get("cleanupError", ""))
+            or len(cl_cleanup_cmds) != 1 or cl_init_cmds != ["python3", "python"]):
+        raise AssertionError(f"a tool-layer refusal on the first --cleanup must stop cleanup after exactly one attempt (no second interpreter retry) and report cleanupFailed: {r_cl} {res_cl['bashCommands']}")
     bg_tmp = tmp / "bg_run_tmp"
     bg_tmp.mkdir(exist_ok=True)
     bg_cwd = tmp / "bg_run_cwd"
@@ -2980,6 +2951,11 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
             or any(" --cleanup " in c for c in res_bg_run["bashCommands"])
             or r_bg_run.get("browser") != "chrome" or not r_bg_run.get("toolPrefix")):
         raise AssertionError(f"stage3 --run background receipt must return runner_pending without concurrent cleanup: {r_bg_run} {res_bg_run['bashCommands']}")
+    # B14: every runner_pending error warns not to re-run Stage 3 before the background task is confirmed finished.
+    for bg_label, bg_obj in (("bg_init", r_bg_init), ("bg_init_fb", r_bg_init_fb), ("bg_run", r_bg_run)):
+        bg_err = str(bg_obj.get("error", ""))
+        if "do NOT re-run Stage 3" not in bg_err or "old private directory is left behind" not in bg_err:
+            raise AssertionError(f"B14: {bg_label} runner_pending error must tell the caller not to re-run Stage 3 before the background task is confirmed finished (otherwise an old private directory is left behind): {bg_obj}")
 
     # JSON glued with a following "residual: ..." keeps result.files and reports cleanupFailed separately.
     gl_out = tmp / "glued_out"
@@ -3162,15 +3138,18 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
         if res_fb["writtenPaths"] or list(cwd_fb.iterdir()):
             raise AssertionError(f"#33 ({tag}): no interpreter ever wrote to the workspace: {res_fb['writtenPaths']} {list(cwd_fb.iterdir())}")
         ce_fb = str(r_fb.get("cleanupError", ""))
-        if r_fb.get("cleanupFailed") is not True or "files not cleaned up" in ce_fb:
-            raise AssertionError(f"#33 ({tag}): a credential-less failed --init must report cleanupFailed (never silently success): {r_fb}")
-        if "cleanup could not run: the --init receipt lacked the private directory handle" not in ce_fb or ".__gemini_cover_run_" not in ce_fb or "gemini_cover_*" not in ce_fb:
-            raise AssertionError(f"#33 ({tag}): cleanup without the --init directory handle must surface the STATE_REL hint: {r_fb}")
         if want_residual:
+            if r_fb.get("cleanupFailed") is not True or "files not cleaned up" in ce_fb:
+                raise AssertionError(f"#33 ({tag}): an --init that printed a residual must still report cleanupFailed (never silently success): {r_fb}")
+            if "cleanup could not run: the --init receipt lacked the private directory handle" not in ce_fb or ".__gemini_cover_run_" not in ce_fb or "gemini_cover_*" not in ce_fb:
+                raise AssertionError(f"#33 ({tag}): cleanup without the --init directory handle must surface the STATE_REL hint: {r_fb}")
             if "private directory left behind after a failed --init: /tmp/gemini_cover_first_probe" not in ce_fb:
                 raise AssertionError(f"#33 ({tag}): a residual printed by the failed python3 attempt must be passed through without fabricating more: {r_fb}")
-        elif "private directory left behind after a failed --init" in ce_fb:
-            raise AssertionError(f"#33 ({tag}): a failed dependency init with no residual must not fabricate a leftover residual: {r_fb}")
+        else:
+            # B8: an --init that exited 3 (no Pillow) without any residual line created nothing, so it is not registered
+            # for cleanup and no missing-handle / leftover warning may be fabricated.
+            if r_fb.get("cleanupFailed") is True or "cleanupError" in r_fb or "cleanup could not run" in json.dumps(r_fb):
+                raise AssertionError(f"#33 ({tag}): a dependency-only --init failure with no residual line must not be registered for cleanup or report cleanupFailed: {r_fb}")
     return {"stage3InterpreterFallback": True, "stage3FallbackModes": results, "fallbackKeepsOriginalInterpreter": True, "fallbackCleanupWithStartedInterpreter": True, "noInterpreterZeroWrites": True, "probeRefusalTerminal": True, "initRefusalNoFallbackResidual": True, "fallbackProbeRefusedOnlyObservedResiduals": True}
 
 
@@ -3290,7 +3269,41 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     ce = str(r.get("cleanupError", ""))
     if r.get("ok") is not True or r.get("cleanupFailed") is not True or "private directory left behind after a failed --init: /tmp/gemini_cover_first_probe" not in ce or r.get("interpreter") != "python":
         raise AssertionError(f"a residual from the first --init must survive a successful fallback interpreter: {r}")
-    return {"runResidualSurfaced": True, "cleanupResidualIsFinal": True, "stateDeletedAfterInitReported": True, "firstInitResidualSurvivesFallback": True, "notLaunchedInterpreterExcludedFromCleanup": True, "failedRunWithoutRunnerIsNotACleanupFailure": True, "multiResidualLinesCollected": True, "gluedResidualExtracted": True, "initResidualSurfaced": True}
+    # B8: an --init that exits 3 (no Pillow) with no residual line created nothing: it must not be registered for cleanup
+    # and no --cleanup is run or warned about.
+    np_bin = tmp / "res_no_pillow_bin"
+    np_bin.mkdir()
+    _write_fake_interp(np_bin / "python3", sys.executable, no_pillow=True)
+    res_np = case("init_no_pillow_clean", {"PATH": str(np_bin)})
+    r_np, cmds_np = res_np["result"], res_np["bashCommands"]
+    if (r_np.get("ok") is not False or r_np.get("stage") != "init_failed" or r_np.get("cleanupFailed") is True
+            or "cleanupError" in r_np or any(" --cleanup " in c for c in cmds_np)):
+        raise AssertionError(f"B8: a dependency-only --init failure (exit 3, no residual) must not register cleanup or warn: {r_np} {cmds_np}")
+    # B7: parseReceiptObj handles braces inside JSON strings/escapes and a glued residual diagnostic after the JSON.
+    b7_js = r"""
+const sk = process.env.REG_S3;
+const marker = 'const parseReceiptObj = ';
+const i0 = sk.indexOf(marker) + marker.length;
+const i1 = sk.indexOf(String.fromCharCode(10) + '};', i0) + 2;
+const parse = new Function('return ' + sk.slice(i0, i1))();
+const cases = {
+  loneOpen: parse('{"ok":true,"files":["/out/a{b}.png"]}'),
+  loneClose: parse('{"ok":true,"files":["/out/a}b.png"]}'),
+  glued: parse('{"ok":true,"files":["/out/a{b}c.png"]}residual: glued leftover'),
+  escapedQuotes: parse('{"ok":true,"note":"say \\"hi\\" } no","files":["/out/x}.png"]}residual: tail'),
+  multiLine: parse('noise' + String.fromCharCode(10) + '{"ok":false,"error":"x"}' + String.fromCharCode(10)),
+};
+console.log(JSON.stringify(cases));
+"""
+    b7 = run_node(node, b7_js, {"REG_S3": blocks[2]}, tmp, "stage3_parse_receipt")
+    if (b7.get("loneOpen") != {"ok": True, "files": ["/out/a{b}.png"]}
+            or b7.get("loneClose") != {"ok": True, "files": ["/out/a}b.png"]}
+            or b7.get("glued") != {"ok": True, "files": ["/out/a{b}c.png"]}
+            or (b7.get("escapedQuotes") or {}).get("files") != ["/out/x}.png"]
+            or (b7.get("escapedQuotes") or {}).get("note") != 'say "hi" } no'
+            or (b7.get("multiLine") or {}).get("ok") is not False):
+        raise AssertionError(f"B7: parseReceiptObj must ignore braces inside strings/escapes and glue residual after JSON: {b7}")
+    return {"runResidualSurfaced": True, "cleanupResidualIsFinal": True, "stateDeletedAfterInitReported": True, "firstInitResidualSurvivesFallback": True, "notLaunchedInterpreterExcludedFromCleanup": True, "failedRunWithoutRunnerIsNotACleanupFailure": True, "multiResidualLinesCollected": True, "gluedResidualExtracted": True, "initResidualSurfaced": True, "initNoPillowNoCleanup": True, "parseReceiptBracesAndGluedResidual": True}
 
 
 def run_ai_relpath_isolation_check(skill_dir: Path, tmp: Path) -> dict:
@@ -3436,28 +3449,31 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     ia = out["interleaved"]
     ra, rb = ia["ra"], ia["rb"]
     ta, tb = ra.get("tabId"), rb.get("tabId")
-    if not (ra.get("ok") and rb.get("ok")) or not ta or not tb or ta == tb or ta in (901, 902) or tb in (901, 902):
-        raise AssertionError(f"interleaved runs reused shared/wrong tabs or failed: {ra}, {rb}")
-    if any(c["op"] == "goto" for c in ia["state"]["calls"]):
-        raise AssertionError("interleaved default runs called goto")
+    if not (ra.get("ok") and rb.get("ok")) or ta != 901 or tb != 902:
+        raise AssertionError(f"interleaved runs on two caller-authorized tabs failed: {ra}, {rb}")
+    ia_gotos = [c for c in ia["state"]["calls"] if c["op"] == "goto"]
+    if sorted(c["tabId"] for c in ia_gotos) != [901, 902]:
+        raise AssertionError(f"interleaved runs must each goto their own explicit tab once: {ia_gotos}")
+    if any(c["op"] in ("group_status", "tab_open") for c in ia["state"]["calls"]):
+        raise AssertionError(f"stage1 must never call group_status or tab_open: {ia['state']['calls']}")
     assert_binding(ia["state"], where="interleaved")
     sent_map = ia["state"]["sentTextsByTab"]
-    if sent_map.get(str(ta)) != ["PROMPT_A"] or sent_map.get(str(tb)) != ["PROMPT_B"]:
+    if sent_map.get("901") != ["PROMPT_A"] or sent_map.get("902") != ["PROMPT_B"]:
         raise AssertionError(f"interleaved sent prompts not isolated on own tabs: {sent_map}")
     gen_by_tab = ia["state"]["genIdsByTab"]
-    if gen_by_tab.get(str(ta)) != ra.get("genId") or gen_by_tab.get(str(tb)) != rb.get("genId") or ra["genId"] == rb["genId"]:
+    if gen_by_tab.get("901") != ra.get("genId") or gen_by_tab.get("902") != rb.get("genId") or ra["genId"] == rb["genId"]:
         raise AssertionError(f"per-tab genId isolation broken: {gen_by_tab}")
 
     mx = out["mixed"]
     mra, mrb, mc = mx["ra"], mx["rb"], mx["state"]["calls"]
-    if not (mra.get("ok") and mrb.get("ok")) or mra["tabId"] != 901 or mrb["tabId"] in (901, 902, None):
-        raise AssertionError(f"mixed explicit+default tab assignment wrong: {mra}, {mrb}")
+    if not (mra.get("ok") and mrb.get("ok")) or mra["tabId"] != 901 or mrb["tabId"] != 902:
+        raise AssertionError(f"mixed explicit tab assignment wrong: {mra}, {mrb}")
     m_gotos = [c for c in mc if c["op"] == "goto"]
-    if len(m_gotos) != 1 or m_gotos[0]["tabId"] != 901:
-        raise AssertionError(f"mixed goto must happen once on 901: {m_gotos}")
+    if sorted(c["tabId"] for c in m_gotos) != [901, 902]:
+        raise AssertionError(f"each explicit tab must be navigated once: {m_gotos}")
     assert_binding(mx["state"], where="mixed")
     msent = mx["state"]["sentTextsByTab"]
-    if msent.get("901") != ["PROMPT_MIX_A"] or msent.get(str(mrb["tabId"])) != ["PROMPT_MIX_B"]:
+    if msent.get("901") != ["PROMPT_MIX_A"] or msent.get("902") != ["PROMPT_MIX_B"]:
         raise AssertionError(f"mixed sent texts crossed tabs: {msent}")
 
     er = out["explicitReuse"]
@@ -3466,18 +3482,18 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     if not rc.get("ok") or rc.get("tabId") != 901 or rc.get("reusedExplicitTab") is not True or len(gotos_c) != 1:
         raise AssertionError(f"explicit member tab reuse failed: {rc}, gotos={gotos_c}")
     if any(c["op"] in ("group_status", "tab_open") for c in st_c["calls"]):
-        raise AssertionError(f"an explicit tabId must make ZERO group_status/tab_open calls: {st_c['calls']}")
-    if rc.get("groupId") is not None:
-        raise AssertionError(f"an explicit tabId run must leave groupId undefined: {rc}")
+        raise AssertionError(f"stage1 must never call group_status/tab_open: {st_c['calls']}")
+    if "groupId" in rc:
+        raise AssertionError(f"stage1 must not return groupId: {rc}")
     assert_binding(st_c, where="explicitReuse")
 
-    # An explicit tabId is caller-authorized: no group_status ownership probe, no tab_open; normal mode does draft check + goto.
+    # An explicit tabId is caller-authorized: no group probe or tab opening; normal mode does draft check + goto.
     ft = out["foreignTab"]
-    if ft["rf"].get("ok") is not True or ft["rf"].get("stage") or ft["rf"].get("tabId") != 999 or ft["rf"].get("reusedExplicitTab") is not True or ft["rf"].get("groupId") is not None:
-        raise AssertionError(f"explicit caller-authorized tab (not listed in group_status) must run directly: {ft['rf']}")
+    if ft["rf"].get("ok") is not True or ft["rf"].get("stage") or ft["rf"].get("tabId") != 999 or ft["rf"].get("reusedExplicitTab") is not True or "groupId" in ft["rf"]:
+        raise AssertionError(f"explicit caller-authorized tab must run directly: {ft['rf']}")
     ft_ops = [c["op"] for c in ft["state"]["calls"]]
     if "group_status" in ft_ops or "tab_open" in ft_ops:
-        raise AssertionError(f"explicit tab must never probe/create a group: {ft['state']['calls']}")
+        raise AssertionError(f"stage1 must never call group_status/tab_open: {ft['state']['calls']}")
     if [c["op"] for c in ft["state"]["calls"] if c["op"] == "goto"] != ["goto"] or not any(c.get("tabId") == 999 for c in ft["state"]["calls"] if c["op"] == "goto"):
         raise AssertionError(f"explicit normal generation must goto the given tabId once: {ft['state']['calls']}")
     assert_binding(ft["state"], where="foreignTab")
@@ -3492,58 +3508,33 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     if any(c["op"] in ("locate", "type") for c in of_origin["state"]["calls"]):
         raise AssertionError("origin guard must stop before writing the prompt")
 
-    opf = out["openFail"]
-    if opf["rf"].get("ok") is not False or any(c["op"] == "goto" for c in opf["state"]["calls"]):
-        raise AssertionError("tab_open failure fell back to shared tabs")
-
-    rbt = out["reusedBlankTab"]
-    if rbt["rr"].get("stage") != "open_reused_tab" or rbt["rr"].get("ok") is not False:
-        raise AssertionError(f"a blank tab that already existed in the group must not be used: {rbt['rr']}")
-    if rbt["state"]["evaluatedKinds"] or rbt["state"]["clickCalls"] or rbt["state"]["sendClicksTotal"]:
-        raise AssertionError(f"open_reused_tab must not evaluate/click/send: {rbt['state']}")
-    if "already navigated" not in str(rbt["rr"].get("error", "")):
-        raise AssertionError(f"open_reused_tab must admit that tab_open already navigated the tab: {rbt['rr']}")
-
-    fg = out["freshGroup"]
-    fg_opens = [c for c in fg["state"]["calls"] if c["op"] == "tab_open"]
-    fg_probes = [c for c in fg["state"]["calls"] if c["op"] == "group_status"]
-    if not fg["res"].get("ok") or fg["res"].get("stage") or fg["res"].get("tabId") != 903:
-        raise AssertionError(f"a group this run creates itself must be usable without tripping an ownership guard: {fg['res']}")
-    if len(fg_opens) != 1 or fg_opens[0].get("url") != "https://gemini.google.com/image":
-        raise AssertionError(f"a fresh group must open exactly one workbench tab: {fg_opens}")
-    if len(fg_probes) != 2 or fg_probes[0].get("autoCreate") is not False or fg_probes[1].get("autoCreate") is not True:
-        raise AssertionError(f"a fresh group must probe without creating first, then create: {fg_probes}")
-
-    up = out["urlWithParensTab"]
-    if not up["res"].get("ok") or up["res"].get("stage"):
-        raise AssertionError(f"a tab whose URL contains parentheses must not be treated as unowned: {up['res']}")
-
-    fge = out["freshGroupExplicitTab"]
-    if fge["res"].get("ok") is not True or fge["res"].get("stage") or fge["res"].get("tabId") != 888 or fge["res"].get("groupId") is not None:
-        raise AssertionError(f"an explicit tabId with no existing group must run directly on the caller-authorized tab: {fge['res']}")
-    if any(c["op"] in ("group_status", "tab_open") for c in fge["state"]["calls"]):
-        raise AssertionError(f"freshGroupExplicitTab must not probe/create a group or open a tab: {fge['state']['calls']}")
-    if [c["op"] for c in fge["state"]["calls"] if c["op"] == "goto"] != ["goto"]:
-        raise AssertionError(f"freshGroupExplicitTab must goto the explicit tab once: {fge['state']['calls']}")
-
-    for key in ("blankTabInGroup", "unreadableUrlTab", "unreadableUrlParenTab", "groupStatusUnparsable", "blankTabTitleWithParens"):
+    tab_fixed = "this plugin never opens tabs: open a Gemini workbench tab yourself (for example with your own browser tool) and pass its id as inputs.tabId; nothing was opened, navigated, typed or sent"
+    for key in ("tabRequiredNoTab", "tabRequiredRefNoTab"):
         item = out[key]
-        if item["res"].get("ok") is not False or item["res"].get("stage") != "open_blank_tab_in_group":
-            raise AssertionError(f"{key} must stop at open_blank_tab_in_group: {item['res']}")
-        if any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot", "locate", "type") for c in item["state"]["calls"]):
-            raise AssertionError(f"{key} must not open, navigate or touch any page: {item['state']['calls']}")
+        r = item["res"]
+        stt = item["state"]
+        if r.get("ok") is not False or r.get("stage") != "tab_required" or r.get("error") != tab_fixed:
+            raise AssertionError(f"{key} must stop at stage tab_required with the fixed message: {r}")
+        if stt.get("bashCalls"):
+            raise AssertionError(f"{key}: tab_required must return BEFORE resolveBrowserBinding/tools.bash (zero bash calls): {stt.get('bashCalls')}")
+        if (stt["calls"] or stt["evaluatedKinds"] or stt["clickCalls"] or stt["sendClicksTotal"] or stt["attachCalls"]
+                or stt["snapshotCalls"] or any(c["op"] == "goto" for c in stt["calls"]) or stt["locateCalls"] or stt["typeCalls"]):
+            raise AssertionError(f"{key}: tab_required must make zero browser calls: {stt}")
+        if "toolPrefix" in r:
+            raise AssertionError(f"{key}: tab_required must not resolve the browser binding (no toolPrefix): {r}")
+        if "tabId" in r:
+            raise AssertionError(f"{key}: tab_required must not report a tabId: {r}")
 
-    ge = out["groupError"]
-    if ge["rg"].get("stage") != "group" or ge["rg"].get("needsHuman") is not True or "withheld" not in str(ge["rg"].get("detail", "")) or "not connected" in str(ge["rg"].get("detail", "")) or "ENOENT" in json.dumps(ge["rg"]):
-        raise AssertionError(f"group failure must classify the real Browser not connected (ENOENT) text as needsHuman and withhold the raw tool text: {ge['rg']}")
-    genh = out["groupErrorNeedsHuman"]
-    if genh["rg"].get("stage") != "group" or genh["rg"].get("needsHuman") is not True or "withheld" not in str(genh["rg"].get("detail", "")) or "NEEDS_HUMAN" in json.dumps(genh["rg"]):
-        raise AssertionError(f"group failure must still classify NEEDS_HUMAN text as needsHuman and withhold the raw tool text: {genh['rg']}")
-
-    for key in ("invalidTabZero", "invalidTabText", "invalidTabFloat", "invalidBrowser"):
+    for key in ("invalidTabZero", "invalidTabText", "invalidTabFloat"):
         item = out[key]
-        if item["ri"].get("stage") != "validate" or item["state"]["calls"]:
-            raise AssertionError(f"{key} must be rejected at stage='validate' with zero browser calls: {item}")
+        ri = item["ri"]
+        if ri.get("stage") != "tab_required" or ri.get("ok") is not False or ri.get("error") != tab_fixed:
+            raise AssertionError(f"{key}: a non-positive-integer tabId must stop at tab_required: {ri}")
+        if item["state"]["calls"] or item["state"].get("bashCalls"):
+            raise AssertionError(f"{key}: tab_required must make zero browser calls and zero bash calls: {item['state']}")
+    ib = out["invalidBrowser"]
+    if ib["ri"].get("stage") != "validate" or ib["state"]["calls"]:
+        raise AssertionError(f"invalidBrowser must be rejected at stage='validate' with zero browser calls: {ib}")
 
     nc = out["noConfirm"]
     if nc["rn"].get("stage") != "await_send_confirm" or nc["rn"].get("ok") is not False or nc["rn"].get("submitted"):
@@ -3694,31 +3685,26 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     if not edl["res"].get("ok") or edl["state"]["sendClicksTotal"] != 1 or edl["state"]["decoySendClicks"] != 0:
         raise AssertionError(f"a DOM decoy labelled 'Send message feedback' must never be clicked: {edl}")
     wb = out["workbenchUrlEn"]
-    wb_opens = [c for c in wb["state"]["calls"] if c["op"] == "tab_open"]
-    if not wb["res"].get("ok") or len(wb_opens) != 1 or wb_opens[0].get("url") != "https://gemini.google.com/image?hl=en":
-        raise AssertionError(f"workbenchUrl override must be used for tab_open: {wb}")
+    wb_gotos = [c for c in wb["state"]["calls"] if c["op"] == "goto"]
+    if not wb["res"].get("ok") or len(wb_gotos) != 1 or wb_gotos[0].get("url") != "https://gemini.google.com/image?hl=en" or wb_gotos[0].get("tabId") != 901:
+        raise AssertionError(f"workbenchUrl override must be used for goto on the explicit tab: {wb}")
     for wkey in ("workbenchUrlEvil", "workbenchUrlLookalike", "workbenchUrlNewline"):
         wbad = out[wkey]
         if wbad["res"].get("ok") is not False or wbad["res"].get("stage") != "validate" or wbad["state"]["calls"]:
             raise AssertionError(f"{wkey} must be rejected at stage='validate' with zero browser calls: {wbad}")
 
-    # An explicit tabId never probes group_status, so user/other-group tabs and lookalike titles are simply caller-authorized tabs.
-    for okey, want_tab in (("explicitOwnTab", 777), ("explicitSecondGroupTab", 888), ("explicitOtherGroupTitleLooksLikeHeader", 888), ("explicitOwnTabTitleLooksLikeHeader", 778)):
-        oitem = out[okey]
-        if oitem["res"].get("ok") is not True or oitem["res"].get("stage") or oitem["res"].get("tabId") != want_tab or oitem["res"].get("groupId") is not None:
-            raise AssertionError(f"{okey} must run directly on the explicit caller-authorized tab {want_tab}: {oitem['res']}")
-        if any(c["op"] in ("group_status", "tab_open") for c in oitem["state"]["calls"]):
-            raise AssertionError(f"{okey} must make zero group_status/tab_open calls: {oitem['state']['calls']}")
-        ogotos = [c for c in oitem["state"]["calls"] if c["op"] == "goto"]
-        if len(ogotos) != 1 or ogotos[0].get("tabId") != want_tab:
-            raise AssertionError(f"{okey} must goto the explicit tab exactly once: {ogotos}")
-
-    mt = out["explicitMemberTitleLooksLikeHeader"]
-    mt_gotos = [c for c in mt["state"]["calls"] if c["op"] == "goto"]
-    if not mt["res"].get("ok") or mt["res"].get("tabId") != 901 or len(mt_gotos) != 1:
-        raise AssertionError(f"member tab whose title looks like a group header must stay reusable: {mt}")
-    if any(c["op"] in ("tab_open", "group_status") for c in mt["state"]["calls"]):
-        raise AssertionError("explicit member tab must not probe/open a tab")
+    # An explicit tabId is caller-authorized: the run proceeds directly on it, makes zero group tool calls, gotos it
+    # exactly once and sends once (no group probe, no group ownership check, no group field in the result).
+    ct = out["explicitCallerTabDirect"]
+    if ct["res"].get("ok") is not True or ct["res"].get("stage") or ct["res"].get("tabId") != 777 or "groupId" in ct["res"]:
+        raise AssertionError(f"explicitCallerTabDirect must run directly on the explicit caller-authorized tab 777: {ct['res']}")
+    if any(c["op"] in ("group_status", "tab_open", "group_done") for c in ct["state"]["calls"]):
+        raise AssertionError(f"explicitCallerTabDirect must make zero group_status/tab_open/group_done calls: {ct['state']['calls']}")
+    ct_gotos = [c for c in ct["state"]["calls"] if c["op"] == "goto"]
+    if len(ct_gotos) != 1 or ct_gotos[0].get("tabId") != 777:
+        raise AssertionError(f"explicitCallerTabDirect must goto the explicit tab exactly once: {ct_gotos}")
+    if ct["state"]["sendClicksTotal"] != 1:
+        raise AssertionError(f"explicitCallerTabDirect must send exactly once on the explicit tab: {ct['state']['sendClicksTotal']}")
 
     for key, item in out.items():
         st2 = item.get("state") if isinstance(item, dict) else None
@@ -3750,22 +3736,7 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     r_ = dgc["res"]
     if r_.get("stage") != "genid" or r_.get("ok") is not False or dgc["state"]["sendClicksTotal"] != 0 or dgc["state"]["clickCalls"] != 0 or dgc["state"]["snapshotCalls"] != 0 or dgc["state"]["baselineWrites"] != 1 or r_.get("baselineReady") is not True or not r_.get("genId"):
         raise AssertionError(f"Stage1 genId change before the direct click must stop at stage=genid without clicking or falling back: {dgc}")
-    fgb = out["freshGroupBadCreate"]
-    if fgb["res"].get("ok") is not False or fgb["res"].get("stage") != "group_create_unverified":
-        raise AssertionError(f"Stage1 fresh group reply without exactly one blank tab must stop at group_create_unverified: {fgb}")
-    if any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot", "type", "locate") for c in fgb["state"]["calls"]):
-        raise AssertionError(f"Stage1 group_create_unverified must not touch any page: {fgb['state']['calls']}")
-    btd = out["blankTabWithNoGroupTitleDecoy"]
-    if btd["res"].get("ok") is not False or btd["res"].get("stage") != "open_blank_tab_in_group":
-        raise AssertionError(f"Stage1 a page title containing the no-group sentence must not skip the blank-tab guard: {btd}")
-    if any(c["op"] == "group_status" and c.get("autoCreate") is True for c in btd["state"]["calls"]) or any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot") for c in btd["state"]["calls"]):
-        raise AssertionError(f"Stage1 decoy no-group title must stop before creating/opening/touching anything: {btd['state']['calls']}")
-    cph = out["contradictoryProbeHeader"]
-    if cph["res"].get("ok") is not False or cph["res"].get("stage") != "open_blank_tab_in_group":
-        raise AssertionError(f"Stage1: a contradictory probe (no-group first line + real group header) must prefer the header and keep the blank-tab guard: {cph}")
-    if any(c["op"] == "group_status" and c.get("autoCreate") is True for c in cph["state"]["calls"]) or any(c["op"] in ("tab_open", "goto", "evaluate", "click", "snapshot") for c in cph["state"]["calls"]):
-        raise AssertionError(f"Stage1 contradictory probe must stop before creating/opening/touching anything: {cph['state']['calls']}")
-    for key, needle in (("toolBindingEmpty", "no mcode-browser tool binding"), ("toolBindingTwo", "more than one mcode-browser tool binding"), ("toolBindingMissing", "missing required tools: tab_open")):
+    for key, needle in (("toolBindingEmpty", "no mcode-browser tool binding"), ("toolBindingTwo", "more than one mcode-browser tool binding"), ("toolBindingMissing", "missing required tools: goto")):
         item = out[key]
         if item["res"].get("stage") != "tool_binding" or item["res"].get("ok") is not False or item["state"]["calls"]:
             raise AssertionError(f"{key} must fail closed at tool_binding with zero browser calls: {item}")
@@ -3789,9 +3760,6 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     dra = out["explicitReplyBlobAllowsReuse"]
     if (not dra["res"].get("ok") or not dra["res"].get("submitted") or dra["res"].get("stage")):
         raise AssertionError(f"a blob image inside an old reply is not a prompt-box attachment and must not block reuse: {dra}")
-    tod = out["tabOpenDecoyLine"]
-    if not tod["res"].get("ok") or tod["res"].get("tabId") != 1000:
-        raise AssertionError(f"tab_open must read only its structured id or its own tabId line, ignoring decoy tabId text: {tod}")
     doa = out["explicitDraftOuterAttachment"]
     if (doa["res"].get("stage") != "composer_not_empty" or doa["res"].get("ok") is not False
             or doa["res"].get("attachmentCount", 0) <= 0
@@ -3835,13 +3803,27 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             or est["state"]["sendClicksTotal"] or est["state"]["clickCalls"] or est["res"].get("baselineReady") is not True):
         raise AssertionError(f"#25: a rejecting send evaluate tool call must be caught and reported as send_unknown without a second click: {est}")
     dgn = out["directGenerating"]
-    if (dgn["res"].get("stage") != "tab_busy" or dgn["res"].get("ok") is not False or dgn["res"].get("submitted") or dgn["res"].get("baselineReady") is not True or dgn["state"]["sendClicksTotal"] or dgn["state"]["clickCalls"]):
-        raise AssertionError(f"#24: while a generation is already running the direct send path must not click (stage tab_busy, zero clicks): {dgn}")
+    if (dgn["res"].get("stage") != "tab_busy" or dgn["res"].get("ok") is not False
+            or dgn["state"]["sendClicksTotal"] or dgn["state"]["clickCalls"] or dgn["state"]["baselineWrites"]
+            or any(c["op"] in ("goto", "write") for c in dgn["state"]["calls"])):
+        raise AssertionError(f"#24: a busy explicit tab must stop at tab_busy during the draft check with zero goto/write/clicks: {dgn}")
     erb = out["explicitReuseBusy"]
     if (erb["res"].get("stage") != "tab_busy" or erb["res"].get("ok") is not False
             or any(c["op"] in ("goto", "type", "locate", "tab_open", "click", "snapshot") for c in erb["state"]["calls"])
             or erb["state"]["sendClicksTotal"] or erb["state"]["baselineWrites"]):
         raise AssertionError(f"#14: reusing an explicit normal tab that is still generating must return tab_busy before goto/write/send: {erb}")
+    # Late write-time / send-time guards (the page state changes AFTER the earlier draft check / write): the draft check
+    # passes, then the write-time pending-attachment guard or the send-time stop-button guard must stop the run.
+    wpa = out["writePendingAttachmentAtWrite"]
+    if (wpa["res"].get("ok") is not False or wpa["res"].get("stage") != "attachment_set"
+            or (wpa["res"].get("attachmentCount") or 0) < 1 or wpa["res"].get("promptWritten") is not False
+            or wpa["state"]["sendClicksTotal"] or wpa["state"]["baselineWrites"] or "write" not in wpa["state"]["evaluatedKinds"]):
+        raise AssertionError(f"an unapproved attachment that appears only inside the prompt-write expression must stop the write at attachment_set with promptWritten:false, attachmentCount>=1, no baseline and no send click: {wpa}")
+    sbs = out["stopButtonAtSend"]
+    if (sbs["res"].get("ok") is not False or sbs["res"].get("stage") != "tab_busy"
+            or sbs["res"].get("submitted") is not False or sbs["res"].get("promptWritten") is not True
+            or sbs["state"]["sendClicksTotal"] or sbs["state"]["baselineWrites"] < 1 or "send" not in sbs["state"]["evaluatedKinds"]):
+        raise AssertionError(f"a stop button that appears only inside the send expression must stop before the click at tab_busy with submitted:false, promptWritten:true, the pre-send baseline saved and zero send clicks: {sbs}")
     for nkey in ("nestedReplyStamp", "nestedReplyStampDelayed"):
         nitem = out[nkey]
         nstamps = nitem.get("nestedStamps")
@@ -3849,21 +3831,6 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             raise AssertionError(f"Stage 1 must NOT stamp reply nodes (no data-gemini-gen-token): {nitem}")
     if not out["nestedReplyStamp"]["res"].get("ok") or not out["nestedReplyStamp"]["res"].get("submitted"):
         raise AssertionError(f"nested containers of one new reply must still confirm a landed direct click: {out['nestedReplyStamp']}")
-    sga = out["structuredGroupAuto"]
-    if not sga["res"].get("ok") or sga["res"].get("groupId") != 611 or sga["state"]["sendClicksTotal"] != 1:
-        raise AssertionError(f"#12: structured group_status data must be used when present (default run): {sga}")
-    assert_binding(sga["state"], where="structuredGroupAuto")
-    sge = out["structuredGroupExplicit"]
-    if not sge["res"].get("ok") or sge["res"].get("groupId") is not None or sge["state"]["sendClicksTotal"] != 1 or any(c["op"] == "group_status" for c in sge["state"]["calls"]):
-        raise AssertionError(f"#12: structured group_status must NOT be probed for an explicit tabId run (groupId omitted): {sge}")
-    assert_binding(sge["state"], where="structuredGroupExplicit")
-    gs2r = out["secondGroupStatusRefused"]
-    gs2_ops = [c["op"] for c in gs2r["state"]["calls"]]
-    if (gs2r["res"].get("ok") is not False or gs2r["res"].get("stage") != "terminal" or gs2r["res"].get("code") != "retry_refused"
-            or gs2_ops != ["group_status", "tab_open", "group_status"] or gs2r["state"]["evaluatedKinds"]
-            or gs2r["state"]["sendClicksTotal"] or gs2r["state"]["typeCalls"] or gs2r["state"]["locateCalls"]
-            or gs2r["state"]["baselineWrites"] or "declined" in json.dumps(gs2r["res"])):
-        raise AssertionError(f"#2/#15: a refused SECOND group_status after tab_open must stop at terminal with zero later page operations and no raw text: {gs2r}")
     wcn = out["writeComposerNotEmpty"]
     if (wcn["res"].get("stage") != "composer_not_empty" or wcn["res"].get("ok") is not False
             or wcn["state"]["sendClicksTotal"] or wcn["state"]["baselineWrites"] or wcn["editorText"] != "USER_DRAFT_BEFORE_WRITE"):
@@ -3875,26 +3842,12 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     ieh = out["inputEditorHappy"]
     if ieh["res"].get("ok") is not True or ieh["res"].get("submitted") is not True or ieh["state"]["sendClicksTotal"] != 1:
         raise AssertionError(f"P2#10: an INPUT prompt editor must be writable and read back for submission: {ieh}")
-    suc = out["serialUnconfirmed"]
-    if (suc["res"].get("stage") != "serial_confirm_required" or suc["res"].get("ok") is not False
-            or suc["res"].get("submitted") or suc["state"]["calls"]
-            or suc["state"]["sendClicksTotal"]):
-        raise AssertionError(f"P2#12: a default auto tab_open without serialGroupConfirmed must fail closed before creating/navigating/typing: {suc}")
-    gst = out["groupStatusThrows"]
-    if (gst["res"].get("stage") != "group" or gst["res"].get("ok") is not False or "SECRET_GROUP_THROW" in json.dumps(gst["res"]) or gst["state"]["sendClicksTotal"]):
-        raise AssertionError(f"P2#16: a throwing group_status must become the fixed group failure without echoing the exception: {gst}")
-    # #14/#11: every default run and the explicit reuse keep one stable readable group task (no random per-run title
-    # prefix, so consecutive runs never rename the shared session group)
-    ia_calls = ia["state"]["calls"]
-    probe_tasks = [c.get("task") for i, c in enumerate(ia_calls) if c["op"] == "group_status" and c.get("autoCreate") is False and not any(prev["op"] == "tab_open" for prev in ia_calls[:i])]
-    open_tasks = [c.get("task") for c in ia["state"]["calls"] if c["op"] == "tab_open"]
-    if (len(probe_tasks) != 2 or any(str(t) != "SharedTask" for t in probe_tasks) or len(open_tasks) != 2 or any(str(t) != "SharedTask" for t in open_tasks)):
-        raise AssertionError(f"every default run must reuse the stable readable group task for probe and tab_open (never a random prefix): probes={probe_tasks} opens={open_tasks}")
-    if len(set(str(c.get("task")) for c in fg["state"]["calls"] if c["op"] in ("group_status", "tab_open"))) != 1 or any(str(c.get("task", "")) != "SharedTask" for c in fg["state"]["calls"] if c["op"] in ("group_status", "tab_open")):
-        raise AssertionError(f"a fresh-group run must use the stable group task for probe, create and tab_open: {fg['state']['calls']}")
-    if any(str(c.get("task")) != "SharedTask" for c in st_c["calls"] if c["op"] == "group_status"):
-        raise AssertionError(f"explicit tab reuse must probe with the caller groupTask: {st_c['calls']}")
-
+    suc = out["legacyInputsIgnored"]
+    if (suc["res"].get("ok") is not True or suc["res"].get("stage") or not suc["res"].get("submitted")
+            or "keptGroupRestore" in suc["res"] or "groupId" in suc["res"]
+            or any(c["op"] in ("group_status", "tab_open", "group_done") for c in suc["state"]["calls"])
+            or suc["state"]["sendClicksTotal"] != 1 or suc["res"].get("tabId") != 901):
+        raise AssertionError(f"the legacy groupTask/serialGroupConfirmed/keptGroupIds inputs must be ignored with no group tool calls and no keptGroupRestore: {suc}")
     rdis = out["ratioDisabled"]
     if (rdis["res"].get("ok") is not False or rdis["res"].get("ratioOk") is not False or rdis["state"]["ratioClicks"] != 0):
         raise AssertionError(f"#26/#27: a disabled ratio option must be skipped (never clicked) and ratioOk must stay false: {rdis}")
@@ -3919,6 +3872,10 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     rwrong = out["ratioBtnWrong"]
     if (rwrong["res"].get("ratioOk") is not False or rwrong["res"].get("ok") is not False or rwrong["res"].get("submitted") is not True or rwrong["state"]["ratioClicks"] != 1):
         raise AssertionError(f"ratio button showing a different ratio (4:3) must keep ratioOk false even after the item click: {rwrong}")
+    for b5key in ("ratioFullwidthColonSpaced", "ratioPlainColonSpaced"):
+        b5it = out[b5key]
+        if b5it["res"].get("ok") is not True or b5it["res"].get("ratioOk") is not True or b5it["state"]["ratioClicks"] != 1:
+            raise AssertionError(f"B5: ratio read-back must normalize spaces and full-width/plain colons (a broken /s+/ regex in the generated expression would fail) ({b5key}): {b5it['res']}")
     ddso = out["domDecoySameLabelOutside"]
     if (ddso["res"].get("ok") is not True or ddso["res"].get("submitted") is not True or ddso["state"]["decoySendClicks"] != 0 or ddso["state"]["sendClicksTotal"] != 1):
         raise AssertionError(f"#4: a same-named send button OUTSIDE the confirmed input area/form must never be clicked: {ddso}")
@@ -3962,36 +3919,6 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
             or wur["res"].get("baselineReady") is not False or wur["state"]["baselineWrites"]
             or wur["state"]["sendClicksTotal"]):
         raise AssertionError(f"an unparsable write receipt must report promptWritten:null with UNKNOWN wording (never WAS written) and save no baseline: {wur}")
-    for gkey in ("groupStatusThrowsNeedsHuman", "groupStatusThrowsNotConnected"):
-        g = out[gkey]
-        r = g["res"]
-        if (r.get("stage") != "group" or r.get("ok") is not False or r.get("needsHuman") is not True
-                or "withheld" not in str(r.get("detail", "")) or "NEEDS_HUMAN" in json.dumps(r) or "ENOENT" in json.dumps(r)
-                or any(c["op"] in ("tab_open", "goto", "evaluate", "snapshot") for c in g["state"]["calls"])):
-            raise AssertionError(f"#19/#20: a throwing group_status ({gkey}) must classify human handoff from the exception while withholding raw text: {g}")
-    kree = out["keptRestoreOnEarlyExit"]
-    if (kree["res"].get("stage") != "open_blank_tab_in_group" or len(kree["state"]["groupDoneCalls"]) != 1
-            or kree["state"]["groupDoneCalls"][0].get("groupId") != 555 or kree["state"]["groupDoneCalls"][0].get("keep") is not True
-            or kree["state"]["groupDoneCalls"][0].get("browser") != "chrome" or (kree["res"].get("keptGroupRestore") or {}).get("restored") is not True):
-        raise AssertionError(f"#18: an early exit AFTER touching the shared group must re-apply keep on previously kept groups: {kree}")
-    krse = out["keptRestoreSerialEarly"]
-    if (krse["res"].get("stage") != "serial_confirm_required" or krse["state"]["calls"] or krse["state"]["groupDoneCalls"] or krse["res"].get("keptGroupRestore") is not None):
-        raise AssertionError(f"#18: the serial gate must run BEFORE any browser call (zero group_status and zero group_done): {krse}")
-    krgf = out["keptRestoreGroupDoneFails"]
-    kgr = krgf["res"].get("keptGroupRestore") or {}
-    if krgf["res"].get("stage") != "open_blank_tab_in_group" or kgr.get("restored") is not False or kgr.get("failedGroupIds") != [555] or "simulated group_done failure" in json.dumps(krgf["res"]):
-        raise AssertionError(f"#18: a failed kept-group restore must be reported honestly without echoing raw tool text: {krgf}")
-    rns = out["refNoTabSerial"]
-    if (rns["res"].get("stage") != "serial_confirm_required" or rns["state"]["calls"] or rns["state"]["attachCalls"]):
-        raise AssertionError(f"#13: a reference edit WITHOUT tabId must go through the serial confirmation gate before any browser call: {rns}")
-    rnb = out["refNoTabBlankInGroup"]
-    rnb_ops = [c["op"] for c in rnb["state"]["calls"]]
-    if (rnb["res"].get("stage") != "open_blank_tab_in_group" or rnb_ops != ["group_status"] or rnb["state"]["attachCalls"] or rnb["res"].get("submitted")):
-        raise AssertionError(f"#13: a reference edit without tabId must stop at open_blank_tab_in_group before tab_open when another task left a blank tab: {rnb}")
-    rno = out["refNoTabOpenReused"]
-    rno_ops = [c["op"] for c in rno["state"]["calls"]]
-    if (rno["res"].get("stage") != "open_reused_tab" or "tab_open" not in rno_ops or any(op in ("evaluate", "attach_files", "snapshot") for op in rno_ops) or rno["state"]["attachCalls"]):
-        raise AssertionError(f"#13: a blank tab inserted between the group probe and tab_open must stop at open_reused_tab for reference edits too: {rno}")
     dcc = out["draftClickableCard"]
     if (dcc["res"].get("stage") != "composer_not_empty" or dcc["res"].get("ok") is not False or dcc["res"].get("attachmentCount", 0) < 1
             or any(c["op"] in ("goto", "tab_open", "type", "locate", "click", "snapshot") for c in dcc["state"]["calls"])
@@ -4035,19 +3962,16 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
         raise AssertionError(f"Stage 1 stage values missing in SKILL guide bullet: {missing_in_doc}")
 
     return {
-        "interleavedNewTabs": [ta, tb],
-        "noSharedTabGoto": True,
-        "mixedExplicitDefaultIsolated": True,
+        "interleavedExplicitTabs": [ta, tb],
+        "noGroupToolCalls": True,
+        "mixedExplicitTabsIsolated": True,
         "explicitReuseTab": 901,
-        "foreignExplicitTabRejected": True,
-        "memberTitleLooksLikeHeaderReused": True,
-        "ownTabTitleLooksLikeHeaderRejected": True,
+        "foreignExplicitTabAllowed": True,
+        "explicitCallerTabDirectGotoOnce": True,
         "stage1OriginGuardRefused": True,
         "originRefusalReturnsOriginOnly": True,
-        "openFailNoFallback": True,
-        "blankTabReuseRefused": True,
-        "groupErrorKeepsToolReason": True,
-        "invalidTabIdRejectedBeforeBrowserCall": True,
+        "tabRequiredZeroToolCalls": True,
+        "invalidTabIdStopsAtTabRequired": True,
         "sendAuthorizationGateBlocks": True,
         "sendUnknownNoSecondClickNoBaselineResave": True,
         "fallbackClickTransportErrorIsUnknown": True,
@@ -4062,7 +3986,6 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
         "englishBareSendLabelMatched": True,
         "englishSnapshotDoubleSpaceMatched": True,
         "workbenchUrlRejectsWhitespace": True,
-        "explicitTabOutsideOwnGroupBlockRejected": True,
         "fallbackRecheckBlocksSend": True,
         "workbenchUrlSameOriginOnly": True,
         "editorTextChangeIsNotASendSignal": 2,
@@ -4173,6 +4096,17 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     if (po["result"].get("ok") is not False or po["hasCoverPng"] or po["result"].get("attribution") != "unverified"
             or po["result"].get("pending") is not True or po["result"].get("code") != "timeout"):
         raise AssertionError(f"stage2: a reply root that already existed at the pre-click baseline must never be taken as this run's result: {po}")
+    # B6: the reply roots and the candidate identity are re-checked AFTER the async decode and before any canvas write.
+    d2 = out["decodeAddsSecondRoot"]
+    if (d2["result"].get("ok") is not False or d2["result"].get("stage") != "attribution_unverified" or d2["result"].get("code") != "ambiguous_replies"
+            or d2["result"].get("terminal") is not True or d2["result"].get("needsHuman") is not True or d2["hasCoverPng"]):
+        raise AssertionError(f"B6: a second reply root appearing during decode must fail closed as ambiguous_replies without writing the canvas: {d2}")
+    dd = out["decodeSrcDriftForever"]
+    if (dd["result"].get("ok") is not False or dd["result"].get("pending") is not True or dd["result"].get("code") != "timeout" or dd["hasCoverPng"]):
+        raise AssertionError(f"B6: a candidate whose src changes on every decode must keep waiting and never write the canvas: {dd}")
+    dc1 = out["decodeSrcChangeOnce"]
+    if dc1["result"].get("ok") is not True or dc1["result"].get("w") != 1344 or not dc1["hasCoverPng"]:
+        raise AssertionError(f"B6: a candidate whose src changed once during decode must be skipped that round and accepted once stable again: {dc1}")
     mpc = out["missingPreClick"]
     if (mpc["result"].get("ok") is not False or mpc["result"].get("stage") != "attribution_unverified"
             or mpc["result"].get("code") != "unconfirmed_reply" or mpc["result"].get("terminal") is not True
@@ -4198,7 +4132,7 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     if (et2.get("ok") is not False or et2.get("pending") is not True or et2.get("transient") is not True
             or "withheld" not in str(et2.get("error", "")) or "SECRET_STAGE2_THROW" in json.dumps(et2) or out["evalThrows"]["evalCalls"] != 1):
         raise AssertionError(f"P2#16/18: a rejecting stage-2 evaluate must become the existing transient structured failure without echoing the exception: {et2}")
-    ogs = out["onlyGroupStatus"]
+    ogs = out["onlySnapshot"]
     if (ogs["result"].get("ok") is not False or ogs["result"].get("stage") != "tool_binding"
             or "missing required tool: evaluate" not in str(ogs["result"].get("error", "")) or ogs["evalCalls"] != 0):
         raise AssertionError(f"P2#19: auto-resolved stage-2 prefix without evaluate must fail at tool_binding before any evaluate call: {ogs}")
@@ -4254,20 +4188,10 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
             raise AssertionError(f"await_send_confirm must report {field}: {nc['result']}")
 
     it = out["invalidTabId"]
-    if it["result"].get("stage") != "validate" or it["state"]["evaluateKinds"]:
-        raise AssertionError(f"an invalid tabId must be rejected before any page call: {it}")
-
-    # An explicit reference-edit tabId is caller-authorized: NO group_status probe, NO goto, NO tab_open; it uploads/verifies/writes/sends on the current conversation.
-    for fkey in ("refForeignGroupTab", "refGroupStatusDenied"):
-        fg = out[fkey]
-        rr = fg["result"]
-        if (rr.get("ok") is not True or rr.get("submitted") is not True or rr.get("referenceAttached") is not True
-                or rr.get("tabId") != 777 or rr.get("groupId") is not None):
-            raise AssertionError(f"#1: an explicit reference-edit tabId must run directly without any group ownership probe ({fkey}): {fg}")
-        if fg["state"].get("groupStatusCalls", 0) != 0 or fg["state"].get("gotoCalls", 0) != 0:
-            raise AssertionError(f"#1: an explicit reference-edit must make ZERO group_status and ZERO goto calls ({fkey}): {fg['state']}")
-        if len(fg["state"]["attachCalls"]) != 1 or fg["state"]["sendClicks"] != 1 or fg["state"]["clicks"]:
-            raise AssertionError(f"#1: an explicit reference-edit must upload once in-page and send in-page ({fkey}): {fg}")
+    if (it["result"].get("stage") != "tab_required" or it["result"].get("ok") is not False
+            or it["result"].get("error") != "this plugin never opens tabs: open a Gemini workbench tab yourself (for example with your own browser tool) and pass its id as inputs.tabId; nothing was opened, navigated, typed or sent"
+            or it["state"]["evaluateKinds"] or it["state"]["attachCalls"] or it["state"]["gotoCalls"]):
+        raise AssertionError(f"an invalid tabId in reference-edit mode must stop at tab_required before any browser call: {it}")
     ng = out["nonGemini"]
     if ng["result"].get("ok") is not False or ng["result"].get("stage") != "origin" or ng["state"]["attachCalls"] or ng["domAfter"] != expected_restored:
         raise AssertionError(f"non-Gemini edit page was not stopped cleanly: {ng}")
@@ -4318,9 +4242,9 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
         raise AssertionError("happy path DOM restore incomplete")
     if hp["state"]["locateCalls"] or hp["state"]["typeCalls"]:
         raise AssertionError("the edit prompt must be written inside one page expression, not via locate/type")
-    if hp["state"].get("groupStatusCalls", 0) != 0 or hp["state"].get("gotoCalls", 0) != 0:
-        raise AssertionError(f"an explicit reference-image edit must make ZERO group_status and ZERO goto calls: {hp['state']}")
-    if hp["result"].get("promptWritten") is not True or hp["result"].get("baselineReady") is not True or hp["result"].get("groupId") is not None:
+    if hp["state"].get("gotoCalls", 0) != 0:
+        raise AssertionError(f"an explicit reference-image edit must make ZERO goto calls: {hp['state']}")
+    if hp["result"].get("promptWritten") is not True or hp["result"].get("baselineReady") is not True or "groupId" in hp["result"]:
         raise AssertionError(f"edit happy path must report promptWritten:true, baselineReady:true and no groupId: {hp['result']}")
     for key in ("happyPath", "enHappyPath", "textInputFieldArea", "thumbWithLazyHistory", "directClickNewReplyImg"):
         item = out[key]
@@ -4360,6 +4284,37 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
             or (p1r.get("extraAttachments") or 0) < 1 or p1["state"]["sendClicks"] or p1["state"]["clicks"]
             or len(p1["state"]["attachCalls"]) != 1 or "send" in p1["state"]["evaluateKinds"]):
         raise AssertionError(f"P1: a pure-text file card beside the image preview in the same outer container must stop at attachment_set with referenceAttached:true and zero send clicks: {p1}")
+    # B11: the preview-owned label rule and the operation-control rule share one file-extension definition, so .7z / .3gp /
+    # .c filenames inside the confirmed preview card count as extra attachments instead of being treated as preview labels.
+    for b11key in ("keepCardText7z", "keepCardText3gp", "keepCardTextC"):
+        kc = out[b11key]
+        kcr = kc["result"]
+        if (kcr.get("stage") != "attachment_set" or kcr.get("ok") is not False or kcr.get("referenceAttached") is not True
+                or (kcr.get("extraAttachments") or 0) < 1 or kc["state"]["sendClicks"] or kc["state"]["clicks"]
+                or "send" in kc["state"]["evaluateKinds"]):
+            raise AssertionError(f"B11: a pure-text file label with extension .7z/.3gp/.c inside the confirmed preview card must stop at attachment_set with zero send clicks ({b11key}): {kc}")
+    # B12: a second ordinary image inserted into the preview's own card after the first preview confirmation is an extra
+    # attachment (no same-container exemption), stopping at attachment_set with zero send clicks.
+    b12 = out["secondImgInPreviewCardAfterConfirm"]
+    b12r = b12["result"]
+    if (b12r.get("stage") != "attachment_set" or b12r.get("ok") is not False or b12r.get("referenceAttached") is not True
+            or (b12r.get("extraAttachments") or 0) < 1 or b12["state"]["sendClicks"] or b12["state"]["clicks"]
+            or "send" in b12["state"]["evaluateKinds"]):
+        raise AssertionError(f"B12: a second ordinary image inside the preview card after confirmation must stop at attachment_set with zero send clicks: {b12}")
+    # B4/#15: a background reference-verification receipt is background_pending: the host taskId is passed through
+    # verbatim, the fixed message says still running + cleanup state unknown + do NOT re-run + nothing uploaded/written
+    # or sent, and there are zero uploads/writes/sends.
+    b4 = out["refVerifyBackground"]
+    b4r = b4["result"]
+    b4_err = str(b4r.get("error", ""))
+    if (b4r.get("stage") != "ref_path" or b4r.get("ok") is not False or b4r.get("reason") != "background_pending"
+            or b4r.get("taskId") != "bg-ref-1"
+            or "background_pending" not in b4_err or "do NOT re-run" not in b4_err
+            or "nothing was uploaded/written or sent" not in b4_err or "UNKNOWN" not in b4_err
+            or "still running" not in b4_err
+            or b4["state"]["attachCalls"] or b4["state"]["sendClicks"] or b4["state"]["clicks"]
+            or "write" in b4["state"]["evaluateKinds"] or "send" in b4["state"]["evaluateKinds"]):
+        raise AssertionError(f"B4/#15: a background reference-verification receipt must stop at ref_path with reason background_pending, the original taskId, a fixed do-not-rerun message and zero uploads/writes/sends: {b4}")
 
     # JS_DIALOG on a SUCCESS (non-isError) receipt in edit mode: terminal dialog needs_human; send keeps submitState:unknown.
     sd_edit = out["sendSuccessDialog"]
@@ -4482,7 +4437,7 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
         raise AssertionError(f"edit send_unknown must not click again or re-save the baseline: {srl['state']}")
 
     # Direct in-page send only: a missing send button stops at send_button_missing with zero clicks and no snapshot/click fallback.
-    for key in ("fallbackWorks", "fallbackZhSendMessage", "fallbackClickFails", "fallbackClickDoesNothing", "fallbackGenerating", "fallbackDrifted", "fallbackNewImage", "fallbackNoPreBaseline"):
+    for key in ("fallbackWorks", "fallbackZhSendMessage", "fallbackClickFails", "fallbackClickDoesNothing", "fallbackGenerating", "fallbackDrifted", "fallbackNewImage"):
         eitem = out[key]
         er = eitem["result"]
         if (er.get("stage") != "send_button_missing" or er.get("ok") is not False or er.get("submitted") is not False
@@ -4818,16 +4773,6 @@ def _extract_balanced_calls(text: str, fn_name: str) -> list[str]:
     return out
 
 
-def _validate_gd_args(args: str) -> None:
-    low = args.lower()
-    if not re.search(r"\bkeep\s*:\s*true\b", args):
-        raise AssertionError(f"group_done call without literal keep: true: group_done({args})")
-    if "groupid" not in low or "browser" not in low:
-        raise AssertionError(f"group_done call missing groupId/browser: group_done({args})")
-    if "task" in low or "tabid" in low:
-        raise AssertionError(f"group_done call contains forbidden task/tabId arg: group_done({args})")
-
-
 def _validate_tc_args(args: str) -> None:
     low = args.lower()
     if "tabid" not in low or "groupid" in low:
@@ -4838,15 +4783,29 @@ def _validate_tc_args(args: str) -> None:
 
 def run_keep_contract_text_check(skill_dir: Path) -> dict:
     skill_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-    gd_calls = _extract_balanced_calls(skill_text, "group_done")
-    if len(gd_calls) < 5:
-        raise AssertionError(f"expected at least 5 group_done(...) call sites, found {len(gd_calls)}")
-    for args in gd_calls:
-        _validate_gd_args(args)
+    # This plugin never touches tab groups: the skill must not document any group tool invocation.
+    for fn in ("group_done", "group_status", "tab_open"):
+        calls = _extract_balanced_calls(skill_text, fn)
+        if calls:
+            raise AssertionError(f"SKILL.md must not document any {fn}(...) invocation: {calls}")
+    for bad in ('stage: "group"', 'stage: "open"', 'stage: "group_create_unverified"'):
+        if bad in skill_text:
+            raise AssertionError(f"SKILL.md must not document the removed stage {bad}")
+    docs = [skill_text,
+            (skill_dir / "references" / "return-values.zh.md").read_text(encoding="utf-8"),
+            (skill_dir / "references" / "return-values.en.md").read_text(encoding="utf-8")]
+    root = skill_dir.parent.parent
+    for name in ("README.md", "README.en.md"):
+        docs.append((root / name).read_text(encoding="utf-8"))
+    joined = "\n".join(docs)
+    for gone in ("serialGroupConfirmed", "keptGroupIds", "groupTask", "GROUP_TASK",
+                 "group_create_unverified", "keptGroupRestore", "`group`", "`open`"):
+        if gone in joined:
+            raise AssertionError(f"docs must not mention the removed group flow token {gone!r}")
 
     tc_calls = _extract_balanced_calls(skill_text, "tab_close")
-    if len(tc_calls) < 5:
-        raise AssertionError(f"expected at least 5 tab_close(...) call sites, found {len(tc_calls)}")
+    if len(tc_calls) < 3:
+        raise AssertionError(f"expected at least 3 tab_close(...) call sites, found {len(tc_calls)}")
     for args in tc_calls:
         _validate_tc_args(args)
     try:
@@ -4857,45 +4816,35 @@ def run_keep_contract_text_check(skill_dir: Path) -> dict:
     else:
         raise AssertionError("tab_close without the browser binding passed validation")
 
-    n2_src = 'group_done({ groupId, keep: true, browser, note: ")", task: GROUP_TASK })'
-    n2_extracted = _extract_balanced_calls(n2_src, "group_done")
-    if len(n2_extracted) != 1 or "task" not in n2_extracted[0].lower():
-        raise AssertionError(f"N2 string-paren truncation still present: {n2_extracted}")
-    try:
-        _validate_gd_args(n2_extracted[0])
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError(f"N2 call with hidden task passed validation: {n2_extracted}")
-
-    esc_src = "group_done({ groupId, keep: true, browser, note: 'it\\')s', task: 123 })"
-    esc_ext = _extract_balanced_calls(esc_src, "group_done")
-    if len(esc_ext) != 1 or "task" not in esc_ext[0].lower():
-        raise AssertionError(f"escaped-quote string parsing broken: {esc_ext}")
-
-    tpl_comment_src = 'group_done({ groupId: Number(groupId), /* ) fake */ note: `a)b(c`, // ) keep: false\n browser, keep: true })'
-    tpl_ext = _extract_balanced_calls(tpl_comment_src, "group_done")
-    if len(tpl_ext) != 1:
+    # Lexer self-tests: string/comment parens and bracket-form calls stay balanced and keyword-spoofing is masked.
+    tpl_comment_src = 'tab_close({ tabId, /* ) fake */ note: `a)b(c`, // ) keep: false\n browser })'
+    tpl_ext = _extract_balanced_calls(tpl_comment_src, "tab_close")
+    if len(tpl_ext) != 1 or "groupid" in tpl_ext[0].lower():
         raise AssertionError(f"template/comment parens should not split or truncate call: {tpl_ext}")
-    _validate_gd_args(tpl_ext[0])
-
-    # Flat-literal boundary (declared limit): regex literals like /\)/ are out of scope; see helper docstring.
-    comment_only = _extract_balanced_calls('group_done({ groupId, browser /* keep: true */ })', "group_done")
-    if len(comment_only) != 1 or "keep" in comment_only[0].lower():
+    _validate_tc_args(tpl_ext[0])
+    n2_src = 'tab_close({ tabId, browser, note: ")" })'
+    n2_extracted = _extract_balanced_calls(n2_src, "tab_close")
+    if len(n2_extracted) != 1 or '""' not in n2_extracted[0]:
+        raise AssertionError(f"string-paren truncation still present: {n2_extracted}")
+    esc_src = "tab_close({ tabId, browser, note: 'it\\')s' })"
+    esc_ext = _extract_balanced_calls(esc_src, "tab_close")
+    if len(esc_ext) != 1:
+        raise AssertionError(f"escaped-quote string parsing broken: {esc_ext}")
+    bracket_src = 'tools[p + "tab_close"]({ tabId, browser })'
+    bracket_ext = _extract_balanced_calls(bracket_src, "tab_close")
+    if len(bracket_ext) != 1:
+        raise AssertionError(f"bracket-form tab_close call not extracted: {bracket_ext}")
+    comment_only = _extract_balanced_calls('tab_close({ tabId, browser /* groupId */ })', "tab_close")
+    if len(comment_only) != 1 or "groupid" in comment_only[0].lower():
         raise AssertionError(f"comment content leaked into code view: {comment_only}")
-
     try:
-        _extract_balanced_calls("prose group_done({ groupId, keep: true, browser }", "group_done")
+        _extract_balanced_calls("prose tab_close({ tabId, browser }", "tab_close")
     except AssertionError as exc:
-        if "unbalanced parens for group_done" not in str(exc):
+        if "unbalanced parens for tab_close" not in str(exc):
             raise AssertionError(f"unexpected unbalanced error message: {exc}")
     else:
-        raise AssertionError("unbalanced call string did not raise AssertionError")
-
-    for needle in ["reapIdle", "关闭 0 个标签", "closes 0 tabs", "nothing to clean up", "use goto in the existing tab", "call group_done", "Enter a prompt for Gemini", "Send message", "Aspect ratio", "Send feedback", "## English guide"]:
-        if needle not in skill_text:
-            raise AssertionError(f"required contract string missing in SKILL: {needle}")
-    return {"keepCallsChecked": len(gd_calls), "tabCloseCallsChecked": len(tc_calls), "unbalancedRaisesAssertionError": True, "lexerSelfTestsPassed": True}
+        raise AssertionError("unbalanced tab_close call did not raise")
+    return {"noGroupToolInvocationsInDocs": True, "tabCloseCallSites": len(tc_calls), "docStaleGroupTokensAbsent": True}
 
 
 def run_crop_check(cover_tools: Path, tmp: Path) -> dict:
@@ -4943,8 +4892,8 @@ def run_type_abort_stage2_recovery_check(skill_dir: Path, tmp: Path) -> dict:
     if (r1.get("ok") is not False or r1.get("stage") != "type" or r1.get("baselineReady") is not False
             or r1.get("promptWritten") is not True or not r1.get("genId") or out["baseOk"] or out.get("winGenId") is not None):
         raise AssertionError(f"stage1 type abort must report baselineReady:false/promptWritten:true and NOT save any baseline or genId: {out}")
-    if not r1.get("tabId") or r1.get("tabId") == 901 or r2.get("tabId") != r1.get("tabId") or out["tab901Editor"] != "":
-        raise AssertionError(f"cross-stage recovery must stay on the same r1.tabId and not touch group tab 901: {out}")
+    if r1.get("tabId") != 902 or r2.get("tabId") != 902 or out["tab901Editor"] != "":
+        raise AssertionError(f"cross-stage recovery must stay on the explicit r1.tabId 902 and not touch tab 901: {out}")
     if r2.get("ok") is not False or r2.get("stage") != "baseline" or r2.get("pending") or "__geminiBaseSrcs missing" not in str(r2.get("error", "")) or out.get("coverGenId") is not None:
         raise AssertionError(f"stage2 after a type-abort manual send must fail fast at stage=baseline because no baseline was saved: {r2}")
     if "genId mismatch" not in blocks[2] or "GEN_ID" not in blocks[2]:
@@ -5539,7 +5488,39 @@ def run_cover_tools_safety_check(cover_tools: Path, tmp: Path) -> dict:
         raise AssertionError(f"P2#5/#6: a refused overwrite must leave the replacement file and its mode untouched: {ow_file_target.read_bytes()!r} {oct(stat.S_IMODE(os.lstat(ow_file_target).st_mode))}")
     if [p.name for p in ow_file_dir.iterdir() if p.name.endswith(".part")]:
         raise AssertionError(f"P2#5: a refused file swap must not leave a .part temp file: {list(ow_file_dir.iterdir())}")
-
+    # B3: the overwrite mode is applied with os.fchmod on the still-open temp fd; without os.fchmod the mode copy is
+    # skipped (no os.chmod(path) fallback), the temp file keeps mkstemp's 0600 mode, and the commit still verifies the
+    # temp file's fstat identity before os.replace.
+    b3_dir = tmp / "overwrite_fchmod_dir"
+    b3_dir.mkdir()
+    b3_target = b3_dir / "cover.png"
+    Image.new("RGB", (8, 8), (11, 12, 13)).save(b3_target)
+    os.chmod(b3_target, 0o640)
+    b3_st = os.lstat(b3_target)
+    b3_snap = (b3_st.st_dev, b3_st.st_ino, stat.S_IMODE(b3_st.st_mode) & 0o777)
+    b3_chmod_paths = []
+    real_chmod = os.chmod
+    def spy_chmod(path, mode, *a, **k):
+        b3_chmod_paths.append(str(path))
+        return real_chmod(path, mode, *a, **k)
+    had_fchmod = hasattr(os, "fchmod")
+    real_fchmod = getattr(os, "fchmod", None)
+    if had_fchmod:
+        delattr(os, "fchmod")
+    os.chmod = spy_chmod
+    try:
+        mod.safe_save(Image.new("RGB", (8, 8), (21, 22, 23)), b3_target, "PNG", overwrite_snapshot=b3_snap)
+    finally:
+        os.chmod = real_chmod
+        if had_fchmod:
+            os.fchmod = real_fchmod
+    if b3_target.read_bytes()[:4] != b"\x89PNG":
+        raise AssertionError("B3: safe_save without os.fchmod must still write the overwrite target")
+    b3_mode = stat.S_IMODE(os.lstat(b3_target).st_mode)
+    if b3_mode != 0o600:
+        raise AssertionError(f"B3: without os.fchmod the overwrite mode copy must be skipped (temp stays 0600, no chmod fallback), got {oct(b3_mode)}")
+    if any(p.endswith(".part") for p in b3_chmod_paths) or any(n.endswith(".part") for n in os.listdir(b3_dir)):
+        raise AssertionError(f"B3: safe_save must never chmod the temp file by path and must leave no .part file: chmods={b3_chmod_paths} files={os.listdir(b3_dir)}")
     ow_new_dir = tmp / "overwrite_swap_appeared"
     ow_new_dir.mkdir()
     sw_c, sw_c_state = swap_during_commit(lambda t: t.write_bytes(b"APPEARED-AFTER-PLANNING"))
@@ -5626,27 +5607,29 @@ def run_0533_extra_checks(skill_dir: Path, tmp: Path, cover_tools: Path) -> dict
     blocks = skill_js_blocks(skill_dir)
     s1 = blocks[0]
     # Extract harness prefixes (everything before their scenario IIFE) so the real runScenario/makeTools are reused.
-    s1_prefix = STAGE1_HARNESS.split("const CONF = { sendConfirmed: true, serialGroupConfirmed: true };")[0]
+    s1_prefix = STAGE1_HARNESS.split("const CONF = { sendConfirmed: true };")[0]
     ei = EDIT_HARNESS.rindex("\n(async () => {")
     edit_prefix = EDIT_HARNESS[:ei]
 
     # 1) Normal (non-reference) generation refuses pending attachments / missing area before writing or sending.
     st1_h = s1_prefix + r"""
-const CONF = { sendConfirmed: true, serialGroupConfirmed: true };
+const CONF = { sendConfirmed: true };
 (async () => {
   const out = {};
-  out.pdf = await s({ draftFileInputHasPdf: true }, { prompt: 'P_NORM', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF });
-  out.img = await s({ draftAreaSmallImage: true }, { prompt: 'P_NORM2', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF });
-  out.noArea = await s({ draftAreaMissing: true }, { prompt: 'P_NORM3', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF });
-  out.happy = await s({}, { prompt: 'P_NORM4', aspectRatio: '16:9', groupTask: 'SharedTask', ...CONF });
+  out.pdf = await s({ draftFileInputHasPdf: true }, { prompt: 'P_NORM', aspectRatio: '16:9', ...CONF });
+  out.img = await s({ draftAreaSmallImage: true }, { prompt: 'P_NORM2', aspectRatio: '16:9', ...CONF });
+  out.noArea = await s({ draftAreaMissing: true }, { prompt: 'P_NORM3', aspectRatio: '16:9', ...CONF });
+  out.happy = await s({}, { prompt: 'P_NORM4', aspectRatio: '16:9', ...CONF });
   console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
     r1 = run_node(node, st1_h, {"REG_STAGE1": s1}, tmp, "s0533_stage1_attach")
     for k in ("pdf", "img"):
         rr = r1[k]["r"]
-        if rr.get("ok") is not False or rr.get("stage") != "attachment_set" or r1[k]["state"]["sendClicksTotal"] != 0 or r1[k]["editorText"] != "":
-            raise AssertionError(f"normal generation with a pending {k} attachment must stop at attachment_set with zero writes/clicks: {rr} clicks={r1[k]['state']['sendClicksTotal']}")
+        if (rr.get("ok") is not False or rr.get("stage") not in ("composer_not_empty", "attachment_set")
+                or (rr.get("attachmentCount") or 0) < 1 or r1[k]["state"]["sendClicksTotal"] != 0
+                or r1[k]["state"]["baselineWrites"] != 0 or r1[k]["editorText"] != ""):
+            raise AssertionError(f"normal generation with a pending {k} attachment must stop before write/send with zero writes/clicks: {rr} clicks={r1[k]['state']['sendClicksTotal']}")
     if r1["noArea"]["r"].get("stage") != "composer_check" or r1["noArea"]["state"]["sendClicksTotal"] != 0:
         raise AssertionError(f"normal generation without a confirmable input area must stop at composer_check with zero clicks: {r1['noArea']}")
     if r1["happy"]["r"].get("ok") is not True or r1["happy"]["state"]["sendClicksTotal"] != 1:
@@ -5728,7 +5711,7 @@ const sk = process.env.REG_SK;
 const i0 = sk.indexOf('const m = /') + 'const m = '.length;
 const i1 = sk.indexOf('/.exec', i0);
 const reObj = eval(sk.slice(i0, i1 + 1));
-const keys = ['mcp__mcode-browser__tab_open', 'mcp__mcode-browser_2__tab_open', 'mcp__other-mcode-browser__tab_open', 'evil-mcode-browser__tab_open', 'mcp__mcode-browser-extra__tab_open'];
+const keys = ['mcp__mcode-browser__evaluate', 'mcp__mcode-browser_2__evaluate', 'mcp__other-mcode-browser__evaluate', 'evil-mcode-browser__evaluate', 'mcp__mcode-browser-extra__evaluate'];
 const prefixes = keys.map((k) => { const m = reObj.exec(k); return m ? m[1] : null; });
 const csSrc = sk.slice(sk.indexOf('const classifySubmitVerify ='), sk.indexOf('const SEND_EXPR ='));
 const classify = new Function(csSrc + ' return classifySubmitVerify;')();
@@ -5893,6 +5876,38 @@ console.log(JSON.stringify({
     if Path(ok_obj["realPath"]).read_bytes() != real_png.read_bytes() or stat.S_IMODE(os.lstat(ok_obj["realPath"]).st_mode) != 0o600 or stat.S_IMODE(os.lstat(ok_obj["snapshotDir"]).st_mode) != 0o700:
         raise AssertionError(f"P2#4: the snapshot must hold the verified bytes with private 0600/0700 permissions: {ok_obj}")
     _ref_cleanup(ok_obj)
+    # B2: even where O_NOFOLLOW is missing (simulated) the pre-open lstat must refuse a final symlink (exit 3, symlink);
+    # and a FIFO with no writer must be rejected immediately as not_regular (exit 5) without blocking or reading it.
+    ref_code_file = tmp / "ref_verify_code_b2.py"
+    ref_code_file.write_text(vcode, encoding="utf-8")
+    no_follow_shim = tmp / "ref_no_onofollow_shim.py"
+    no_follow_shim.write_text(
+        "import os, sys\n"
+        "if hasattr(os, 'O_NOFOLLOW'): delattr(os, 'O_NOFOLLOW')\n"
+        "src = open(sys.argv[1], encoding='utf-8').read()\n"
+        "sys.argv = ['ref_verify', sys.argv[2]]\n"
+        "exec(compile(src, 'ref_verify', 'exec'), {'__name__': '__main__'})\n",
+        encoding="utf-8",
+    )
+    b2_tmp = tmp / "ref_b2_tmp"
+    b2_tmp.mkdir()
+    p_nf = subprocess.run([sys.executable, str(no_follow_shim), str(ref_code_file), str(sym)], capture_output=True, text=True, env=dict(os.environ, TMPDIR=str(b2_tmp)), timeout=30)
+    nf_obj = _ref_json(p_nf)
+    if p_nf.returncode != 3 or not nf_obj or nf_obj.get("reason") != "symlink" or any(n.startswith("gemini_ref_") for n in os.listdir(b2_tmp)):
+        raise AssertionError(f"B2: without O_NOFOLLOW the lstat pre-check must still refuse a final symlink (exit 3 symlink) with no snapshot dir: rc={p_nf.returncode} out={p_nf.stdout} err={p_nf.stderr}")
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp / "ref_fifo.png"
+        if not fifo_path.exists():
+            os.mkfifo(fifo_path)
+        b2_tmp2 = tmp / "ref_fifo_tmp"
+        b2_tmp2.mkdir()
+        try:
+            p_fifo = subprocess.run([sys.executable, "-I", "-c", vcode, str(fifo_path)], capture_output=True, text=True, env=dict(os.environ, TMPDIR=str(b2_tmp2)), timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("B2: a FIFO with no writer must be rejected immediately without blocking")
+        fifo_obj = _ref_json(p_fifo)
+        if p_fifo.returncode != 5 or not fifo_obj or fifo_obj.get("reason") != "not_regular" or any(n.startswith("gemini_ref_") for n in os.listdir(b2_tmp2)):
+            raise AssertionError(f"B2: a FIFO (no writer) must be rejected as not_regular (exit 5) before reading, with no snapshot dir: rc={p_fifo.returncode} out={p_fifo.stdout} err={p_fifo.stderr}")
     # #12: a file over the 50 MiB verification limit is refused with too_large (exit 9) on the opened fd, before any
     # Pillow decode or snapshot directory is created (a sparse file keeps the probe instant).
     big_ref = tmp / "big_ref.png"
@@ -6239,19 +6254,16 @@ console.log(JSON.stringify({
     if not p24_ok:
         raise AssertionError(f"P2-4: failed --init rewrite must surface previous private dir old_dir as residual, keep the old state and remove its new private dir: rc={init3.returncode} shim={p24_sentinel.exists()} left={p24_left} err={init3.stderr}")
 
-    # --- P2-1 / P2-2: Stage 1 binding scenarios + groupId ownership; Stage 2/3 requested prefix checks ---
+    # --- P2-1 / P2-2: Stage 1 binding scenarios + tab_required; Stage 2/3 requested prefix checks ---
     st1_bind_h = s1_prefix + r"""
-const CONF = { sendConfirmed: true, serialGroupConfirmed: true };
+const CONF = { sendConfirmed: true };
 (async () => {
   const pick = (x) => ({ res: x.r, calls: x.state.calls, bashCalls: x.state.bashCalls || [] });
   const out = {};
-  out.lookalike = pick(await s({ toolBinding: 'lookalike' }, { prompt: 'P_LK', groupTask: 'SharedTask', ...CONF }));
-  out.unregSuffix = pick(await s({ toolBinding: 'unregisteredSuffix' }, { prompt: 'P_UN', groupTask: 'SharedTask', ...CONF }));
-  out.suffixOk = pick(await s({ toolBinding: 'suffixAlias' }, { prompt: 'P_SA', groupTask: 'SharedTask', ...CONF }));
-  out.gid777 = pick(await s({ multiGroupNonFirst: true }, { prompt: 'P_G1', groupTask: 'SharedTask', ...CONF }));
-  out.gidNone = pick(await s({ multiGroupNonFirst: true, multiGroupUnresolvable: true }, { prompt: 'P_G2', groupTask: 'SharedTask', ...CONF }));
-  out.gidSingleForeign = pick(await s({ singleForeignGroup: true }, { prompt: 'P_G3', groupTask: 'SharedTask', ...CONF }));
-  out.gidDefaultClean = pick(await s({}, { prompt: 'P_G4', groupTask: 'SharedTask', ...CONF }));
+  out.lookalike = pick(await s({ toolBinding: 'lookalike' }, { prompt: 'P_LK', ...CONF }));
+  out.unregSuffix = pick(await s({ toolBinding: 'unregisteredSuffix' }, { prompt: 'P_UN', ...CONF }));
+  out.suffixOk = pick(await s({ toolBinding: 'suffixAlias' }, { prompt: 'P_SA', ...CONF }));
+  out.noTab = pick(await sRaw({}, { prompt: 'P_NOTAB', aspectRatio: '16:9', ...CONF }));
   console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -6265,15 +6277,9 @@ const CONF = { sendConfirmed: true, serialGroupConfirmed: true };
     sa = rb["suffixOk"]
     if sa["res"].get("ok") is not True or sa["res"].get("toolPrefix") != "mcp__mcode-browser_2__":
         raise AssertionError(f"#1/#16/#11: host collision-suffix alias mcp__mcode-browser_2__ registered to official plugin must be accepted end-to-end: {sa['res']}")
-    if rb["gid777"]["res"].get("ok") is not True or rb["gid777"]["res"].get("groupId") != 777:
-        raise AssertionError(f"P2-2: with two group blocks, Stage 1 must return the groupId of the block holding this run's tabId (777, not first block 555): {rb['gid777']['res']}")
-    if rb["gidNone"]["res"].get("ok") is not True or rb["gidNone"]["res"].get("groupId") is not None:
-        raise AssertionError(f"P2-2: when tabId cannot be located in any group block, Stage 1 must omit groupId rather than guess gsBlocks[0]: {rb['gidNone']['res']}")
-    if rb["gidSingleForeign"]["res"].get("ok") is not True or rb["gidSingleForeign"]["res"].get("groupId") is not None:
-        raise AssertionError(f"P2-B: even a lone parsed group block that lacks this run's tabId must not be assumed (must omit groupId after re-query still misses tabId): {rb['gidSingleForeign']['res']}")
-    gdc = rb["gidDefaultClean"]
-    if gdc["res"].get("ok") is not True or gdc["res"].get("groupId") != 555:
-        raise AssertionError(f"P2-B: normal default run must still get verified groupId 555 from re-query listing the newly opened tab: {gdc['res']}")
+    nt = rb["noTab"]
+    if (nt["res"].get("stage") != "tab_required" or nt["res"].get("ok") is not False or nt["calls"] or nt["bashCalls"]):
+        raise AssertionError(f"a run without tabId must stop at tab_required with zero browser calls and zero bash calls: {nt}")
     # P2-A: no package doc may still claim cleanup removes the runner/wrapper itself
     text_all = skill_doc_text(skill_dir)
     reg_src_for_doc_check = Path(__file__).read_text(encoding="utf-8")
@@ -6287,13 +6293,15 @@ const CONF = { sendConfirmed: true, serialGroupConfirmed: true };
         hay = text_all
         if ph in hay:
             raise AssertionError(f"L2b P2-5/6/7/8/9 stale wording still present ({ph})")
-    if "re-pass the same `groupTask`" not in text_all or "POSIX double-quote escaping" not in rdm_en or "POSIX 双引号转义" not in rdm_zh:
-        raise AssertionError("L2b P2-5/P2-9 corrected shell-quoting and groupTask wording must be present in SKILL and READMEs")
+    if "POSIX double-quote escaping" not in rdm_en or "POSIX 双引号转义" not in rdm_zh:
+        raise AssertionError("L2b P2-9 corrected shell-quoting wording must be present in the READMEs")
     for nm, rd in (("README.md", rdm_zh), ("README.en.md", rdm_en)):
         if "<activeDataDir>/mcp-runtime-names.json" not in rd or "{{DATA_DIR}}" not in rd or "probed registry file" not in rd or "registry_unreadable" not in rd:
             raise AssertionError(f"P2-A/P2#1-2 {nm}: the README prerequisite table and tool_binding notes must name the active-data-dir registry file (<activeDataDir>/mcp-runtime-names.json), the {{DATA_DIR}} host variable, registry_unreadable and the probed-registry error path")
-    if "serialGroupConfirmed" not in rdm_zh or "serialGroupConfirmed" not in rdm_en or "serial_confirm_required" not in rdm_zh or "serial_confirm_required" not in rdm_en:
-        raise AssertionError("P2#12: the READMEs must document the serialGroupConfirmed requirement / serial_confirm_required gate")
+    if "serialGroupConfirmed" in rdm_zh or "serialGroupConfirmed" in rdm_en or "serial_confirm_required" in rdm_zh or "serial_confirm_required" in rdm_en:
+        raise AssertionError("P2#12: the removed serial gate wording must be gone from the READMEs")
+    if "tab_required" not in rdm_zh or "tab_required" not in rdm_en or "每轮新建独立标签组" in rdm_zh or "each run creates its own tab group" in rdm_en:
+        raise AssertionError("the READMEs must document the mandatory tabId / tab_required flow and must not claim per-run tab groups in either language")
     if "包装脚本自身" in rdm_zh or "配置与包装脚本" in rdm_zh or "the config and the runner itself" in rdm_en or "state file, config and runner are still removed" in s1:
         raise AssertionError("P2-A: README or SKILL must never claim cleanup removes the runner/wrapper itself")
 
@@ -6337,7 +6345,7 @@ const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
         "initFailureOldDirResidual": True,
         "refNoPillowFallback": True,
         "toolBindingRegistryVerified": True,
-        "groupIdOwnershipVerified": True,
+        "tabRequiredZeroCallsVerified": True,
         "shQuoteRefBackslashEscaped": True,
         "cleanupRefusalTerminal": True,
         "normalRunAttachmentRefused": True,
@@ -6355,7 +6363,7 @@ const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
 STAGE_MISC_0536_HARNESS = r"""
 const s1 = process.env.REG_S1, s2 = process.env.REG_S2, s3 = process.env.REG_S3;
 const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
-const OPS = ["group_status", "tab_open", "goto", "evaluate", "snapshot", "attach_files", "click", "tab_close", "group_done"];
+const OPS = ["goto", "evaluate", "snapshot", "attach_files", "click", "tab_close"];
 const NL = String.fromCharCode(10);
 const regOk = (segs) => ({ isError: false, output: JSON.stringify({ ok: true, reason: "ok", activeDataDir: "/tmp/ad", registryPath: "/tmp/ad/mcp-runtime-names.json", segments: segs || ["mcode-browser"] }) + NL, data: { exitCode: 0 } });
 function mkTools(groups, bashImpl) {
@@ -6365,7 +6373,6 @@ function mkTools(groups, bashImpl) {
     for (const op of g.ops) {
       tools[g.prefix + op] = async () => {
         calls.push(g.prefix + op);
-        if (op === "group_status") return { isError: true, output: "simulated group failure" };
         if (op === "evaluate") return { isError: false, output: JSON.stringify({ ok: false, fatal: true, code: "origin", origin: "https://example.com" }) };
         return { isError: false, output: "ok" };
       };
@@ -6374,7 +6381,7 @@ function mkTools(groups, bashImpl) {
   tools.bash = async (a) => { calls.push("bash:" + String((a && a.command) || "")); return bashImpl ? bashImpl(String((a && a.command) || ""), calls) : regOk(); };
   return { tools, calls };
 }
-const S1_IN = { prompt: "P", aspectRatio: "16:9", sendConfirmed: true, serialGroupConfirmed: true, browser: "chrome" };
+const S1_IN = { prompt: "P", aspectRatio: "16:9", sendConfirmed: true, tabId: 901, browser: "chrome" };
 const S2_IN = { tabId: 42, genId: "g1", maxWaitMs: 100, browser: "chrome" };
 const S3_IN = { tabId: 42, genId: "g1", outDir: "/tmp/misc_out", runnerPath: "/tmp/scripts/stage3_runner.py", mode: "raw", browser: "chrome" };
 const call = async (code, inputs, tools) => { try { return await new AsyncFn("inputs", "tools", code)(inputs, tools); } catch (e) { return { __harnessError: String(e && e.message || e) }; } };
@@ -6393,8 +6400,8 @@ const call = async (code, inputs, tools) => { try { return await new AsyncFn("in
     }
   }
   const samples = {
-    onlyClosers: [{ prefix: "mcp__mcode-browser__", ops: ["tab_close", "group_done"] }],
-    partialTwoPrefixes: [{ prefix: "mcp__mcode-browser__", ops: ["tab_close"] }, { prefix: "mcp__mcode-browser_2__", ops: ["group_done"] }],
+    onlyClosers: [{ prefix: "mcp__mcode-browser__", ops: ["tab_close", "snapshot"] }],
+    partialTwoPrefixes: [{ prefix: "mcp__mcode-browser__", ops: ["tab_close"] }, { prefix: "mcp__mcode-browser_2__", ops: ["snapshot"] }],
     multiFull: [{ prefix: "mcp__mcode-browser__", ops: OPS }, { prefix: "mcp__mcode-browser_2__", ops: OPS }],
     nonBrowserExtraPrefix: [{ prefix: "mcp__mcode-browser__", ops: OPS }, { prefix: "mcp__mcode-browser_2__", ops: ["hover"] }],
   };
@@ -6526,7 +6533,7 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         "skillLocation", "STAGE = 1", "send_button_missing", "upload_restore", "runner_pending",
         "promptWritten", "too_large", "50 MiB", "attachment_set", "ambiguous_replies",
         "attribution_unverified", "cleanupFailed", "JS_DIALOG", "run_config.json",
-        "--init-dir=<hex>", "240s", "timed out after 240s",
+        "--init-dir=<hex>", "240s", "timed out after 240s", "tab_required", "never opens tabs",
     ]
     stale_terms = [
         "fallback_blocked", "explicit_tab_not_in_group", "sendTargetTagPending", "refreshPreClickStable",
@@ -6534,12 +6541,13 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         "快照兜底", "three loader blocks", "3 loader blocks", "三份加载块",
     ]
     retained_doc_needles = [
-        "sendConfirmed", "await_send_confirm", "send_unknown", "open_reused_tab", "open_blank_tab_in_group",
+        "sendConfirmed", "await_send_confirm", "send_unknown",
         "editor_missing", "prepare_unknown", "--cleanup", "tempfile.mkdtemp()", "overwrite: true", "发送消息",
-        "promptWritten", "keptGroupIds", "keptGroupRestore", "domRestoreFailed", "snapshotCleanupFailed",
-        "send_ambiguous", "tab_busy", "terminal", "serialGroupConfirmed", "serial_confirm_required",
-        "Side-effect judgement", "副作用判定", "uncommitted host contract", "未承诺的宿主契约",
-        "re-pass the same `groupTask`", "POSIX double-quote escaping", "POSIX 双引号转义",
+        "promptWritten", "domRestoreFailed", "snapshotCleanupFailed",
+        "send_ambiguous", "tab_busy", "terminal",
+        "Side-effect judgement", "副作用判定",
+        "POSIX double-quote escaping", "POSIX 双引号转义",
+        "`inputs.tabId` is mandatory", "**`inputs.tabId` 必传**", "本插件从不自己开标签",
     ]
     required = [
         ("common.js carries the shared v1.2.18 helpers", all(h in common_js for h in shared_helpers)),
@@ -6561,19 +6569,23 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
          and "SEND_EXPR" in blocks[0] and blocks[0].count("sendBtn.click()") == 1),
         ("removed mechanisms are gone from stage sources",
          all(x not in joined for x in ("fallback_blocked", "explicit_tab_not_in_group", "sendTargetTagPending", "refreshPreClickStable", "saveBaseline", "data-gemini-gen-token", "stampNewStable"))),
-        ("explicit tabId skips group_status/tab_open/ownership; explicit reference edit never goto",
-         "if (EXPLICIT_TAB_ID) {" in blocks[0]
-         and "if (!HAS_REF) {" in blocks[0]
-         and blocks[0].index("if (EXPLICIT_TAB_ID) {") < blocks[0].index('mb("group_status")')
-         and "explicit_tab_not_in_group" not in blocks[0]
-         and 'const REQUIRED_OPS = EXPLICIT_TAB_ID ? (HAS_REF ? ["evaluate", "snapshot", "attach_files"] : ["evaluate", "goto"])' in blocks[0]
-         and "if (!HAS_REF || !EXPLICIT_TAB_ID) {" in blocks[0]),
-        ("serial gate runs before the first group_status probe; group ownership probe before tab_open",
-         'if (!GROUP_SERIAL_CONFIRMED)' in blocks[0]
-         and blocks[0].index('if (!GROUP_SERIAL_CONFIRMED)') < blocks[0].index('mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false })')
-         and 'mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false })' in blocks[0]
-         and "open_blank_tab_in_group" in blocks[0] and "open_reused_tab" in blocks[0]
-         and "group_create_unverified" in blocks[0]),
+        ("tab_required returns after the sendConfirmed gate and before resolveBrowserBinding; no group tools in stage1.js",
+         'stage: "tab_required"' in stage_js[0]
+         and 'this plugin never opens tabs: open a Gemini workbench tab yourself (for example with your own browser tool) and pass its id as inputs.tabId; nothing was opened, navigated, typed or sent' in stage_js[0]
+         and stage_js[0].index("if (SEND_CONFIRMED !== true)") < stage_js[0].index("if (!EXPLICIT_TAB_ID)")
+         and stage_js[0].index("if (!EXPLICIT_TAB_ID)") < stage_js[0].index("resolveBrowserBinding(")
+         and all(x not in stage_js[0] for x in ("group_status", "tab_open", "GROUP_PROBE_TASK", "GROUP_HEADER_RE", "parseGroupBlocks", "structuredGroupBlocks", "groupBlocksOf", "group_create_unverified", "groupId", "GROUP_TASK"))
+         and all(x not in common_js for x in ("group_status", "tab_open", "group_done"))
+         and 'const REQUIRED_OPS = HAS_REF ? ["evaluate", "snapshot", "attach_files"] : ["evaluate", "goto"];' in stage_js[0]
+         and "if (!HAS_REF || !EXPLICIT_TAB_ID) {" not in stage_js[0]
+         and stage_js[0].count("if (!HAS_REF) {") >= 2
+         and "if (!HAS_REF) {\n  const waitRes = await sleepInPage(1500);" in stage_js[0]),
+        ("background_pending verification returns the host taskId verbatim and refuses to re-run",
+         'reason: "background_pending", taskId: (r.data.taskId === undefined ? null : r.data.taskId)' in blocks[0]
+         and "do NOT re-run" in blocks[0]
+         and "nothing was uploaded/written or sent" in blocks[0]
+         and "taskId: (refCheck.taskId === undefined ? null : refCheck.taskId)" in blocks[0]
+         and all(x not in joined for x in ("GROUP_SERIAL_CONFIRMED", "keptGroupRestore", "classifyGroupError", "restoreKeptGroups", "retGroup", "open_blank_tab_in_group", "open_reused_tab", "serial_confirm_required", "autoCreate: false"))),
         ("direct send outcomes and unknown-state preservation in Stage 1",
          all(x in blocks[0] for x in ('snd.sendMissing ? "send_button_missing"', 'stage: "send_ambiguous"', 'stage: "tab_busy"', 'submitState: "unknown"', 'stage: "send_unknown"', "sendAmbiguous: cands.length > 1", "sendMissing: cands.length === 0", "generatingBefore"))
          and blocks[0].count('submitState: "unknown"') >= 6),
@@ -6588,9 +6600,10 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
          and "const preWriteRefusal =" in blocks[0] and "const executedWrite =" in blocks[0]
          and "stage: \"type\", baselineReady: false" in blocks[0]
          and "baselineReady: false" in blocks[0]),
-        ("ratio button fields are matched separately so duplicate text still confirms",
+        ("ratio button fields are matched separately so duplicate text still confirms; whitespace regex is double-escaped",
          "const fieldsOf = (b) =>" in blocks[0] and "fieldsOf(aspectBtn).some(hasWantInField)" in blocks[0]
-         and "const hasWantInField = (raw) =>" in blocks[0]),
+         and "const hasWantInField = (raw) =>" in blocks[0]
+         and r"split(/\\s+/)" in blocks[0]),
         ("reference edit: upload_restore stops before preview/write/send; too_large 50 MiB; private snapshot",
          'stage: "upload_restore"' in blocks[0] and "if (uploadDomRestoreFailed) {" in blocks[0]
          and '"too_large"' in blocks[0] and "50 MiB" in blocks[0]
@@ -6615,9 +6628,12 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
          and "stableOf(i) === root" in blocks[1]
          and "code: 'attribution_unverified'" in blocks[1] and "preClickStable.has(el)" in blocks[1]
          and "pending: false, terminal: true" in blocks[1] and "attribution: (newRoots().length || sawNewImage) ? 'unverified' : 'none'" in blocks[1]),
-        ("Stage 2 injects shared DOM helpers and the stable reply selector",
-         "${REPLY_ROOT_HELPERS_JS}" in stage_js[1]
-         and "${JSON.stringify(AREA_SEL_JS)}" in stage_js[1]
+        ("Stage 1 and 2 inject the shared DOM helpers and the shared composer predicate",
+         "${REPLY_ROOT_HELPERS_JS}" in stage_js[0] and "${REPLY_ROOT_HELPERS_JS}" in stage_js[1]
+         and "${IN_COMPOSER_FN_JS}" in stage_js[0] and "${IN_COMPOSER_FN_JS}" in stage_js[1]
+         and "const IN_COMPOSER_FN_JS =" in common_js
+         and "${JSON.stringify(AREA_SEL_JS)}" not in stage_js[1]
+         and "replyAncestors" not in stage_js[0] and "window.__preSetupSrcs" not in blocks[0]
          and "${JSON.stringify(STABLE_RESP_SEL)}" in stage_js[1]),
         ("Stage 3 runnerPath validation, bounded receipt parsing and runner_pending background handling",
          "inputs.runnerPath must be the absolute path of scripts/stage3_runner.py derived by the Stage 3 loader from the verified skill directory (relative paths and other scripts are refused)" in blocks[2]
@@ -6664,12 +6680,16 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
          and "state file is missing after a successful --init" in runner_text
          and "def _trusted_rmtree(handle, expect_dir=''):" in runner_text
          and "os.path.realpath(str(d)) != os.path.realpath(expect_dir)" in runner_text),
-        ("cover_tools lock/overwrite/placeholder/partial-receipt invariants retained",
+        ("cover_tools lock/overwrite/placeholder/partial-receipt invariants retained; overwrite mode uses fchmod on the fd",
          "def _lock_name(target_name: str)" in ct_text and 'unicodedata.normalize("NFC", target_name).casefold()' in ct_text
          and "class _TargetLock" in ct_text and "def _verify_overwrite_target(target: Path, snapshot)" in ct_text
          and "cur.st_size != 0" in ct_text and "cur.st_nlink != 1" in ct_text
          and 'out["partial"] = True' in ct_text and 'out["nameSuffix"] = suffix' in ct_text
-         and "os.O_TRUNC" not in ct_text),
+         and "os.O_TRUNC" not in ct_text
+         and "os.fchmod(fh.fileno(), overwrite_snapshot[2])" in ct_text
+         and "os.chmod(tmp, overwrite_snapshot[2])" not in ct_text
+         and "tmp_identity = os.fstat(fh.fileno())" in ct_text
+         and "(cur_tmp.st_dev, cur_tmp.st_ino) != (tmp_identity.st_dev, tmp_identity.st_ino)" in ct_text),
         ("tool binding verification lives only in common.js and probes the active data dir registry",
          common_js.count("probed registry file:") == 2
          and all("probed registry file:" not in s for s in stage_js)
@@ -6698,7 +6718,8 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
          and all(t not in rdm_zh for t in stale_terms)
          and all(t not in rdm_en for t in stale_terms)
          and all(n in sk_text for n in retained_doc_needles)
-         and "keptGroupIds" in rdm_zh and "keptGroupIds" in rdm_en
+         and all(x not in (sk_text + "\n" + rdm_zh + "\n" + rdm_en) for x in ("serialGroupConfirmed", "keptGroupIds", "keptGroupRestore", "open_blank_tab_in_group", "open_reused_tab", "serial_confirm_required"))
+         and all(x not in sk_text and x not in rdm_zh and x not in rdm_en for x in ("serialGroupConfirmed", "keptGroupIds", "keptGroupRestore", "open_blank_tab_in_group", "open_reused_tab", "serial_confirm_required"))
          and "snapshotCleanupFailed" in rdm_zh and "snapshotCleanupFailed" in rdm_en
          and "never copied into or deleted from the workspace" in sk_text
          and "never copied into or deleted from the workspace" in rdm_en
@@ -6740,14 +6761,14 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
             raise AssertionError(f"visual verification must pick the file from result.files only: {l[:200]}")
         if "read <outDir>" in l or "read <prefix>" in l:
             raise AssertionError("visual verification must not instruct reading a rebuilt path")
-    fresh = [l for l in lines if "runs the same complete ownership and serial-confirmation flow as normal generation" in l or "沿用普通生成的完整归属探测与串行确认流程" in l]
-    if len(fresh) != 2 or any("serialGroupConfirmed" not in l or "open_blank_tab_in_group" not in l for l in fresh):
-        raise AssertionError(f"the edit flow without tabId must reuse the Stage 1 ownership probe + serialGroupConfirmed gate in both languages: {[l[:160] for l in fresh]}")
-    if ("group_status({ task: <the same groupTask as Stage 1" in text or "复用第 1 段的归属探测——`group_status(" in text
-            or "never treat a successful `tab_open` as proof" in text or "绝不把 `tab_open` 成功当作新建了标签" in text):
-        raise AssertionError("the old manual group_status/tab_open recipe for edit mode must be gone from both languages")
-    if "open_reused_tab" not in text:
-        raise AssertionError("the reuse guard documentation must stay present")
+    if "group_create_unverified" in text or "groupTask" in text or "serialGroupConfirmed" in text or "keptGroupIds" in text:
+        raise AssertionError("the removed group flow wording must be gone from the SKILL guide")
+    if text.count("`tab_required`") < 2:
+        raise AssertionError(f"both languages must document the tab_required stage: {text.count('`tab_required`')}")
+    if "this plugin never opens tabs: open a Gemini workbench tab yourself" not in text or "本插件从不自己开标签" not in text:
+        raise AssertionError("both languages must state that the plugin never opens tabs and how to obtain tabId")
+    if "`inputs.tabId` is mandatory" not in text or "**`inputs.tabId` 必传**" not in text:
+        raise AssertionError("both languages must document inputs.tabId as mandatory")
     if "An explicit `browser` updates the session's default routing" not in text or "显式传入的 `browser` 会更新整个会话的默认路由" not in text or "never changes the host's session-wide routing" in text or "不会改变整个会话的默认路由" in text:
         raise AssertionError("both languages must document that an explicit browser updates the session default routing")
     en_resume = [l for l in lines if l.startswith("2. **Wait and save**")]
@@ -6769,6 +6790,21 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
         raise AssertionError("both languages must document referenceAttached")
     if "baselineReady: false" not in text or text.count("promptWritten: true") < 2:
         raise AssertionError("both languages must document the type failure contract (baselineReady false, promptWritten true)")
+    # B1: both Stage 2 input examples carry the required inputs.skillLocation and tell the caller every independent call
+    # must pass it again (never reusing Stage 1 inputs); the resume bullet repeats it.
+    en_s2 = [l for l in lines if "genId: <Stage 1's genId>" in l and "skillLocation" in l]
+    zh_s2 = [l for l in lines if "genId: 第1段返回的genId" in l and "skillLocation" in l]
+    if (len(en_s2) != 1 or len(zh_s2) != 1
+            or "never reuse the Stage 1 inputs" not in en_s2[0] or "不能沿用第 1 段 inputs" not in zh_s2[0]):
+        raise AssertionError(f"B1: both Stage 2 run_code examples must pass inputs.skillLocation and require it on every independent call: en={len(en_s2)} zh={len(zh_s2)}")
+    if "inputs.skillLocation" not in en_resume[0] or "skillLocation" not in zh_resume[0]:
+        raise AssertionError("B1: the resume bullet must state that every Stage 2/3 call passes its own skillLocation")
+    # B10: both languages separate a write-stage type (baselineReady:false -> manual handling or a new round with fresh
+    # confirmation) from a pre-send recheck type (baselineReady:true -> manual send then Stage 2 with the same genId).
+    if (text.count("sending manually cannot be followed by a scripted Stage 2 fetch") < 2
+            or text.count("手动发送后无法用脚本自动取图") < 2
+            or text.count("baselineReady: true") < 2 or text.count("baselineReady: false") < 2):
+        raise AssertionError("B10: both languages must distinguish baselineReady:false type (manual/new round) from baselineReady:true type (manual send then Stage 2)")
     for term in ("send_button_missing", "upload_restore", "runner_pending", "promptWritten", "too_large", "50 MiB", "ambiguous_replies", "attribution_unverified", "cleanupFailed", "JS_DIALOG"):
         if text.count(term) < 2:
             raise AssertionError(f"new contract term missing from the EN/ZH docs: {term} ({text.count(term)})")
@@ -6810,9 +6846,11 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
             raise AssertionError(f"{name}: the Pillow install command must use python3 -I -m pip install Pillow")
         if "cd /tmp" in rd or "可信目录" in rd and "不需要" not in rd:
             raise AssertionError(f"{name}: the README must not tell readers to cd to /tmp or treat a temp directory as trusted")
-        calls = re.findall(r"(?:tab_close|group_done)\({[^}]*}\)", rd)
+        calls = re.findall(r"tab_close\({[^}]*}\)", rd)
         if not calls or any("browser" not in c for c in calls):
-            raise AssertionError(f"{name}: every tab_close / group_done example must carry browser (#19): {calls}")
+            raise AssertionError(f"{name}: every tab_close example must carry browser (#19): {calls}")
+        if re.search(r"group_(?:done|status|open)\(", rd):
+            raise AssertionError(f"{name}: must not document any group tool invocation")
         readme[name] = len(calls)
     pj_text = (repo / ".minimax-plugin" / "plugin.json").read_text(encoding="utf-8")
     pj_obj = json.loads(pj_text)
@@ -6829,17 +6867,21 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
             raise AssertionError(f"{name}: privacy section must state the temporary-upload path is off by default and needs explicit consent")
         if (name == "README.md" and "装完核对分支" not in rd) or (name == "README.en.md" and "Verify the branch after installing" not in rd) or f"`{current_version}`" not in rd or "`1.2.7`" not in rd:
             raise AssertionError(f"{name}: install steps must tell the reader how to verify the us branch after installing (README must name the current plugin.json version {current_version} and the old main version 1.2.7)")
-        if "keptGroupIds" not in rd or "snapshotCleanupFailed" not in rd:
-            raise AssertionError(f"{name}: keep keptGroupIds and snapshotCleanupFailed wording")
-        if "serialGroupConfirmed" not in rd or "serial_confirm_required" not in rd:
-            raise AssertionError(f"{name}: document serialGroupConfirmed / serial_confirm_required")
+        if "snapshotCleanupFailed" not in rd:
+            raise AssertionError(f"{name}: keep snapshotCleanupFailed wording")
+        if "serialGroupConfirmed" in rd or "serial_confirm_required" in rd or "keptGroupIds" in rd:
+            raise AssertionError(f"{name}: the removed shared-group/serial-gate wording must be gone")
+        if "tab_required" not in rd or "tabId" not in rd:
+            raise AssertionError(f"{name}: document the mandatory tabId and the tab_required stage")
     if "本改图脚本" in text:
         raise AssertionError("stale 'separate edit script' wording remains in SKILL.md")
     if "stage: \"validate\"` before any browser call" not in text or "缺少 `tabId`／`genId` 在任何浏览器调用之前返回" not in text:
         raise AssertionError("Stage 2 validate/origin/baseline stage names must be documented in both languages")
     if "reference-image edits" not in pj_text:
         raise AssertionError("plugin.json description must mention reference-image edits")
-    return {"visualCheckReadsResultFilesOnly": True, "editFreshWorkbenchReusesOwnershipProbe": True, "editStagesDocumentedInBothLanguages": stages, "editReferenceAttachedDocumented": True, "typeFailureDocsNewContract": True, "englishGuideHasNoChineseProse": True, "coverStepParityBothLanguages": True, "readmeSelfCheckUsesIsolatedEntry": True, "readmeCleanupExamplesCarryBrowser": readme}
+    if "never opens tabs" not in pj_text or "tab_required" not in pj_text or "caller-supplied tabId" not in pj_text:
+        raise AssertionError("plugin.json description must state the explicit caller-supplied tabId contract (never opens tabs; missing/invalid tabId returns tab_required)")
+    return {"visualCheckReadsResultFilesOnly": True, "tabRequiredDocumentedBothLanguages": True, "editStagesDocumentedInBothLanguages": stages, "editReferenceAttachedDocumented": True, "typeFailureDocsNewContract": True, "englishGuideHasNoChineseProse": True, "coverStepParityBothLanguages": True, "readmeSelfCheckUsesIsolatedEntry": True, "readmeCleanupExamplesCarryBrowser": readme}
 def run_runner_platform_compat_check(skill_dir: Path, tmp: Path) -> dict:
     """Windows-like platform capability checks: os.fchmod missing must not break --init/--run/--cleanup, and a failing
     fchmod must close the open descriptor and clean up the temp state/dir before returning exit 4."""
@@ -7162,7 +7204,7 @@ def run_skill_loader_check(skill_dir: Path, tmp: Path) -> dict:
         ("win1", "C:\\Users\\u\\AppData\\Roaming\\mcode\\"),
     ]
     bind_inputs = {
-        1: {"prompt": "loader probe", "aspectRatio": "16:9", "sendConfirmed": True, "serialGroupConfirmed": True, "browser": "chrome"},
+        1: {"prompt": "loader probe", "aspectRatio": "16:9", "sendConfirmed": True, "tabId": 7, "browser": "chrome"},
         2: {"tabId": 7, "genId": "g_loader_probe", "browser": "chrome", "toolPrefix": "mcp__mcode-browser__"},
         3: {"tabId": 7, "outDir": str(tmp / "loader_out"), "runnerPath": str(skill_dir / "scripts" / "stage3_runner.py"), "genId": "g_loader_probe", "browser": "chrome", "mode": "raw", "toolPrefix": "mcp__mcode-browser__"},
     }

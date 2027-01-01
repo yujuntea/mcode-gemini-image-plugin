@@ -80,7 +80,7 @@ const loadOfficialToolSegments = async () => {
 // Resolve the official mcode-browser tool binding from this session's real tool registry (a host may register only a
 // suffix alias, or two copies may coexist); never guess between bindings. Every browser call of this run uses the one
 // resolved binding and carries the same browser value, and the binding is returned so later stages reuse it.
-const BROWSER_OPS = ["group_status", "tab_open", "goto", "evaluate", "snapshot", "attach_files", "click", "tab_close", "group_done"];
+const BROWSER_OPS = ["goto", "evaluate", "snapshot", "attach_files", "click", "tab_close"];
 const resolveToolPrefixes = () => {
   let keys = [];
   try { keys = Object.keys(tools || {}); } catch (e) { keys = []; }
@@ -104,7 +104,7 @@ const resolveBrowserBinding = async (requested) => {
   }
   const arr = resolveToolPrefixes();
   if (arr.length !== 1) {
-    return { ok: false, stage: "tool_binding", error: arr.length ? "more than one mcode-browser tool binding is registered in this session (" + arr.join(", ") + "); refusing to guess" : "no mcode-browser tool binding (group_status/tab_open/goto/evaluate/snapshot/attach_files/click/tab_close/group_done) is registered in this session; the official browser extension plugin is not enabled", toolPrefix: null };
+    return { ok: false, stage: "tool_binding", error: arr.length ? "more than one mcode-browser tool binding is registered in this session (" + arr.join(", ") + "); refusing to guess" : "no mcode-browser tool binding (goto/evaluate/snapshot/attach_files/click/tab_close) is registered in this session; the official browser extension plugin is not enabled", toolPrefix: null };
   }
   const autoSeg = officialSegmentOfPrefix(arr[0]);
   const autoReg = autoSeg ? await loadOfficialToolSegments() : { ok: false, reason: "bad_prefix_format" };
@@ -118,6 +118,8 @@ const RESP_SEL = 'message-content, [data-message-author-role="model"], [class*="
 const STABLE_RESP_SEL = 'message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"]';
 const PICK_EDITOR_JS = "(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const all = [...document.querySelectorAll('[contenteditable=\"true\"],[role=\"textbox\"]')].filter(vis); const aria = (e) => (e.getAttribute ? (e.getAttribute('aria-label') || '') : ''); return all.find(e => /为 Gemini 输入提示|Enter a prompt for Gemini/i.test(aria(e))) || null; })()";
 const AREA_SEL_JS = 'form, [role="form"], [class*="composer"], [class*="input-area"], [class*="text-input-field"], [class*="inputbox"], [class*="input-container"]';
+// Shared "inside the prompt input area" predicate used by Stage 1's submit verification and Stage 2's candidate filter.
+const IN_COMPOSER_FN_JS = `(el) => { try { return !!(el && typeof el.closest === 'function' && el.closest(${JSON.stringify(AREA_SEL_JS)})); } catch (e) { return false; } }`;
 const REPLY_ROOT_HELPERS_JS = `
       const stableOf = (el) => { let p = el && el.parentElement, root = null; while (p) { if (typeof p.matches === "function" && p.matches(${JSON.stringify(STABLE_RESP_SEL)})) root = p; p = p.parentElement; } return root; };
       const respChainOf = (el) => { const out = []; let p = el && el.parentElement; while (p) { if (typeof p.matches === "function" && p.matches(${JSON.stringify(RESP_SEL)})) out.push(p); p = p.parentElement; } return out; };

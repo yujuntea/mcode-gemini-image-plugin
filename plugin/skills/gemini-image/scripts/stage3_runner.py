@@ -195,30 +195,37 @@ def main():
     def _cleanup_run_state():
         """Single cleanup path shared by --cleanup and --run's finally: return residual messages, never raise.
 
-        On a failed rmtree the state file handle is KEPT (only the config is removed) so a retry can still locate and
-        remove the private directory; otherwise the state file and any known config path are removed.
+        The config is checked BEFORE the private directory is removed: an unverifiable run_config.json keeps both the
+        directory and the state handle for manual inspection (rmtree first would destroy the evidence). On a failed
+        rmtree the state file handle is KEPT (only the config is removed) so a retry can still locate and remove the
+        private directory; otherwise the state file and any known config path are removed.
         """
         residual = []
         handle, problem = _load_state(expect_dir)
         if problem:
             residual.append(problem)
-        keep_state = False
-        if handle:
-            err = _trusted_rmtree(handle, expect_dir)
-            if err:
-                residual.append(err)
-                keep_state = True
-        elif problem or os.path.lexists(state_path):
-            # The state path could not be verified as this run's plain regular file (symlink, special file,
-            # unreadable/invalid JSON, wrong directory binding): never delete an unverified workspace path.
-            keep_state = True
         cfg_files = ()
+        cfg_unverified = False
         if cfg_path and os.path.lexists(cfg_path):
             safe_cfg = _cfg_in_private(cfg_path, expect_dir)
             if safe_cfg and (not expect_dir or os.path.realpath(os.path.dirname(safe_cfg)) == os.path.realpath(expect_dir)):
                 cfg_files = (safe_cfg,)
             else:
+                cfg_unverified = True
                 residual.append('config path is not a verified run_config.json inside this run\'s private directory; preserved for manual inspection: ' + str(cfg_path))
+        keep_state = False
+        if handle:
+            if cfg_unverified:
+                keep_state = True
+            else:
+                err = _trusted_rmtree(handle, expect_dir)
+                if err:
+                    residual.append(err)
+                    keep_state = True
+        elif problem or os.path.lexists(state_path):
+            # The state path could not be verified as this run's plain regular file (symlink, special file,
+            # unreadable/invalid JSON, wrong directory binding): never delete an unverified workspace path.
+            keep_state = True
         if keep_state:
             residual.extend(_remove_workspace_files(cfg_files))
         else:
