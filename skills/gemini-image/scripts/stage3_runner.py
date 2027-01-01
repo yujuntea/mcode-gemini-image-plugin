@@ -8,7 +8,7 @@ import sys
 # The interpreter is started with -I (isolated mode): PYTHONPATH, the script directory and the user site directory
 # are ignored at start-up, so workspace files such as os.py / sitecustomize.py never run. A trusted user
 # site-packages directory is added explicitly after start-up so a Pillow installed there still imports.
-import json, os, secrets, site, shutil, subprocess, tempfile
+import json, os, secrets, site, shutil, stat, subprocess, tempfile
 
 
 def _add_trusted_user_site(here):
@@ -47,7 +47,7 @@ def main():
             return 2
         state_path = sys.argv[2]
     elif mode == '--cleanup':
-        rest = [a for a in sys.argv[2:] if not a.startswith('--init-dir=')]
+        rest = [a for a in sys.argv[2:] if not a.lower().startswith('--init-dir')]
         if len(rest) == 1:
             state_path = rest[0]
         elif len(rest) == 2:
@@ -62,17 +62,33 @@ def main():
         cfg_path = sys.argv[2]
         state_path = sys.argv[3]
     expect_dir = ''
+    expect_invalid = False
     for arg in sys.argv[2:]:
-        if arg.startswith('--init-dir='):
+        if arg.lower().startswith('--init-dir'):
             try:
-                expect_dir = bytes.fromhex(arg.split('=', 1)[1]).decode('utf-8')
+                if not (arg == '--init-dir' or arg.startswith('--init-dir=')):
+                    raise ValueError('unknown --init-dir option variant')
+                raw_hex = arg.split('=', 1)[1] if '=' in arg else ''
+                if not raw_hex:
+                    raise ValueError('missing or empty --init-dir value')
+                expect_dir = bytes.fromhex(raw_hex).decode('utf-8')
+                if not expect_dir:
+                    raise ValueError('empty decoded --init-dir value')
             except Exception:
                 expect_dir = ''
+                expect_invalid = True
+    if expect_invalid:
+        # A malformed --init-dir never silently disables the ownership binding (fail-open would let a swapped state
+        # handle delete another run's private directory): refuse every mode without reading, using or deleting anything.
+        sys.stderr.write('residual: invalid --init-dir argument (expected a non-empty hex-encoded UTF-8 path); refusing to use or delete any state file or private directory - check ' + tempfile.gettempdir() + ' for gemini_cover_* and remove it manually' + chr(10))
+        return 6
 
-    def _trusted_rmtree(handle):
+    def _trusted_rmtree(handle, expect_dir=''):
         # Never rmtree a path that merely came from a workspace-writable JSON file. A directory is ours only if it is a
-        # direct child of the system temp dir, carries our prefix, and holds an owner marker whose token matches the
-        # handle. Anything else is reported and left alone.
+        # direct child of the system temp dir, carries our prefix, holds an owner marker whose token matches the
+        # handle AND (when the caller passed --init-dir) is the same normalized directory this run initialized. A valid
+        # handle swapped in from another run therefore never deletes that run's directory; anything else is reported
+        # and left alone.
         try:
             d = handle.get('tmpDir')
             tok = handle.get('token')
@@ -80,6 +96,9 @@ def main():
                 return None
             if not tok:
                 return 'owner token missing in the state file, so the private directory cannot be verified: ' + str(d)
+            if expect_dir:
+                if os.path.normpath(os.path.abspath(str(d))) != os.path.normpath(os.path.abspath(expect_dir)) or os.path.realpath(str(d)) != os.path.realpath(expect_dir):
+                    return 'state handle directory does not match this run\'s initialized directory (handle: ' + str(d) + ', expected: ' + str(expect_dir) + '); refusing to delete either directory'
             d = os.path.realpath(d)
             parent = os.path.realpath(tempfile.gettempdir())
             if os.path.dirname(d) != parent or not os.path.basename(d).startswith('gemini_cover_'):
@@ -109,15 +128,28 @@ def main():
         # instead of a silent success. A MISSING state file with expect_dir given is a residual ONLY while that private
         # directory still exists: after --run's finally block removed both state and private directory there is nothing
         # left to report, so expect_dir not being a directory means "already cleaned" (no phantom residual).
-        if not os.path.exists(state_path):
+        if not os.path.lexists(state_path):
             if expect_dir:
                 if not os.path.isdir(expect_dir):
                     return None, None
                 return None, 'state file is missing after a successful --init; the private directory is preserved and must be removed manually: ' + expect_dir
             return None, None
         try:
-            with open(state_path, encoding='utf-8') as f:
-                handle = json.load(f)
+            lst = os.lstat(state_path)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                return None, 'state file is not a regular file (symlink or special file refused): ' + state_path
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(state_path, flags)
+            try:
+                fst = os.fstat(fd)
+                if (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino) or not stat.S_ISREG(fst.st_mode):
+                    return None, 'state file changed while being read: ' + state_path
+                with os.fdopen(fd, encoding='utf-8') as f:
+                    fd = -1
+                    handle = json.load(f)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         except Exception as e:
             return None, 'state file unreadable (' + str(e) + '); the private directory cannot be located: check ' + tempfile.gettempdir() + ' for gemini_cover_* and remove it manually'
         if not isinstance(handle, dict):
@@ -138,7 +170,7 @@ def main():
             residual.append(problem)
         keep_state = False
         if handle:
-            err = _trusted_rmtree(handle)
+            err = _trusted_rmtree(handle, expect_dir)
             if err:
                 residual.append(err)
                 keep_state = True
@@ -158,10 +190,35 @@ def main():
             return 3
         d = None
         old_dir = ''
-        if os.path.exists(state_path):
+        old_stat = None
+        tmp_state = None
+        if os.path.lexists(state_path):
+            # Never open, truncate or chmod the old state path in place: it may be a symlink, hard link or special file
+            # planted in the workspace. Only a plain regular file with one link may be atomically replaced below.
             try:
-                with open(state_path, encoding='utf-8') as f:
-                    old = json.load(f)
+                old_stat = os.lstat(state_path)
+            except OSError as e:
+                sys.stderr.write('could not inspect the existing state file: ' + str(e) + '\n')
+                return 4
+            if stat.S_ISLNK(old_stat.st_mode) or not stat.S_ISREG(old_stat.st_mode) or (hasattr(stat, 'S_ISCHR') and stat.S_ISCHR(old_stat.st_mode)):
+                sys.stderr.write('refusing to replace a state path that is not a regular file (symlink or special file): ' + state_path + '\n')
+                return 4
+            if old_stat.st_nlink != 1:
+                sys.stderr.write('refusing to replace a state file that has ' + str(old_stat.st_nlink) + ' hard links: ' + state_path + '\n')
+                return 4
+            try:
+                flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                fd = os.open(state_path, flags)
+                try:
+                    fst = os.fstat(fd)
+                    if (fst.st_dev, fst.st_ino) != (old_stat.st_dev, old_stat.st_ino):
+                        raise OSError('state file changed while being inspected')
+                    with os.fdopen(fd, encoding='utf-8') as f:
+                        fd = -1
+                        old = json.load(f)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
                 if isinstance(old, dict):
                     old_dir = str(old.get('tmpDir') or '')
             except Exception:
@@ -171,23 +228,39 @@ def main():
         try:
             d = tempfile.mkdtemp(prefix='gemini_cover_')
             tok = secrets.token_hex(16)
-            # Workspace-writable files are created 0600 (never umask-dependent): the state file carries the owner token.
-            fd = os.open(os.path.join(d, '.owner.json'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            # Private files are created 0600 with O_EXCL (never umask-dependent, never following a link): the state file
+            # carries the owner token.
+            fd = os.open(os.path.join(d, '.owner.json'), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 json.dump({'token': tok, 'pid': os.getpid()}, f)
             path = os.path.join(d, 'cover_b64.txt')
-            fd = os.open(state_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            # Write the workspace state file through an exclusive 0600 temp file in the same directory, then atomically
+            # replace the checked regular file. A post-hoc chmod on the destination path is never used.
+            state_dir = os.path.dirname(os.path.abspath(state_path)) or '.'
+            fd, tmp_state = tempfile.mkstemp(dir=state_dir, prefix='.' + os.path.basename(state_path) + '.', suffix='.tmp')
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 json.dump({'tmpB64': path, 'tmpDir': d, 'token': tok}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.lexists(state_path):
+                cur = os.lstat(state_path)
+                if stat.S_ISLNK(cur.st_mode) or not stat.S_ISREG(cur.st_mode):
+                    raise RuntimeError('the state path changed into a symlink or non-regular file during --init')
+                if old_stat is None or (cur.st_dev, cur.st_ino) != (old_stat.st_dev, old_stat.st_ino) or cur.st_nlink != 1:
+                    raise RuntimeError('the state file was replaced by another file during --init')
+            elif old_stat is not None:
+                raise RuntimeError('the state file disappeared during --init')
+            os.replace(tmp_state, state_path)
+            tmp_state = None
             if old_dir:
                 sys.stderr.write('residual: previous private directory replaced by a new --init: ' + old_dir + '\n')
-            # Tighten a state file left behind by an earlier run (best effort). The runner itself is never chmodded.
-            for p3 in (os.path.join(d, '.owner.json'), state_path):
+        except Exception as e:
+            if tmp_state:
                 try:
-                    os.chmod(p3, 0o600)
+                    os.remove(tmp_state)
                 except OSError:
                     pass
-        except Exception as e:
             left = ''
             if d:
                 try:

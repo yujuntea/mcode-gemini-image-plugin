@@ -374,6 +374,13 @@ def _verify_overwrite_target(target: Path, snapshot) -> None:
         raise ValueError(f"the overwrite target {target} changed into a non-regular file or symlink; refusing to write over it")
     if (cur.st_dev, cur.st_ino) != (dev, ino):
         raise ValueError(f"the overwrite target {target} was replaced by another file after planning; refusing to write over it")
+    # #6: permissions are also part of the verified snapshot. If the file was tightened after planning, restoring the
+    # old (wider) rwx bits would widen it again; refuse the overwrite instead of ever granting more access.
+    cur_mode = stat.S_IMODE(cur.st_mode) & 0o777
+    if cur_mode != _mode:
+        raise ValueError(
+            f"the overwrite target {target} had its permissions changed after planning ({oct(_mode)} -> {oct(cur_mode)}); refusing to write over it"
+        )
 
 
 def safe_save(im: Image.Image, target: Path, fmt: str, expected_owner=None, overwrite_snapshot=_NO_OVERWRITE, **kw) -> None:
