@@ -12,10 +12,11 @@ const prefix = inputs.prefix === undefined ? "cover" : inputs.prefix;
 if (typeof prefix !== "string" || !prefix) return { ok: false, stage: "validate", error: 'inputs.prefix must be a non-empty string when provided (omit it to use the default cover)' };
 const runnerPath = inputs.runnerPath;
 const GEN_ID = inputs.genId;
-const BROWSER = (inputs.browser === undefined || inputs.browser === null || inputs.browser === "") ? "chrome" : inputs.browser;
-if (BROWSER !== "chrome" && BROWSER !== "edge") return { ok: false, stage: "validate", error: 'inputs.browser must be "chrome" or "edge"' };
+const __browserRes = normalizeBrowserParam(inputs.browser);
+if (!__browserRes.ok) return { ok: false, stage: "validate", error: 'inputs.browser must be "chrome" or "edge"' };
+const BROWSER = __browserRes.browser;
 if (typeof outDir !== "string" || !outDir) return { ok: false, stage: "validate", error: "inputs.outDir is required" };
-if (!runnerPath || typeof runnerPath !== "string") return { ok: false, stage: "validate", error: "inputs.runnerPath is required (the absolute path of scripts/stage3_runner.py next to this SKILL.md, derived from the skill Location field — the trusted installed entry point)" };
+if (!runnerPath || typeof runnerPath !== "string" || !/^(?:[A-Za-z]:[\\/]|\/)[\s\S]*[\\/]scripts[\\/]stage3_runner\.py$/.test(runnerPath) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(runnerPath)) return { ok: false, stage: "validate", error: "inputs.runnerPath must be the absolute path of scripts/stage3_runner.py derived by the Stage 3 loader from the verified skill directory (relative paths and other scripts are refused)" };
 if (!GEN_ID || typeof GEN_ID !== "string") return { ok: false, stage: "validate", error: "inputs.genId is required (use the genId this run's Stage 1 returned — a generation or a reference-image edit run)" };
 // #11/#20 binding trust: a candidate prefix must BOTH use the host's own mcode-browser segment form (base segment or
 // _2/_3 collision suffix from McpNameRegistry, never an arbitrary -suffix) AND belong to the OFFICIAL mcode-browser
@@ -28,30 +29,23 @@ if (!__bindRes.ok) return { ...__bindRes, tabId, browser: BROWSER };
 TOOL_PREFIX = __bindRes.prefix;
 if (typeof tools[TOOL_PREFIX + "evaluate"] !== "function") return { ok: false, stage: "tool_binding", error: "the resolved mcode-browser binding " + TOOL_PREFIX + " is missing required tool: evaluate", toolPrefix: TOOL_PREFIX, tabId, browser: BROWSER };
 const mb = (n) => (args) => tools[TOOL_PREFIX + n]({ ...(args || {}), browser: BROWSER });
-const callTool = async (fn) => { try { return { caught: null, value: await fn() }; } catch (e) { return { caught: String((e && e.message) || e), value: undefined }; } };
-// tools.bash may reject (throw) instead of returning isError; capture that so no promise rejection escapes as an uncaught error.
-const callBash = async (args) => { try { return { caught: null, value: await tools.bash(args) }; } catch (e) { return { caught: String((e && e.message) || e), value: undefined }; } };
-// tools.write may also reject (a thrown permission error): capture it the same way so a rejected write always lands in
-// the structured failure + cleanup path instead of escaping as an uncaught exception (#28/#29/#30/#31).
-const callWrite = async (args) => { try { return { caught: null, value: await tools.write(args) }; } catch (e) { return { caught: String((e && e.message) || e), value: undefined }; } };
+// tools.bash / tools.write may reject (throw) instead of returning isError; the shared callTool captures that so no
+// promise rejection escapes as an uncaught error and a rejected write always lands in the structured failure path.
+const callBash = (args) => callTool(() => tools.bash(args));
+const callWrite = (args) => callTool(() => tools.write(args));
 // Never throws: a tool error becomes a structured value so every failure path can return ok:false with context.
 function unwrap(r) {
   if (!r || r.isError) return { __toolError: true, reason: (r && r.error && r.error.message) || String((r && r.output) || "tool error") };
-  let v = (r.data && typeof r.data === "object" && "result" in r.data) ? r.data.result : r.data;
-  if (v === undefined || v === null || (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0)) v = r.output;
-  for (let i = 0; i < 3 && typeof v === "string"; i++) {
-    const t = v.trim();
-    if (t.startsWith("\"") || t.startsWith("{") || t.startsWith("[")) { try { v = JSON.parse(t); continue; } catch (e) {} }
-    break;
-  }
-  return v;
+  return decodeReceiptValue(r).value;
 }
 const metaCall = await callTool(() => mb("evaluate")({ tabId, expression: "JSON.stringify({ hostOk: location.protocol === 'https:' && location.hostname === 'gemini.google.com', origin: location.origin, len: (window.__geminiCoverPng || '').length, genId: window.__geminiCoverGenId || null })", maxChars: 500 }));
 const metaTerm = terminalReceiptOf(metaCall, metaCall.caught ? null : metaCall.value);
-const metaTermFields = metaTerm ? { terminal: true, code: metaTerm.code, needsHuman: metaTerm.needsHuman } : {};
-if (metaCall.caught) return { ok: false, error: "reading page metadata failed", reason: "reading page metadata failed (raw tool text withheld)", ...metaTermFields, tabId, browser: BROWSER };
+if (metaTerm) {
+  return { ok: false, stage: metaTerm.code === "dialog" ? "needs_human" : "terminal", terminal: true, code: metaTerm.code, needsHuman: metaTerm.code === "dialog" || !!metaTerm.needsHuman, error: "reading page metadata failed", reason: "reading page metadata failed (raw tool text withheld)", tabId, browser: BROWSER };
+}
+if (metaCall.caught) return { ok: false, error: "reading page metadata failed", reason: "reading page metadata failed (raw tool text withheld)", tabId, browser: BROWSER };
 const metaRaw = unwrap(metaCall.value);
-if (metaRaw && metaRaw.__toolError) return { ok: false, error: "reading page metadata failed", reason: "reading page metadata failed (raw tool text withheld)", ...metaTermFields, tabId, browser: BROWSER };
+if (metaRaw && metaRaw.__toolError) return { ok: false, error: "reading page metadata failed", reason: "reading page metadata failed (raw tool text withheld)", tabId, browser: BROWSER };
 const metaObj = typeof metaRaw === "string" ? (() => { try { return JSON.parse(metaRaw); } catch (e) { return null; } })() : metaRaw;
 if (!metaObj || metaObj.hostOk !== true) return { ok: false, error: "tab is not on https://gemini.google.com; refusing to read image from non-Gemini page", origin: metaObj && metaObj.origin, tabId, browser: BROWSER };
 const total = Number(metaObj && metaObj.len) || 0;
@@ -66,10 +60,12 @@ for (let off = 0; off < total; off += STEP) {
   // navigation after the metadata check can therefore never leak a non-Gemini page's data.
   const chunkCall = await callTool(() => mb("evaluate")({ tabId, expression: `(() => { if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return JSON.stringify({ e: 'origin' }); const g = window.__geminiCoverGenId || null; if (g !== ${JSON.stringify(GEN_ID)}) return JSON.stringify({ e: 'genid', g }); return JSON.stringify({ s: (window.__geminiCoverPng || '').slice(${off}, ${off + STEP}), g }); })()`, maxChars: 60000 }));
   const chunkTerm = terminalReceiptOf(chunkCall, chunkCall.caught ? null : chunkCall.value);
-  const chunkTermFields = chunkTerm ? { terminal: true, code: chunkTerm.code, needsHuman: chunkTerm.needsHuman } : {};
-  if (chunkCall.caught) return { ok: false, code: "tool_error", error: "reading an image slice failed", offset: off, reason: "reading an image slice failed (raw tool text withheld)", ...chunkTermFields, tabId, browser: BROWSER };
+  if (chunkTerm) {
+    return { ok: false, stage: chunkTerm.code === "dialog" ? "needs_human" : "terminal", terminal: true, code: chunkTerm.code, needsHuman: chunkTerm.code === "dialog" || !!chunkTerm.needsHuman, error: "reading an image slice failed", offset: off, reason: "reading an image slice failed (raw tool text withheld)", tabId, browser: BROWSER };
+  }
+  if (chunkCall.caught) return { ok: false, code: "tool_error", error: "reading an image slice failed", offset: off, reason: "reading an image slice failed (raw tool text withheld)", tabId, browser: BROWSER };
   const chunkRaw = unwrap(chunkCall.value);
-  if (chunkRaw && chunkRaw.__toolError) return { ok: false, code: "tool_error", error: "reading an image slice failed", offset: off, reason: "reading an image slice failed (raw tool text withheld)", ...chunkTermFields, tabId, browser: BROWSER };
+  if (chunkRaw && chunkRaw.__toolError) return { ok: false, code: "tool_error", error: "reading an image slice failed", offset: off, reason: "reading an image slice failed (raw tool text withheld)", tabId, browser: BROWSER };
   const chunkObj = typeof chunkRaw === "string" ? (() => { try { return JSON.parse(chunkRaw); } catch (e) { return null; } })() : chunkRaw;
   if (chunkObj && chunkObj.e === "origin") return { ok: false, code: "origin", error: "tab left https://gemini.google.com while reading an image slice; refusing to read a non-Gemini page", offset: off, tabId, browser: BROWSER };
   if (chunkObj && chunkObj.e === "genid") return { ok: false, code: "genid", error: "genId changed while reading slices", offset: off, expectedGenId: GEN_ID, actualGenId: chunkObj.g || null, tabId, browser: BROWSER };
@@ -130,6 +126,13 @@ const interpreterStarted = (r) => !!(r && !r.isError && r.data && typeof r.data.
 // directory and state file (even when its receipt lacks a numeric exit code or exits non-zero after starting), so the
 // interpreter is remembered for a BOUND cleanup; cleanup() itself refuses any --cleanup without this run's --init-dir.
 const interpreterMayHaveRun = (r) => !!(r && !r.isError && !launchFailed(r));
+// A bash tool that moved a long-running command to the background reports status "background" with a taskId instead of
+// an exit code: never treat that as a failure, and never run cleanup concurrently with the still-running runner.
+const backgroundReceipt = (r) => {
+  const d = r && r.data && typeof r.data === "object" ? r.data : null;
+  if (!d || d.status !== "background") return null;
+  return { taskId: d.taskId === undefined || d.taskId === null ? null : String(d.taskId) };
+};
 // UTF-8 hex of the init tmpDir: passed as a plain ASCII argv token (no quotes, no shell syntax) so --run/--cleanup can
 // tell "never initialized" (no hint) from "initialized but the state file was lost" (hint present).
 const utf8Hex = (str) => {
@@ -164,6 +167,10 @@ let fallbackProbeDetail = "";
 const initCall = await callBash({ command: py + " -I " + RUNNER_CMD + " --init " + shQuote(STATE_REL) });
 let init = initCall.caught ? { isError: true, output: initCall.caught } : initCall.value;
 let initToolCaught = !!initCall.caught;
+// A background --init receipt is checked BEFORE any failure/fallback classification: the runner is still running in the
+// background, so it must neither be treated as failed nor trigger a second concurrent --init with another interpreter.
+const initBgEarly = backgroundReceipt(init);
+if (initBgEarly) return { ok: false, pending: true, stage: "runner_pending", taskId: initBgEarly.taskId, stateFile: STATE_REL, error: "the Stage 3 runner --init is still running in the background; wait for it to finish (read the background task output) and re-verify before retrying — nothing was decoded or treated as failed", interpreter: py, tabId, browser: BROWSER };
 initRuns.push({ py, r: init });
 if (interpreterMayHaveRun(init)) cleanupInterpreters.push(py);
 let initDenied = !!(initCall.caught || (init && init.isError));
@@ -191,15 +198,40 @@ if (initFailed) {
       const initCall2 = await callBash({ command: py + " -I " + RUNNER_CMD + " --init " + shQuote(STATE_REL) });
       init = initCall2.caught ? { isError: true, output: initCall2.caught } : initCall2.value;
       initToolCaught = !!initCall2.caught;
+      const initBg2 = backgroundReceipt(init);
+      if (initBg2) {
+        // Report any residual already printed by the earlier interpreter attempt without running --cleanup: a concurrent
+        // cleanup would race the still-running background --init on the same state path (the risk the early background
+        // check exists to avoid). Residuals only, never a cleanup attempt.
+        for (const attempt of initRuns) { const t = residualText(String((attempt.r && attempt.r.output) || "")); if (t) residuals.push(t); }
+        const bg2Parts = residuals.filter((v, i, a) => a.indexOf(v) === i);
+        return { ok: false, pending: true, stage: "runner_pending", taskId: initBg2.taskId, stateFile: STATE_REL, error: "the Stage 3 runner --init is still running in the background; wait for it to finish (read the background task output) and re-verify before retrying — nothing was decoded or treated as failed", ...(bg2Parts.length ? { cleanupFailed: true, cleanupError: bg2Parts.join("; ").slice(0, 600) } : {}), interpreter: py, tabId, browser: BROWSER };
+      }
       initRuns.push({ py, r: init });
       if (interpreterMayHaveRun(init)) cleanupInterpreters.push(py);
       initDenied = !!(initCall2.caught || (init && init.isError));
     }
   }
 }
-const initLine = String((init && init.output) || "").split("\n").filter((l) => l.trim().startsWith("{")).pop() || "{}";
-let initObj = null;
-try { initObj = JSON.parse(initLine); } catch (e) { initObj = null; }
+// Extract the first balanced JSON object of a line, so a clean receipt followed by a glued "residual: ..." diagnostic
+// still decodes (and the residual is reported separately through cleanupNote).
+const parseReceiptObj = (text) => {
+  const lines = String(text || "").split(String.fromCharCode(10));
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i].trim();
+    if (!t.startsWith("{")) continue;
+    let depth = 0;
+    let end = -1;
+    for (let k = 0; k < t.length; k++) {
+      if (t.charAt(k) === "{") depth += 1;
+      else if (t.charAt(k) === "}") { depth -= 1; if (depth === 0) { end = k; break; } }
+    }
+    if (end <= 0) continue;
+    try { const v = JSON.parse(t.slice(0, end + 1)); if (v && typeof v === "object" && !Array.isArray(v)) return v; } catch (e) {}
+  }
+  return null;
+};
+let initObj = parseReceiptObj(String((init && init.output) || ""));
 // A final init receipt is only trusted when the call did not throw, was not a tool error, returned numeric exit 0, and
 // carried a complete ok:true JSON payload with both path fields. Anything else must only clean up and report failure.
 const initObjOk = !!(initObj && initObj.ok === true && typeof initObj.tmpB64 === "string" && initObj.tmpB64 && typeof initObj.tmpDir === "string" && initObj.tmpDir);
@@ -222,7 +254,10 @@ const cleanup = async () => {
   // #7: without this run's directory credential (--init-dir) never run an UNBOUND cleanup against whichever state path
   // happens to exist in the workspace (it may be an old state file, a symlink or another run's data). Residue printed by
   // the failed --init itself is still reported through the cleanup note; cleanup cannot be proven necessary without a handle.
-  if (!expectArg) { lastCleanupError = null; return true; }
+  if (!expectArg) {
+    lastCleanupError = "cleanup could not run: the --init receipt lacked the private directory handle; check the workspace state file " + STATE_REL + " and the temp directory for gemini_cover_* and remove them manually";
+    return false;
+  }
   const cfgArg = cfgPath ? shQuote(cfgPath) + " " : "";
   for (const c of cleanupInterpreters) {
     try {
@@ -271,16 +306,14 @@ if (wrCfgCall.caught || (wrCfgCall.value && wrCfgCall.value.isError)) {
 }
 const runCall = await callBash({ command: py + " -I " + RUNNER_CMD + " --run " + shQuote(cfgPath) + " " + shQuote(STATE_REL) + expectArg });
 const run = runCall.caught ? { isError: true, output: runCall.caught } : runCall.value;
+const runBg = backgroundReceipt(run);
+if (runBg) return { ok: false, pending: true, stage: "runner_pending", taskId: runBg.taskId, stateFile: STATE_REL, configPath: cfgPath, error: "the Stage 3 decode runner is still running in the background; wait for that task to finish (its finally block cleans the temp directory) before deciding anything — cleanup was not run concurrently and the run is NOT treated as failed", interpreter: py, toolPrefix: TOOL_PREFIX, tabId, browser: BROWSER };
 if (!run || run.isError) {
   await cleanup();
   return { ok: false, error: "the decode runner could not be started", detail: "the decode runner could not be started (raw tool text withheld)", ...cleanupNote(), interpreter: py, tabId, browser: BROWSER };
 }
 const out = (run && run.output) || "";
-const jsonLines = out.split(String.fromCharCode(10)).filter((l) => l.trim().startsWith("{"));
-let parsed = null;
-for (let i = jsonLines.length - 1; i >= 0 && parsed === null; i--) {
-  try { const v = JSON.parse(jsonLines[i]); if (v && typeof v === "object" && !Array.isArray(v)) parsed = v; } catch (e) {}
-}
+let parsed = parseReceiptObj(out);
 if (parsed === null) parsed = { ok: false, error: "the decode runner returned no JSON receipt", raw: String(out).slice(0, 500) };
 const runOk = !!(parsed.ok === true && run.data?.exitCode === 0);
 // Belt and braces: the runner removes the state file, config and private directory in its own finally block, but if it was killed before that ran, clean up here.

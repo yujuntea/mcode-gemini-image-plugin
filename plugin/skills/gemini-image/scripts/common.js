@@ -112,23 +112,65 @@ const resolveBrowserBinding = async (requested) => {
   return { ok: true, prefix: arr[0] };
 };
 
-// Terminal receipt classifier shared by every Stage 1 browser/tool step: a tool-layer refusal (thrown call or isError
-// receipt) whose internal text names a closed tab, a refused/declined action or a human handoff stops the run without
-// any further page operation. The raw tool text is never echoed back.
+// Shared DOM selectors + model-reply-root helpers used by Stage 1 and Stage 2 (same implementation injected into both
+// page expressions). Stable roots exclude the bare generated wrapper; response selectors include it for ancestor checks.
+const RESP_SEL = 'message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"], [class*="generated"]';
+const STABLE_RESP_SEL = 'message-content, [data-message-author-role="model"], [class*="model-response"], [class*="response-container"]';
+const PICK_EDITOR_JS = "(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const all = [...document.querySelectorAll('[contenteditable=\"true\"],[role=\"textbox\"]')].filter(vis); const aria = (e) => (e.getAttribute ? (e.getAttribute('aria-label') || '') : ''); return all.find(e => /为 Gemini 输入提示|Enter a prompt for Gemini/i.test(aria(e))) || null; })()";
+const AREA_SEL_JS = 'form, [role="form"], [class*="composer"], [class*="input-area"], [class*="text-input-field"], [class*="inputbox"], [class*="input-container"]';
+const REPLY_ROOT_HELPERS_JS = `
+      const stableOf = (el) => { let p = el && el.parentElement, root = null; while (p) { if (typeof p.matches === "function" && p.matches(${JSON.stringify(STABLE_RESP_SEL)})) root = p; p = p.parentElement; } return root; };
+      const respChainOf = (el) => { const out = []; let p = el && el.parentElement; while (p) { if (typeof p.matches === "function" && p.matches(${JSON.stringify(RESP_SEL)})) out.push(p); p = p.parentElement; } return out; };
+      const outermostRoots = (els) => els.filter((el) => !els.some((o) => o !== el && typeof o.contains === "function" && o.contains(el)));
+`;
+// Shared browser parameter validation for all three stages: only "chrome" / "edge"; omitted means "chrome".
+const normalizeBrowserParam = (value) => {
+  if (value === undefined || value === null || value === "") return { ok: true, browser: "chrome" };
+  if (value === "chrome" || value === "edge") return { ok: true, browser: value };
+  return { ok: false, browser: null };
+};
+// Shared tool-call capture + receipt decoding for all three stages (each stage keeps its own error shape): a thrown tool
+// error is captured so a click that may already have happened always becomes a structured result, never an uncaught throw.
+const callTool = async (fn) => { try { return { caught: null, value: await fn() }; } catch (e) { return { caught: String((e && e.message) || e), value: undefined }; } };
+const decodeReceiptValue = (r) => {
+  if (!r || r.isError) return { ok: false, value: undefined };
+  let v = (r.data && typeof r.data === "object" && "result" in r.data) ? r.data.result : r.data;
+  if (v === undefined || v === null || (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0)) v = r.output;
+  for (let i = 0; i < 3 && typeof v === "string"; i++) {
+    const t = v.trim();
+    if (t.startsWith("\"") || t.startsWith("{") || t.startsWith("[")) { try { v = JSON.parse(t); continue; } catch (e) {} }
+    break;
+  }
+  return { ok: true, value: v };
+};
+// Terminal receipt classifier shared by every stage: a tool-layer refusal (thrown call or isError receipt) whose internal
+// text names a closed tab, a refused/declined action or a human handoff stops the run without any further page operation.
+// A native JS dialog is terminal even when the tool call itself returned successfully, so it is checked before parsing
+// any ordinary result. The official mcode-browser notice starts with "⚠️ JS_DIALOG (...)" (U+26A0 U+FE0F + space), while
+// older harnesses used a plain line-start "JS_DIALOG:"; both forms are accepted. The raw tool text is never echoed back.
 const TERMINAL_RECEIPT_RULES = [
   { code: "tab_missing", re: /Tab\s+\d+\s+no longer exists|no tab with id|Tab not found|Unknown tab|(?<![A-Za-z])target closed|Session closed|No target with given id|web page closed|page has been closed|No such tab/i },
   { code: "retry_refused", re: /Do not retry the same call|without retrying|Do NOT call need_human|do not keep polling|user declined browser action|Timed out waiting for user approval|belongs to another conversation|not a MiniMax Code group|does not allow extensions to automate|cannot be controlled|can not be controlled|not allowed to control|cannot access this page|Cannot access (?:a )?(?:chrome|edge)|permission denied|tool (?:call )?(?:refused|denied)|refused by (?:the )?user|user (?:declined|denied|refused)|access denied|is not allowed|refused|declined|permission/i },
   { code: "needs_human", re: /NEEDS_HUMAN|need_human|human handoff|ask the user to do this step by hand|install_extension|enable_extension|install_chrome|install_edge|custom_user_data_dir|not connected|ENOENT|还没连上/i },
 ];
+const JS_DIALOG_RE = /(?:^|\r?\n)\s*(?:\u26A0\uFE0F\s+)?JS_DIALOG\b/;
+const receiptTextOf = (call, r) => {
+  const texts = [];
+  if (call && call.caught !== null && call.caught !== undefined) texts.push(String(call.caught));
+  if (r) {
+    if (r.output) texts.push(String(r.output));
+    if (r.error && r.error.message) texts.push(String(r.error.message));
+    if (r.error && r.error.code) texts.push(String(r.error.code));
+  }
+  return texts.join("\n");
+};
 const terminalReceiptOf = (call, r) => {
+  const $text = receiptTextOf(call, r);
+  if (JS_DIALOG_RE.test($text)) return { code: "dialog", needsHuman: true };
   const caught = !!(call && call.caught !== null && call.caught !== undefined);
   const isErr = !!(r && r.isError);
   if (!caught && !isErr) return null;
-  const texts = [];
-  if (caught) texts.push(String(call.caught));
-  if (r) { texts.push(String(r.output || "")); if (r.error && r.error.message) texts.push(String(r.error.message)); }
-  const s = texts.join("\n");
-  const hit = TERMINAL_RECEIPT_RULES.find((t) => t.re.test(s));
+  const hit = TERMINAL_RECEIPT_RULES.find((t) => t.re.test($text));
   return hit ? { code: hit.code, needsHuman: hit.code === "needs_human" } : null;
 };
 const terminalData = (o, hit, fallbackCode) => ({ ok: false, stage: "terminal", code: (hit && hit.code) || fallbackCode || "tool_error", needsHuman: !!(hit && hit.needsHuman), error: "a browser tool call was refused or returned a terminal error; stopping without any further page operation and without writing a prompt or saving a new baseline (raw tool text withheld)", ...o });

@@ -83,6 +83,40 @@ def main():
         sys.stderr.write('residual: invalid --init-dir argument (expected a non-empty hex-encoded UTF-8 path); refusing to use or delete any state file or private directory - check ' + tempfile.gettempdir() + ' for gemini_cover_* and remove it manually' + chr(10))
         return 6
 
+    def _cfg_in_private(cand, expect=''):
+        # The config file is only usable/removable when it is the fixed name run_config.json inside a verified private
+        # gemini_cover_* temp directory (this run's --init-dir when given) holding the owner marker, and is itself a
+        # regular single-link file. Anything else is preserved untouched and reported.
+        try:
+            if not cand or os.path.basename(cand) != 'run_config.json':
+                return ''
+            parent = os.path.dirname(os.path.abspath(cand))
+            if not os.path.isdir(parent):
+                return ''
+            real_parent = os.path.realpath(parent)
+            tmp_root = os.path.realpath(tempfile.gettempdir())
+            if os.path.dirname(real_parent) != tmp_root or not os.path.basename(real_parent).startswith('gemini_cover_'):
+                return ''
+            if expect and real_parent != os.path.realpath(expect):
+                return ''
+            marker = os.path.join(real_parent, '.owner.json')
+            if not os.path.isfile(marker):
+                return ''
+            try:
+                with open(marker, encoding='utf-8') as f:
+                    own = json.load(f)
+                if not isinstance(own, dict) or not own.get('token'):
+                    return ''
+            except Exception:
+                return ''
+            full = os.path.join(real_parent, 'run_config.json')
+            lst = os.lstat(full)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+                return ''
+            return full
+        except Exception:
+            return ''
+
     def _trusted_rmtree(handle, expect_dir=''):
         # Never rmtree a path that merely came from a workspace-writable JSON file. A directory is ours only if it is a
         # direct child of the system temp dir, carries our prefix, holds an owner marker whose token matches the
@@ -178,7 +212,13 @@ def main():
             # The state path could not be verified as this run's plain regular file (symlink, special file,
             # unreadable/invalid JSON, wrong directory binding): never delete an unverified workspace path.
             keep_state = True
-        cfg_files = (cfg_path,) if cfg_path else ()
+        cfg_files = ()
+        if cfg_path and os.path.lexists(cfg_path):
+            safe_cfg = _cfg_in_private(cfg_path, expect_dir)
+            if safe_cfg and (not expect_dir or os.path.realpath(os.path.dirname(safe_cfg)) == os.path.realpath(expect_dir)):
+                cfg_files = (safe_cfg,)
+            else:
+                residual.append('config path is not a verified run_config.json inside this run\'s private directory; preserved for manual inspection: ' + str(cfg_path))
         if keep_state:
             residual.extend(_remove_workspace_files(cfg_files))
         else:
@@ -310,27 +350,52 @@ def main():
         sys.stderr.write('usage: --init <statePath> | --run <cfgPath> <statePath> | --cleanup <cfgPath> <statePath> [--init-dir=<hex>]\n')
         return 2
 
-    # The host wrote the config with the umask: tighten it before anything is read (best effort). The runner itself
-    # is not modified.
+    # The runner itself is not modified. Before reading or changing permissions, the config must be the fixed-name
+    # regular file inside this run's private directory (verified through --init-dir), opened without following links.
+    if not expect_dir:
+        sys.stderr.write('runner --run refused: --init-dir of this run\'s private directory is required to verify the config file' + chr(10))
+        return 5
+    cfg_ok = _cfg_in_private(cfg_path, expect_dir)
+    if not cfg_ok:
+        sys.stderr.write('runner --run refused an unverified config path (expected run_config.json inside this run\'s private directory; the path was preserved): ' + str(cfg_path) + chr(10))
+        return 5
     try:
-        os.chmod(cfg_path, 0o600)
-    except OSError:
-        pass
-    try:
-        with open(cfg_path, encoding='utf-8') as f:
-            cfg = json.load(f)
+        lst = os.lstat(cfg_ok)
+        fd = os.open(cfg_ok, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino) or not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+                raise RuntimeError('config file changed or is not a regular single-link file')
+            try:
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, encoding='utf-8') as f:
+                fd = -1
+                cfg = json.load(f)
+        finally:
+            if fd >= 0:
+                os.close(fd)
         bootstrap = "import runpy, sys, site, os; us = site.getusersitepackages(); us and os.path.isdir(us) and us not in sys.path and sys.path.append(us); a = sys.argv[1:]; sys.argv = a; runpy.run_path(a[0], run_name='__main__')"
         # cover_tools.py is resolved relative to THIS trusted script, never from the config.
         argv = [sys.executable, '-I', '-c', bootstrap, cover_tools, '--b64=' + cfg['tmpB64'], '--out-dir=' + cfg['outDir'], '--mode=' + cfg['mode'], '--prefix=' + cfg['prefix']]
         if cfg.get('overwrite'):
             argv.append('--overwrite')
-        p = subprocess.run(argv, capture_output=True)
+        # Bounded decode: the timeout is well below the outer run_code budget; on timeout the child is killed and reaped
+        # by subprocess.run before the finally block cleans the private directory.
+        try:
+            p = subprocess.run(argv, capture_output=True, timeout=240)
+        except subprocess.TimeoutExpired:
+            sys.stdout.write(json.dumps({'ok': False, 'error': 'decode timed out after 240s'}) + chr(10))
+            sys.stdout.flush()
+            return 7
         sys.stdout.buffer.write(p.stdout)
         sys.stderr.buffer.write(p.stderr)
         sys.stdout.buffer.flush()
         return p.returncode
     except Exception as e:
-        sys.stderr.write('runner --run failed before the decode started: ' + str(e) + '\n')
+        sys.stderr.write('runner --run failed before the decode started: ' + str(e) + chr(10))
         return 5
     finally:
         for r in _cleanup_run_state():
