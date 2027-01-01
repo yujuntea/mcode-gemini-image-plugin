@@ -174,6 +174,10 @@ def main():
             if err:
                 residual.append(err)
                 keep_state = True
+        elif problem or os.path.lexists(state_path):
+            # The state path could not be verified as this run's plain regular file (symlink, special file,
+            # unreadable/invalid JSON, wrong directory binding): never delete an unverified workspace path.
+            keep_state = True
         cfg_files = (cfg_path,) if cfg_path else ()
         if keep_state:
             residual.extend(_remove_workspace_files(cfg_files))
@@ -238,11 +242,28 @@ def main():
             # replace the checked regular file. A post-hoc chmod on the destination path is never used.
             state_dir = os.path.dirname(os.path.abspath(state_path)) or '.'
             fd, tmp_state = tempfile.mkstemp(dir=state_dir, prefix='.' + os.path.basename(state_path) + '.', suffix='.tmp')
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump({'tmpB64': path, 'tmpDir': d, 'token': tok}, f)
-                f.flush()
-                os.fsync(f.fileno())
+            try:
+                # POSIX: set the private mode on the open descriptor. Windows: os.fchmod does not exist; mkstemp
+                # already creates the file inside the current user's temp directory, so skip fchmod (best-effort chmod).
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(fd, 0o600)
+                else:
+                    try:
+                        os.chmod(tmp_state, 0o600)
+                    except OSError:
+                        pass
+                f = os.fdopen(fd, 'w', encoding='utf-8')
+                fd = -1
+                with f:
+                    json.dump({'tmpB64': path, 'tmpDir': d, 'token': tok}, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             if os.path.lexists(state_path):
                 cur = os.lstat(state_path)
                 if stat.S_ISLNK(cur.st_mode) or not stat.S_ISREG(cur.st_mode):

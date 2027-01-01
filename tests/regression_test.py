@@ -9,7 +9,9 @@ tab_open/goto/locate/type/snapshot/attach_files are mocked, timers sleep simulat
 Node harness timeouts are 120s.
 
 Checks:
-1. All 3 JS blocks in sibling SKILL.md pass `node --check` (the local-edit flow is merged into the Stage 1 block).
+1. The SKILL.md loader blocks are short (no stage body transcribed) and, executed with tools.read against the
+   real installed scripts, load scripts/common.js + scripts/stage1..3.js and run them; every stage source passes
+   `node --check` inside its async function wrapper (the local-edit flow is merged into the Stage 1 script).
 2. Stage 3 JS template is cross-platform: it never builds a shell command line from data. It runs the
    trusted installed scripts/stage3_runner.py in place (never copied into or deleted from the workspace),
    keeps only a short-lived 0600 state file in the workspace root and writes a data-only JSON config
@@ -56,7 +58,7 @@ Checks:
    `Send  message` snapshot line; workbenchUrl must reject whitespace; the privacy skip clause
    must cover both the `read` and the temporary-upload paths.
 
-Usage: python3 skills/gemini-image/scripts/regression_test.py
+Usage: python3 tests/regression_test.py   (from a clone of the upstream repository; this suite is NOT shipped in the plugin package)
 Exit code 0 and prints PASS summary on success; non-zero on failure.
 """
 from __future__ import annotations
@@ -237,6 +239,23 @@ const tools = {
       return { isError: false, output: 'Pillow is required by this runner: simulated first failure' + String.fromCharCode(10) + 'residual: private directory left behind after a failed --init: /tmp/gemini_cover_first_probe' + String.fromCharCode(10), data: { exitCode: 3 } };
     }
     try {
+      if (cmdMode(command) === 'init' && process.env.REG_INIT_UNSAFE_STATE) {
+        const mm = String(command).match(/ --init "([^"]+)"/);
+        if (mm) {
+          const sp = process.cwd() + '/' + mm[1];
+          let has = false;
+          try { fs.lstatSync(sp); has = true; } catch (e) {}
+          if (!has) {
+            if (process.env.REG_INIT_UNSAFE_STATE === 'symlink') {
+              const victim = process.cwd() + '/.old_victim.json';
+              if (!fs.existsSync(victim)) fs.writeFileSync(victim, '{"tmpDir":"OLD_VICTIM","token":"oldtok"}');
+              fs.symlinkSync(victim, sp);
+            } else if (process.env.REG_INIT_UNSAFE_STATE === 'dir') {
+              fs.mkdirSync(sp);
+            }
+          }
+        }
+      }
       const cp = require('child_process');
       const sp = cp.spawnSync('/bin/bash', ['-c', command], { encoding: 'utf8' });
       if (sp.status !== 0) {
@@ -273,6 +292,11 @@ const tools = {
     if (!isMeta && !isSlice) return { isError: true, output: 'STAGE3_UNEXPECTED_EXPR: ' + ex.slice(0, 120) };
     if (isMeta && process.env.REG_FAIL_META === '1') return { isError: true, output: 'meta failed https://gemini.google.com/app/private?token=SECRET_QUERY#SECRET_FRAGMENT Title: PRIVATE_TITLE' };
     if (isMeta && process.env.REG_META_THROW === '1') throw new Error('SECRET_META_THROW raw bridge error');
+    if (isMeta && process.env.REG_META_DECLINED === '1') return { isError: true, output: 'The user declined browser action. (raw detail)' };
+    if (isMeta && process.env.REG_META_NEEDS_HUMAN === '1') return { isError: true, output: 'NEEDS_HUMAN: browser extension is not installed' };
+    if (isMeta && process.env.REG_META_THROW_DECLINED === '1') throw new Error('Do not retry the same call: browser tool refused');
+    if (isSlice && process.env.REG_CHUNK_DECLINED === '1' && sliceCalls === 0) { sliceCalls += 1; return { isError: true, output: 'Do not retry the same call (raw slice detail)' }; }
+    if (isSlice && process.env.REG_CHUNK_THROW_DECLINED === '1' && sliceCalls === 0) { sliceCalls += 1; throw new Error('The user declined browser action.'); }
     if (isSlice && process.env.REG_CHUNK_THROW === '1' && sliceCalls === 0) { sliceCalls += 1; throw new Error('SECRET_CHUNK_THROW raw bridge error'); }
     if (isSlice && process.env.REG_FAIL_CHUNK_SECRET === '1' && sliceCalls === 0) { sliceCalls += 1; return { isError: true, output: 'slice failed https://gemini.google.com/app/private?token=SECRET_QUERY#SECRET_FRAGMENT Title: PRIVATE_TITLE' }; }
     if (isSlice) {
@@ -330,7 +354,17 @@ function makeTools(opts = {}) {
   // the type-branch saveBaseline, otherwise Stage 2 would accept an image lazy-loaded into that old reply.
   const replyNodesByTab = {};
   const rec = (op, tabId, extra) => { state.calls.push({ op, tabId: tabId != null ? tabId : null, ...(extra || {}) }); };
-  const mkReplyNode = () => ({ matches: (sel) => /message-content|model-response|response-container|generated/.test(sel), parentElement: null });
+  const mkReplyNode = (parent) => {
+    const attrs = {};
+    return {
+      attrs,
+      matches: (sel) => /message-content|model-response|response-container|generated/.test(String(sel || '')),
+      parentElement: parent || null,
+      getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      removeAttribute: (k) => { delete attrs[k]; },
+    };
+  };
 
   function getDomForTab(tabId, locObj) {
     if (!editorsByTab[tabId]) editorsByTab[tabId] = mkEd(opts.initialDraft || '');
@@ -465,6 +499,17 @@ function makeTools(opts = {}) {
         else if (!opts.directClickDoesNothing) setEditorText(editor, '');
         if (opts.directClickRemovesEditor) editor.__removed = true;
         if (opts.directClickAddsNewReplyImg) imgs.push({ isConnected: true, src: 'blob:new-reply-' + tabId, alt: '', naturalWidth: 1344, parentElement: mkReplyNode() });
+        if (opts.directClickAddsNestedReply) {
+          const outer = mkReplyNode();
+          const inner = mkReplyNode(outer);
+          inner.parentElement = outer;
+          const nimg = { isConnected: true, src: 'blob:nested-reply-' + tabId, alt: '', naturalWidth: 1344, parentElement: inner, getBoundingClientRect: () => ({ width: 300, height: 200 }) };
+          state.__nestedNodes = [outer, inner];
+          state.__nestedList = opts.directClickAddsNestedReplyDelayed ? [outer] : [outer, inner];
+          state.__nestedInner = inner;
+          state.__nestedImg = nimg;
+          if (!opts.directClickAddsNestedReplyDelayed) imgs.push(nimg);
+        }
         if (opts.directClickAddsOldReplyImg) { const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode()); imgs.push({ isConnected: true, src: 'blob:old-reply-' + tabId, alt: '', naturalWidth: 1344, parentElement: rn }); }
         if (opts.directClickAddsUnrelatedImg) imgs.push({ isConnected: true, src: 'blob:unrelated-' + tabId, alt: '', naturalWidth: 1344, parentElement: null });
       },
@@ -485,7 +530,17 @@ function makeTools(opts = {}) {
       editor, imgs,
       fakeDoc: {
         querySelectorAll: (sel) => {
-          if (sel.indexOf('message-content') === 0) { const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode()); return [rn]; }
+          if (sel.indexOf('message-content') === 0) {
+            if (opts.directClickAddsNestedReply && state.__nestedList) {
+              if (opts.directClickAddsNestedReplyDelayed && state.__nestedList.length === 1) {
+                state.__nestedChecks = (state.__nestedChecks || 0) + 1;
+                if (state.__nestedChecks >= 2) { state.__nestedList.push(state.__nestedInner); imgs.push(state.__nestedImg); }
+              }
+              return state.__nestedList;
+            }
+            const rn = replyNodesByTab[tabId] || (replyNodesByTab[tabId] = mkReplyNode());
+            return [rn];
+          }
           if (sel === 'img') return imgs;
           if (sel === 'input[type=file]') return opts.draftAreaMissing ? [] : (opts.draftFileInputHasPdf ? [fakeUploadInput, pdfUploadInput] : [fakeUploadInput]);
           if (String(sel).indexOf('data-test-id*="attachment"') !== -1) return [...(opts.draftAreaAttachButton ? [attachButtonEl] : []), ...(opts.draftAreaClickableCard ? [clickableDocCard] : []), ...(opts.draftAreaOpOnly ? [opControlOnly] : []), ...(opts.draftAreaVerbAriaCard ? [verbAriaCard] : []), ...(opts.draftAreaSubtreeVerbCard ? [subtreeVerbCard] : []), ...(opts.draftAreaNestedCard ? [nestedRemoveCard, nestedRemoveBtn] : []), ...(opts.draftAreaNonWhitelistOpOnly ? [glyphOpOnly, enGlyphOpOnly, sizeOpOnly, versionOpOnly, egOpOnly] : []), ...(opts.draftAreaSingleExtCard ? [r1SingleExtCard] : []), ...(opts.draftAreaDigitExtCard ? [r1DigitExtCard] : []), ...(opts.draftAreaGlyphOpOnly ? [glyphOnlyOp, glyphLeadOp] : []), ...(opts.draftAreaUpperSingleExtCard ? [r1UpperSingleExtCard] : []), ...(opts.draftAreaUpperDigitExtCard ? [r1UpperDigitExtCard] : [])];
@@ -538,6 +593,11 @@ function makeTools(opts = {}) {
       rec('group_status', null, { browser: a.browser, task: a.task, autoCreate: a.autoCreate });
       gsCallSeq += 1;
       await sleepNode(4);
+      if (gsCallSeq > 1 && opts.groupStatusSecondRefused) return { isError: true, output: opts.groupStatusSecondRefusedOutput || 'The user declined the group_status command.' };
+      if (opts.groupStatusStructured) {
+        const tids = [901, 902].concat(openedIds);
+        return { isError: false, output: 'Generic browser group summary with changed wording and no header block.', data: { result: { groupId: 611, tabs: tids.map((t) => ({ tabId: t, url: 'https://gemini.google.com/image' })) } } };
+      }
       if (opts.groupStatusThrows) throw new Error(opts.groupStatusThrowsMsg || 'SECRET_GROUP_THROW raw bridge error');
       if (opts.groupStatusFails) {
         return { isError: true, output: opts.groupStatusNeedsHuman
@@ -657,7 +717,7 @@ function makeTools(opts = {}) {
       const kind = isSleep ? 'sleep' : (isWrite ? 'write' : (isPrepare ? 'prepare' : (isSend ? 'send' : (isVerify ? 'verify' : (isRecheck ? 'recheck' : (isPost ? 'post' : (isBaselineSave ? 'baseline' : 'other')))))));
       state.evaluatedKinds.push(kind);
       rec('evaluate', a.tabId, { kind, browser: a.browser });
-      if (isSleep && opts.sleepRefused) return { isError: true, output: opts.sleepRefused };
+      if (isSleep && opts.sleepRefused) return { isError: true, output: opts.sleepRefused, ...(opts.sleepRefusedError ? { error: { message: opts.sleepRefusedError } } : {}) };
       if (isSleep && opts.sleepRefusedThrows) throw new Error(opts.sleepRefusedThrows);
       if (isSleep) return { isError: false, output: 'true' };
       if (isDraftCheck && opts.draftCheckFails) return { isError: true, output: 'simulated draft check failure' };
@@ -727,7 +787,10 @@ async function s(fnOpts, runInputs) {
   const { tools, state, editorsByTab, decoysByTab } = makeTools(fnOpts);
   const r = await runner(runInputs, tools);
   const tid = r && r.tabId;
-  return { r, state, editorText: editorsByTab[tid] ? editorsByTab[tid].innerText : null, decoyText: decoysByTab[tid] ? decoysByTab[tid].innerText : null };
+  let nestedStamps = null;
+  if (state && Array.isArray(state.__nestedNodes)) nestedStamps = state.__nestedNodes.map((n) => (n && n.getAttribute ? n.getAttribute('data-gemini-gen-token') : null));
+  delete state.__nestedNodes; delete state.__nestedList; delete state.__nestedInner; delete state.__nestedImg;
+  return { r, state, nestedStamps, editorText: editorsByTab[tid] ? editorsByTab[tid].innerText : null, decoyText: decoysByTab[tid] ? decoysByTab[tid].innerText : null };
 }
 const CONF = { sendConfirmed: true, serialGroupConfirmed: true };
 (async () => {
@@ -840,6 +903,14 @@ const CONF = { sendConfirmed: true, serialGroupConfirmed: true };
   out.evalThrowsOnWrite = await s({ evalThrowsOnWrite: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.evalThrowsOnSend = await s({ evalThrowsOnSend: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.directGenerating = await s({ stopButtonPresent: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.explicitReuseBusy = await s({ stopButtonPresent: true }, { prompt: 'PROMPT_BUSY_REUSE', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.secondGroupStatusRefused = await s({ multiGroupNonFirst: true, groupStatusSecondRefused: true }, { prompt: 'PROMPT_GS2_REFUSED', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.structuredGroupAuto = await s({ groupStatusStructured: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.structuredGroupExplicit = await s({ groupStatusStructured: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state }));
+  out.nestedReplyStamp = await s({ directClickDoesNothing: true, directClickAddsNestedReply: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, nestedStamps: x.nestedStamps }));
+  out.nestedReplyStampDelayed = await s({ directClickDoesNothing: true, directClickAddsNestedReply: true, directClickAddsNestedReplyDelayed: true }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, nestedStamps: x.nestedStamps }));
+  out.terminalPermissionDenied = await s({ sleepRefused: 'Permission denied: browser cannot control this page' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
+  out.terminalBothFields = await s({ sleepRefused: 'ECONNRESET temporary socket error', sleepRefusedError: 'Permission denied by browser bridge' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state, editorText: x.editorText }));
   out.explicitDraftInput = await s({ inputEditor: true, initialDraft: 'INPUT_DRAFT' }, { prompt: 'NEW_PROMPT', groupTask: 'SharedTask', tabId: 901, ...CONF }).then((x) => ({ res: x.r, state: x.state, editorValue: null }));
   out.inputEditorHappy = await s({ inputEditor: true }, { prompt: 'INPUT_PROMPT', groupTask: 'SharedTask', ...CONF }).then((x) => ({ res: x.r, state: x.state }));
   out.serialUnconfirmed = await s({}, { prompt: 'PROMPT_SERIAL', groupTask: 'SharedTask', sendConfirmed: true }).then((x) => ({ res: x.r, state: x.state }));
@@ -1023,6 +1094,7 @@ async function scenario(kind) {
   }
   const imgs = [oldImg];
   const extraStampedNodes = [];
+  let nestedOuter = null, nestedInner = null, nestedLateImg = null, nestedLateCount = 0;
   // Generated images always live inside this turn's model reply (a reply container that did not exist at baseline time).
   if (kind === 'happy') imgs.push(mkImg({ src: 'blob:new-1', alt: ', AI generated', w: 1344, h: 756, inResponse: true }));
   if (kind === 'happyZhAlt') imgs.push(mkImg({ src: 'blob:new-zh', alt: '，AI 生成', w: 1344, h: 756, inResponse: true }));
@@ -1078,6 +1150,27 @@ async function scenario(kind) {
     extraStampedNodes.push(mkNode('stable', 'g_stage2_1'));
     imgs.push(mkImg({ src: 'blob:other-reply-img', alt: '', w: 1344, h: 756, newStableReply: true }));
   }
+  if (kind === 'nestedStamped') {
+    const outer = mkNode('stable', 'g_stage2_1');
+    const inner = mkNode('stable', 'g_stage2_1');
+    inner.parentElement = outer;
+    outer.contains = (x) => x === inner;
+    const img = mkImg({ src: 'blob:nested-stamped', alt: ', AI generated', w: 1344, h: 756 });
+    img.parentElement = inner;
+    img.__stableNode = outer;
+    imgs.push(img);
+    extraStampedNodes.push(outer, inner);
+  }
+  if (kind === 'nestedInnerLate') {
+    nestedOuter = mkNode('stable', 'g_stage2_1');
+    nestedInner = mkNode('stable', 'g_stage2_1');
+    nestedInner.parentElement = nestedOuter;
+    nestedOuter.contains = (x) => x === nestedInner;
+    nestedLateImg = mkImg({ src: 'blob:nested-late', alt: ', AI generated', w: 1344, h: 756 });
+    nestedLateImg.parentElement = nestedInner;
+    nestedLateImg.__stableNode = nestedOuter;
+    extraStampedNodes.push(nestedOuter, nestedInner);
+  }
   if (kind === 'twoStamped') {
     imgs.push(mkImg({ src: 'blob:stamped-a', alt: ', AI generated', w: 1344, h: 756, stampedNew: true }));
     imgs.push(mkImg({ src: 'blob:stamped-b', alt: ', AI generated', w: 1344, h: 756, stampedNew: true }));
@@ -1119,6 +1212,7 @@ async function scenario(kind) {
       toolErrUnknown: 'something odd happened',
       toolErrJsDialog: 'Error: JS_DIALOG: SECRET_DIALOG_TEXT blocked the page',
       toolErrSecretUrl: 'Error: evaluate failed on https://gemini.google.com/app/private?token=SECRET_QUERY#SECRET_FRAGMENT Title: PRIVATE_TITLE',
+      toolErrPermissionDenied: 'Permission denied: this extension cannot access the page; access denied',
     };
     toolErr = M[kind] || 'odd';
   }
@@ -1126,7 +1220,9 @@ async function scenario(kind) {
   const browsers = [];
   const stopBtn = { getAttribute: (k) => (k === 'aria-label' ? ' Stop response ' : null), offsetParent: {} };
   const fakeDoc = {
-    querySelectorAll: (sel) => (sel === 'img' ? imgs : (sel === 'button' ? (kind === 'previewAlt' ? [stopBtn] : []) : (String(sel).indexOf('message-content') === 0 ? [...new Set(imgs.map((i) => i.__stableNode).concat(extraStampedNodes).filter(Boolean))] : []))),
+    querySelectorAll: (sel) => (kind === 'nestedInnerLate' && String(sel).indexOf('message-content') === 0
+      ? (nestedLateCount += 1, nestedLateCount >= 2 ? (imgs.includes(nestedLateImg) ? [nestedOuter, nestedInner] : (imgs.push(nestedLateImg), [nestedOuter, nestedInner])) : [nestedOuter])
+      : (sel === 'img' ? imgs : (sel === 'button' ? (kind === 'previewAlt' ? [stopBtn] : []) : (String(sel).indexOf('message-content') === 0 ? [...new Set(imgs.map((i) => i.__stableNode).concat(extraStampedNodes).filter(Boolean))] : [])))),
     createElement: () => ({ width: 0, height: 0, getContext: () => ({ drawImage: () => {} }), toDataURL: () => 'data:image/png;base64,QUJD' }),
     body: { innerText: 'normal page text' },
   };
@@ -1140,6 +1236,8 @@ async function scenario(kind) {
       evalCalls += 1;
       browsers.push(args.browser);
       if (kind === 'evalThrows') throw new Error('SECRET_STAGE2_THROW raw bridge error');
+      if (kind === 'toolErrThrowsDeclined') throw new Error('The user declined browser action evaluate');
+      if (kind === 'toolErrBothFields') return { isError: true, output: 'transient socket ECONNRESET', error: { message: 'Permission denied: browser action refused' } };
       if (toolErr) return { isError: true, output: toolErr };
       const out = await runPageExpr(args.expression, win, fakeDoc, loc);
       return { isError: false, output: JSON.stringify(out) };
@@ -1154,7 +1252,7 @@ async function scenario(kind) {
 }
 (async () => {
   const out = {};
-  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'ambiguousReplies', 'stampedPreferred', 'stampedSingle', 'twoStamped', 'twoStampedOneImage', 'priorOnlyStamped', 'stampedEmptyOtherReply', 'missingPreClick', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrTransient', 'toolErrUnknown', 'toolErrJsDialog', 'toolErrSecretUrl', 'evalThrows', 'onlyGroupStatus']) {
+  for (const k of ['originLeft', 'baselineMissing', 'genIdMissing', 'genIdMismatch', 'genIdChangesWhileWaiting', 'happy', 'happyZhAlt', 'portrait', 'containerAttribution', 'previewAlt', 'lateHistorical', 'unattributed', 'noContainerGenAlt', 'oldReplyNewImage', 'oldReplyNewNode', 'oldReplyNewWrapper', 'onlyGeneratedWrapper', 'oldWrapperNewStable', 'newStableReply', 'ambiguousReplies', 'stampedPreferred', 'stampedSingle', 'nestedStamped', 'nestedInnerLate', 'twoStamped', 'twoStampedOneImage', 'priorOnlyStamped', 'stampedEmptyOtherReply', 'missingPreClick', 'composerImage', 'selfMatchingGeneratedImgInOldReply', 'selfMatchingGeneratedImgNoContainer', 'selfMatchingGeneratedImgInNewReply', 'toolErrTabClosed', 'toolErrNeedsHuman', 'toolErrNotConnected', 'toolErrRetryRefused', 'toolErrDeclined', 'toolErrPermissionDenied', 'toolErrThrowsDeclined', 'toolErrBothFields', 'toolErrTransient', 'toolErrUnknown', 'toolErrJsDialog', 'toolErrSecretUrl', 'evalThrows', 'onlyGroupStatus']) {
     out[k] = await scenario(k);
   }
   console.log(JSON.stringify(out));
@@ -1402,6 +1500,7 @@ async function runScenario(cfg) {
       }
       if (isPrepare) state.baselineWrites += 1;
       if (cfg.prepareFails && isPrepare) return { isError: true, output: 'simulated prepare evaluate failure' };
+      if (cfg.prepareRefused && isPrepare) return { isError: true, output: 'Permission denied: prepare call refused by the browser bridge' };
       if (cfg.revertBeforeSend && isSend) setEditorText(editor, 'STALE_EDIT_RIGHT_BEFORE_SEND');
       if (cfg.genIdDriftBeforeSend && isSend) win.__geminiGenId = 'other_run_gen';
       if (cfg.previewLostBeforeSend && isSend) dropUploadedPreview();
@@ -1439,6 +1538,7 @@ async function runScenario(cfg) {
       }
       if (isRestore && cfg.restoreThrows) throw new Error('SECRET_RESTORE_THROW raw bridge error');
       if (isRestore && cfg.restoreToolError) return { isError: true, output: 'simulated restore tool error SECRET_RESTORE_RAW' };
+      if (isRestore && cfg.restoreDeclined) return { isError: true, output: 'The user declined browser action: restore the upload control' };
       if (isPrepare && cfg.extraClickableCardBeforeSend) cards.push(mkDocCard('extra.pdf'));
       if (isSend) state.refCleanupsAtSend = state.refCleanups;
       const r = await runPageExpr(ex, win, fakeDoc, loc);
@@ -1527,6 +1627,18 @@ async function runScenario(cfg) {
       if (cfg.attachOutputNoHeader) return { isError: false, output: 'attached' };
       if (cfg.attachOutputWrongPath) return { isError: false, output: 'Attached 1 file(s) to e42:\n- /tmp/other.png\nsettled' };
       return { isError: false, output: 'Attached 1 file(s) to e42:\n- ' + ((args && args.paths && args.paths[0]) || refImagePath) + '\nsettled' };
+    },
+    'mcp__mcode-browser__group_status': async (a) => {
+      state.groupStatusCalls = (state.groupStatusCalls || 0) + 1;
+      state.browsers.push(a && a.browser);
+      if (cfg.groupStatusThrows) throw new Error('SECRET_GROUP_THROW raw bridge error');
+      if (cfg.groupStatusDeclined || (cfg.groupStatusSecondDeclined && state.groupStatusCalls === 2)) return { isError: true, output: 'The user declined the group_status command.' };
+      if (cfg.groupStatusFails) return { isError: true, output: 'MiniMax Code error: Browser not connected (ENOENT).' };
+      if (cfg.groupStatusUnparsable) return { isError: false, output: 'Group 555 is not available any more: it was closed, or the user renamed it and took it over.' };
+      if (cfg.noGroupAtAll) return { isError: false, output: 'No MiniMax Code group for this task yet. Call group_status with autoCreate=true (default).' };
+      if (cfg.foreignGroupOnly) return { isError: false, output: 'Your MiniMax Code tab group "OtherTask" (groupId 888, 1 tab(s), last used just now):\n  • tabId 778: "Gemini" (https://gemini.google.com/app/other)' };
+      const tids = [777].concat(cfg.extraGroupTabIds || []);
+      return { isError: false, output: 'Your MiniMax Code tab group "Shared" (groupId 555, ' + tids.length + ' tab(s), last used just now) — in the user\'s Chrome window:\n' + tids.map((t) => '  • tabId ' + t + ': "Gemini" (https://gemini.google.com/image)').join('\n') };
     },
     'mcp__mcode-browser__locate': async () => { state.locateCalls += 1; return { isError: false, output: '[e5] textbox' }; },
     'mcp__mcode-browser__type': async () => { state.typeCalls += 1; return { isError: false, output: 'typed' }; },
@@ -1656,6 +1768,10 @@ async function runScenario(cfg) {
     extraClickableCardBeforeSend: await runScenario({ originOkAtUnhide: true, extraClickableCardBeforeSend: true }),
     restoreThrows: await runScenario({ originOkAtUnhide: true, restoreThrows: true }),
     restoreToolError: await runScenario({ originOkAtUnhide: true, restoreToolError: true }),
+    restoreDeclined: await runScenario({ originOkAtUnhide: true, restoreDeclined: true }),
+    refForeignGroupTab: await runScenario({ originOkAtUnhide: true, foreignGroupOnly: true }),
+    refGroupStatusDenied: await runScenario({ originOkAtUnhide: true, groupStatusDeclined: true }),
+    prepareRefused: await runScenario({ originOkAtUnhide: true, prepareRefused: true }),
     busyTab: await runScenario({ originOkAtUnhide: true, stopButtonAtStart: true }),
     busyTabPriorState: await runScenario({ originOkAtUnhide: true, stopButtonAtStart: true, priorTaskState: true }),
     snapshotFailedLeft: await runScenario({ originOkAtUnhide: true, refVerifyMode: 'snapshot_failed_left', refCleanupFail: true }),
@@ -2051,22 +2167,69 @@ def run_runner_rmtree_failure_check(skill_dir: Path, tmp: Path) -> dict:
     return {"rmtreeFailureExit": 6, "rmtreeFailureResidual": True, "rmtreeFailureTmpDirLeft": True, "rmtreeFailureStateKeptForRetry": True, "rmtreeFailureRetryExit0": True, "runRmtreeFailureStateKept": True}
 
 
+REG_ENV_FILE_LOADER = """try {
+  const __regFs = require('fs');
+  for (const __k of Object.keys(process.env)) {
+    if (__k.startsWith('REG_') && __k.endsWith('_FILE')) {
+      process.env[__k.slice(0, -5)] = __regFs.readFileSync(process.env[__k], 'utf8');
+    }
+  }
+} catch (e) {}
+"""
+
+
 def run_node(node: str, script: str, env_extra: dict, tmp: Path, name: str, cwd: Path | None = None) -> dict:
     f = tmp / f"{name}.cjs"
-    f.write_text(script, encoding="utf-8")
-    env = dict(os.environ, **env_extra)
+    f.write_text(REG_ENV_FILE_LOADER + script, encoding="utf-8")
+    env = dict(os.environ)
+    # Linux limits one environment variable (and each argv string) to 128 KiB; large harness sources such as
+    # REG_STAGE1 (about 148 KiB) are passed through files instead of a single env value.
+    for k, v in env_extra.items():
+        if isinstance(v, str) and len(v.encode("utf-8")) > 4096:
+            data_file = tmp / f"{name}.env.{k}.txt"
+            data_file.write_text(v, encoding="utf-8")
+            env[k] = ""
+            env[k + "_FILE"] = str(data_file)
+        else:
+            env[k] = v
     proc = subprocess.run([node, str(f)], env=env, capture_output=True, text=True, timeout=120, cwd=str(cwd) if cwd else None)
     if proc.returncode != 0:
         raise AssertionError(f"{name} node harness failed: {proc.stderr or proc.stdout}")
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+def skill_js_parts(skill_dir: Path) -> tuple[str, list[str]]:
+    """The installed stage sources: shared scripts/common.js plus scripts/stage1..3.js.
+
+    SKILL.md only carries three tiny loaders that read these files with tools.read and run them; the stage bodies
+    live in the scripts so the model never transcribes them.
+    """
+    scripts = skill_dir / "scripts"
+    common = (scripts / "common.js").read_text(encoding="utf-8")
+    stages = [(scripts / f"stage{i}.js").read_text(encoding="utf-8") for i in (1, 2, 3)]
+    return common, stages
+
+
 def skill_js_blocks(skill_dir: Path) -> list[str]:
-    text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-    blocks = re.findall(r"```js\n(.*?)\n```", text, re.S)
-    if len(blocks) != 3:
-        raise AssertionError(f"expected 3 js blocks in SKILL.md, got {len(blocks)}")
-    return blocks
+    """Base per-stage source (common.js + "\n" + stageN.js) BEFORE the loader's runtime placeholder substitution.
+
+    The loader additionally verifies <dir>/SKILL.md, replaces the complete {{DATA_DIR}} placeholder in common.js with
+    the host-rendered data dir from its own probe comment, and runs the result; run_skill_loader_check exercises that
+    exact loader path (including rendered/unrendered {{DATA_DIR}}) so tests and runtime use the same source.
+    """
+    common, stages = skill_js_parts(skill_dir)
+    return [common + "\n" + s for s in stages]
+
+
+def skill_doc_text(skill_dir: Path) -> str:
+    """SKILL.md plus every on-demand reference document shipped with the skill. The long return-value catalogues
+    live in references/ and are loaded on demand, so documentation contracts are checked across the whole corpus."""
+    parts = [(skill_dir / "SKILL.md").read_text(encoding="utf-8")]
+    refd = skill_dir / "references"
+    if refd.is_dir():
+        for p in sorted(refd.glob("*.md")):
+            parts.append(p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 
 def run_runner_init_failure_check(skill_dir: Path, tmp: Path) -> dict:
@@ -2433,6 +2596,11 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         ("neg_genid_changed_mid_slices", {"REG_GENID_CHANGE_AFTER": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "genId changed while reading slices"),
         ("neg_slice_origin_jump", {"REG_ORIGIN_JUMP_AFTER": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "tab left https://gemini.google.com while reading an image slice"),
         ("neg_empty_prefix", {}, {"prefix": ""}, "prefix must be a non-empty string"),
+        ("neg_meta_declined", {"REG_META_DECLINED": "1"}, {}, "reading page metadata failed"),
+        ("neg_meta_needs_human", {"REG_META_NEEDS_HUMAN": "1"}, {}, "reading page metadata failed"),
+        ("neg_meta_throw_declined", {"REG_META_THROW_DECLINED": "1"}, {}, "reading page metadata failed"),
+        ("neg_slice_declined", {"REG_CHUNK_DECLINED": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "reading an image slice failed"),
+        ("neg_slice_throw_declined", {"REG_CHUNK_THROW_DECLINED": "1", "REG_FAKE_PNG_LEN": "200000"}, {}, "reading an image slice failed"),
     ]:
         od_neg = tmp / f"neg_out_{tag}"
         base_inputs = {"tabId": 123, "outDir": str(od_neg), "mode": "wechat", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
@@ -2448,8 +2616,26 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
             raise AssertionError(f"stage3 {tag} touched disk/bash before the guard rejected: {res_neg['writtenPaths']} {res_neg['bashCommands']}")
         if "SECRET" in json.dumps(r):
             raise AssertionError(f"stage3 {tag} leaked the full URL / sensitive parameters: {r}")
-        if tag in ("neg_meta_tool_error", "neg_slice_tool_error_secret", "neg_meta_throw", "neg_slice_throw") and "raw tool text withheld" not in str(r.get("reason", "")):
+        if tag in ("neg_meta_tool_error", "neg_slice_tool_error_secret", "neg_meta_throw", "neg_slice_throw", "neg_meta_declined", "neg_meta_needs_human", "neg_meta_throw_declined", "neg_slice_declined", "neg_slice_throw_declined") and "raw tool text withheld" not in str(r.get("reason", "")):
             raise AssertionError(f"P2-F1/P2#16: stage3 {tag} must return a fixed withheld reason, never the raw tool text: {r}")
+        # A4: Stage 3 meta/slice tool receipts use the SAME shared terminal classifier as Stages 1/2: a refused/declined
+        # call or human handoff carries terminal:true + code + needsHuman (never a plain transient tool_error).
+        term_expect = {
+            "neg_meta_declined": ("retry_refused", False),
+            "neg_meta_needs_human": ("needs_human", True),
+            "neg_meta_throw_declined": ("retry_refused", False),
+            "neg_slice_declined": ("retry_refused", False),
+            "neg_slice_throw_declined": ("retry_refused", False),
+        }
+        if tag in term_expect:
+            want_code, want_human = term_expect[tag]
+            if r.get("terminal") is not True or r.get("code") != want_code or bool(r.get("needsHuman")) != want_human:
+                raise AssertionError(f"A4: stage3 {tag} must classify the receipt with the shared terminal rules (terminal:true, code={want_code}, needsHuman={want_human}): {r}")
+            if tag.startswith("neg_slice") and res_neg["sliceCalls"] != 1:
+                raise AssertionError(f"A4: stage3 {tag} must stop after the declined slice without polling again: sliceCalls={res_neg['sliceCalls']}")
+        elif tag in ("neg_meta_tool_error", "neg_slice_tool_error_secret", "neg_meta_throw", "neg_slice_throw"):
+            if r.get("terminal") is True or "terminal" in r:
+                raise AssertionError(f"A4: stage3 {tag} is an ordinary transient/tool failure and must NOT be marked terminal: {r}")
         if tag == "neg_only_group_status" and (r.get("stage") != "tool_binding" or r.get("toolPrefix") != "mcp__mcode-browser__"):
             raise AssertionError(f"P2#19: stage3 missing evaluate must fail at tool_binding before any evaluate call: {r}")
         if tag == "neg_slice_origin_jump" and (r.get("code") != "origin" or res_neg["sliceCalls"] < 2):
@@ -2528,14 +2714,20 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
 
     corrupt_tmp = tmp / "corrupt_probe_tmp"
     corrupt_tmp.mkdir()
+    corrupt_cwd = tmp / "corrupt_cwd"
+    corrupt_cwd.mkdir()
     od_cc = tmp / "corrupt_out"
     inputs_cc = {"tabId": 123, "outDir": str(od_cc), "mode": "raw", "prefix": "cover", "runnerPath": script_path, "genId": "reg_gen_1", "browser": "chrome"}
-    res_cc = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_cc), "REG_STAGE3": blocks[2], "REG_CORRUPT_CFG_STATE": "1", "TMPDIR": str(corrupt_tmp)}, tmp, "stage3_corrupt_cfg_state", cwd=tmp)
+    res_cc = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_cc), "REG_STAGE3": blocks[2], "REG_CORRUPT_CFG_STATE": "1", "TMPDIR": str(corrupt_tmp)}, tmp, "stage3_corrupt_cfg_state", cwd=corrupt_cwd)
     r_cc = res_cc["result"]
     if r_cc.get("ok") is not False or r_cc.get("cleanupFailed") is not True or "residual:" not in str(r_cc.get("cleanupError", "")) or "state file unreadable" not in str(r_cc.get("cleanupError", "")):
         raise AssertionError(f"corrupted config AND state must still surface cleanupFailed with the residual: {r_cc}")
     if not res_cc.get("tmpDirLeft"):
         raise AssertionError(f"the corrupt-state probe should leave its private dir for the residual proof: {res_cc}")
+    # #7: an unreadable/unverified state path is never deleted; the corrupt state file stays in its own cwd.
+    corrupt_left = sorted(p.name for p in corrupt_cwd.iterdir() if p.name.startswith(".__gemini_cover_run_"))
+    if len(corrupt_left) != 1:
+        raise AssertionError(f"#7: an unverifiable state file must be preserved (not deleted) in its workspace: {corrupt_left}")
     if 'SECRET' in json.dumps(r_cc):
         raise AssertionError(f"stage3 corrupt cfg/state leaked sensitive text: {r_cc}")
 
@@ -2550,6 +2742,38 @@ def run_stage3_shell_check(skill_dir: Path, cover_tools: Path, tmp: Path) -> dic
         raise AssertionError(f"a non-zero --run must still call --cleanup from the JS side: {res['bashCommands']}")
     if res["leftoverTemp"] or res["tmpDirLeft"] or leftovers():
         raise AssertionError(f"stage3 run_fails left files behind: {res['leftoverTemp']} {res['tmpDirLeft']} {leftovers()}")
+
+    for unsafe_kind in ("symlink", "dir"):
+        ref_cwd = tmp / ("init_refusal_cwd_" + unsafe_kind)
+        ref_cwd.mkdir()
+        ref_tmp = tmp / ("init_refusal_tmp_" + unsafe_kind)
+        ref_tmp.mkdir()
+        old_dir = ref_tmp / "gemini_cover_old_keep"
+        old_dir.mkdir()
+        (old_dir / "keep.txt").write_text("old-data", encoding="utf-8")
+        victim = ref_cwd / ".old_victim.json"
+        victim.write_text('{"tmpDir":"OLD_VICTIM","token":"oldtok"}', encoding="utf-8")
+        od_ref = tmp / ("init_refusal_out_" + unsafe_kind)
+        inputs_ref = {"tabId": 123, "outDir": str(od_ref), "mode": "raw", "prefix": "cover", "runnerPath": runner_path, "genId": "reg_gen_1", "browser": "chrome"}
+        res_ref = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_ref), "REG_STAGE3": blocks[2], "REG_INIT_UNSAFE_STATE": unsafe_kind, "TMPDIR": str(ref_tmp)}, tmp, "stage3_init_refusal_" + unsafe_kind, cwd=ref_cwd)
+        rr_ref = res_ref["result"]
+        if rr_ref.get("ok") is not False or rr_ref.get("stage") != "init_failed":
+            raise AssertionError(f"#7: an --init refusal on an unsafe state path ({unsafe_kind}) must stop at init_failed: {rr_ref}")
+        if any(" --cleanup " in c for c in res_ref["bashCommands"]):
+            raise AssertionError(f"#7: a refused --init without a directory credential must not trigger an unbound cleanup: {res_ref['bashCommands']}")
+        if victim.read_text(encoding="utf-8") != '{"tmpDir":"OLD_VICTIM","token":"oldtok"}':
+            raise AssertionError(f"#7: the old state target must be untouched after an init refusal ({unsafe_kind})")
+        if not old_dir.is_dir() or (old_dir / "keep.txt").read_text(encoding="utf-8") != "old-data":
+            raise AssertionError(f"#7: the old private directory must be preserved after an init refusal ({unsafe_kind})")
+        new_dirs = sorted(x.name for x in ref_tmp.iterdir() if x.name.startswith("gemini_cover_"))
+        if new_dirs != ["gemini_cover_old_keep"]:
+            raise AssertionError(f"#7: an init refusal must not create or delete private dirs: {new_dirs}")
+        states_ref = [x for x in ref_cwd.iterdir() if x.name.startswith(".__gemini_cover_run_")]
+        if unsafe_kind == "symlink":
+            if len(states_ref) != 1 or not states_ref[0].is_symlink():
+                raise AssertionError(f"#7: the refused symlink state path must stay a symlink: {states_ref}")
+        elif len(states_ref) != 1 or not states_ref[0].is_dir():
+            raise AssertionError(f"#7: the refused directory state path must stay a directory: {states_ref}")
 
     shadow_marker = tmp / "SHADOW_MODULE_EXECUTED"
     (tmp / "json.py").write_text(
@@ -2663,9 +2887,11 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
     if parsed.get("ok") is not False or "Pillow" not in json.dumps(parsed):
         raise AssertionError(f"python3 without Pillow and no python must fail with the Pillow cause: {parsed}")
     cmds = res["bashCommands"]
-    if (len(cmds) != 4 or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ")
-            or not cmds[2].startswith("python -I --version") or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", cmds[3])):
-        raise AssertionError(f"cleanup must run with python3, the interpreter that started the runner: {cmds}")
+    # #7: a failed --init that produced no directory credential must NOT trigger an unbound --cleanup against the
+    # workspace state path; the failed init's own residual evidence is reported instead.
+    if (len(cmds) != 3 or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ")
+            or not cmds[2].startswith("python -I --version") or any(" --cleanup " in c for c in cmds)):
+        raise AssertionError(f"a credential-less failed --init must not run unbound cleanup: {cmds}")
     if not all(safe_cmd.match(c) for c in cmds):
         raise AssertionError(f"commands must stay shell-free: {cmds}")
     if res["leftoverTemp"] or res["tmpDirLeft"] or (out_dir.exists() and any(out_dir.iterdir())):
@@ -2723,10 +2949,12 @@ def run_stage3_interpreter_fallback_check(skill_dir: Path, cover_tools: Path, tm
         cmds_fb = res_fb["bashCommands"]
         if r_fb.get("ok") is not False or r_fb.get("stage") != "interpreter_probe" or "checking the fallback interpreter was refused" not in str(r_fb.get("error", "")):
             raise AssertionError(f"#33 ({tag}): a refused fallback probe must stop at interpreter_probe: {r_fb}")
-        if (len(cmds_fb) != 4 or cmds_fb[0] != "python3 -I --version" or not cmds_fb[1].startswith("python3 ") or " --init " not in cmds_fb[1]
-                or cmds_fb[2] != "python -I --version" or not cmds_fb[3].startswith("python3 ") or not re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", cmds_fb[3])
-                or any(c.startswith("python -I ") and "--cleanup" in c for c in cmds_fb)):
-            raise AssertionError(f"#33 ({tag}): a refused fallback probe must still run cleanup with the interpreter that started --init and never a second interpreter: {cmds_fb}")
+        # #7: the failed python3 --init carried no directory credential, so no unbound --cleanup may run (not even with
+        # the interpreter that started the runner); the refused fallback probe is still terminal and no second
+        # interpreter is probed beyond the refused one.
+        if (len(cmds_fb) != 3 or cmds_fb[0] != "python3 -I --version" or not cmds_fb[1].startswith("python3 ") or " --init " not in cmds_fb[1]
+                or cmds_fb[2] != "python -I --version" or any("--cleanup" in c for c in cmds_fb)):
+            raise AssertionError(f"#33 ({tag}): a credential-less failed --init with a refused fallback probe must not run unbound cleanup: {cmds_fb}")
         if res_fb["writtenPaths"] or list(cwd_fb.iterdir()):
             raise AssertionError(f"#33 ({tag}): no interpreter ever wrote to the workspace: {res_fb['writtenPaths']} {list(cwd_fb.iterdir())}")
         if want_residual:
@@ -2749,12 +2977,16 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     runner_path = str(skill_dir / "scripts" / "stage3_runner.py")
     probe_tmp = tmp / "res_probe_tmp"
     probe_tmp.mkdir()
-    # two fake interpreters that pass the --version probe and both START the runner but lack Pillow (exit 3 on --init), so
-    # both join the cleanup list
+    # python3 lacks Pillow (a real --init exit 3, started but credential-less) while python succeeds: with
+    # REG_INIT_FAIL_FIRST both interpreters join the cleanup list, and the successful python init provides the --init-dir
+    # credential so the bound cleanup is allowed to run.
     bindir = tmp / "res_pyonly_bin"
     bindir.mkdir()
-    for name in ("python3", "python"):
-        _write_fake_interp(bindir / name, sys.executable, no_pillow=True)
+    _write_fake_interp(bindir / "python3", sys.executable, no_pillow=True)
+    _write_fake_interp(bindir / "python", sys.executable)
+    single_bin = tmp / "res_single_bin"
+    single_bin.mkdir()
+    _write_fake_interp(single_bin / "python3", sys.executable)
 
     def case(tag: str, env_extra: dict) -> dict:
         cwd = tmp / f"res_cwd_{tag}"
@@ -2769,7 +3001,7 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
         raise AssertionError(f"a residual printed by the --run cleanup must be surfaced as cleanupFailed on an otherwise successful result: {r}")
     # (2) TWO interpreters started the runner; the first --cleanup reports a residual: it is final, so the second interpreter
     #     must never run --cleanup (it could only report a missing runner and overwrite the message the user needs)
-    res = case("cleanup_residual", {"PATH": str(bindir), "REG_CLEANUP_RESIDUAL": "1"})
+    res = case("cleanup_residual", {"PATH": str(bindir), "REG_INIT_FAIL_FIRST": "1", "REG_WRITE_FAIL": "b64", "REG_CLEANUP_RESIDUAL": "1"})
     r, cmds = res["result"], res["bashCommands"]
     cleanups = [c for c in cmds if re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", c)]
     if r.get("ok") is not False or r.get("cleanupFailed") is not True or "residual: simulated leftover private dir" not in str(r.get("cleanupError", "")) or len(cleanups) != 1 or len(cmds) != 5 or not cleanups[0].startswith("python3 "):
@@ -2777,13 +3009,20 @@ def run_stage3_cleanup_residual_check(skill_dir: Path, cover_tools: Path, tmp: P
     # (3) python3 lacks Pillow and python answers 127 in the real tools.bash form (isError:false + exitCode 127): python was
     #     invoked but not launched, so it must not run --cleanup, and the non-residual failure of the python3 cleanup must be
     #     reported as is instead of being overwritten by a later command-not-found message
-    res = case("cleanup_fail_first", {"PATH": str(bindir), "REG_BASH_127": "1", "REG_CLEANUP_FAIL_FIRST": "1"})
+    res = case("cleanup_fail_first", {"PATH": str(single_bin), "REG_WRITE_FAIL": "b64", "REG_CLEANUP_FAIL_FIRST": "1"})
     r, cmds = res["result"], res["bashCommands"]
     err = str(r.get("cleanupError", ""))
-    if (r.get("cleanupFailed") is not True or "raw tool text withheld" not in err or "simulated cleanup failure" in err or "not found" in err or len(cmds) != 4
-            or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ") or not cmds[2].startswith("python -I --version")
-            or not cmds[3].startswith("python3 ") or not re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", cmds[3])):
+    if (r.get("cleanupFailed") is not True or "raw tool text withheld" not in err or "simulated cleanup failure" in err or "not found" in err or len(cmds) != 3
+            or cmds[0] != "python3 -I --version" or not cmds[1].startswith("python3 ") or " --init " not in cmds[1]
+            or not cmds[2].startswith("python3 ") or not re.search(r" --cleanup( [^ ]*)*( --init-dir=[0-9a-f]+)?$", cmds[2])):
         raise AssertionError(f"only interpreters that actually launched may run --cleanup; a non-residual failure must not be overwritten: {r} {cmds}")
+    # (3a) an --init that exited 127 (unlaunchable interpreter) never joins the cleanup list: even when its receipt
+    #      carries a parsed tmpDir, no --cleanup may be started for an interpreter that never launched.
+    res = case("init_127", {"REG_INIT_FAKE_JSON": json.dumps({"ok": True, "tmpB64": "/tmp/x/cover_b64.txt", "tmpDir": "/tmp/x"}), "REG_INIT_FAKE_EXIT": "127"})
+    r, cmds = res["result"], res["bashCommands"]
+    if (r.get("ok") is not False or r.get("stage") != "init_failed" or r.get("cleanupFailed") is True or any("--cleanup" in c for c in cmds)
+            or not any(" --init " in c for c in cmds)):
+        raise AssertionError(f"P2-12: an --init that exited 127 (never launched) must not enter the cleanup list or run --cleanup: {r} {cmds}")
     # (3b) cleanup receipt missing data/exitCode (an unknown host receipt) must fail closed with fixed withheld text;
     #      raw tool output must never be echoed and it must never be treated as success.
     res = case("cleanup_no_data", {"REG_WRITE_FAIL": "b64", "REG_CLEANUP_NO_DATA": "1"})
@@ -2904,24 +3143,70 @@ def run_ai_relpath_isolation_check(skill_dir: Path, tmp: Path) -> dict:
     return {"relCoverCommandIsolated": True, "relCoverRelativePathCrossDir": True, "workspacePathlibNotImported": True, "crossDriveGuidanceBothLanguages": True}
 
 
+def package_top_names(names) -> list:
+    """Sorted top-level package entries, ignoring Finder metadata (.DS_Store) so browsing plugin/ in Finder never turns the check red."""
+    return sorted(n for n in names if n != ".DS_Store")
+
+
 def run_package_files_check(skill_dir: Path) -> dict:
-    """The marketplace package is a fixed 9-file set; assert every one of them is present."""
-    repo = skill_dir.parent.parent
-    required = [
+    """The shipped plugin package is the repository's plugin/ directory (#20): it carries the manifest, docs, icon and
+    skills (common.js + stage1..3.js + references), while tests/ and .github/ live at the repository root OUTSIDE the
+    package, so a whole-directory import/install or the review package can never include the maintenance suite."""
+    plugin_root = skill_dir.parents[1]
+    repo = plugin_root.parent
+    required_in_package = [
+        "skills/gemini-image/SKILL.md",
+        "skills/gemini-image/references/return-values.en.md",
+        "skills/gemini-image/references/return-values.zh.md",
+        "skills/gemini-image/scripts/common.js",
+        "skills/gemini-image/scripts/stage1.js",
+        "skills/gemini-image/scripts/stage2.js",
+        "skills/gemini-image/scripts/stage3.js",
+        "skills/gemini-image/scripts/cover_tools.py",
+        "skills/gemini-image/scripts/stage3_runner.py",
+    ]
+    required_plugin_root = [
         ".minimax-plugin/plugin.json",
         "LICENSE",
         "README.en.md",
         "README.md",
         "icon.png",
-        "skills/gemini-image/SKILL.md",
-        "skills/gemini-image/scripts/cover_tools.py",
-        "skills/gemini-image/scripts/stage3_runner.py",
-        "skills/gemini-image/scripts/regression_test.py",
     ]
-    missing = [rel for rel in required if not (repo / rel).is_file()]
+    required_repo = [
+        "tests/regression_test.py",
+        ".github/workflows/regression.yml",
+    ]
+    missing = [rel for rel in required_in_package + required_plugin_root if not (plugin_root / rel).is_file()]
+    missing += [rel for rel in required_repo if not (repo / rel).is_file()]
     if missing:
-        raise AssertionError(f"package files missing: {missing}")
-    return {"packageFilesPresent": len(required)}
+        raise AssertionError(f"package/repository files missing: {missing}")
+    expected_top = sorted([".minimax-plugin", "LICENSE", "README.en.md", "README.md", "icon.png", "skills"])
+    if package_top_names(expected_top + [".DS_Store"]) != expected_top:
+        raise AssertionError("#20: the top-level package whitelist must ignore Finder's .DS_Store metadata")
+    actual_top = package_top_names(x.name for x in plugin_root.iterdir())
+    if actual_top != expected_top:
+        raise AssertionError(f"#20: the plugin package plugin/ must contain exactly {expected_top}, got {actual_top} (tests/ and .github/ stay outside the package)")
+    stray = sorted(
+        str(x.relative_to(plugin_root))
+        for x in plugin_root.rglob("*")
+        if x.is_file() and (x.name == "regression_test.py" or x.suffix in (".pyc", ".pyo") or "__pycache__" in x.parts)
+    )
+    if stray:
+        raise AssertionError(f"#20: the shipped plugin package must not contain the regression suite or bytecode: {stray}")
+    pj = json.loads((plugin_root / ".minimax-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    for rel in pj.get("skills", []):
+        if not (plugin_root / rel).is_file():
+            raise AssertionError(f"#20: plugin.json skill entry does not resolve inside the plugin package: {rel}")
+    sk = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    if "tests/regression_test.py" not in sk or "not shipped in the plugin package" not in sk:
+        raise AssertionError("#20: SKILL.md must point the maintenance self-check at the upstream tests/regression_test.py")
+    rdm_zh = (plugin_root / "README.md").read_text(encoding="utf-8")
+    rdm_en = (plugin_root / "README.en.md").read_text(encoding="utf-8")
+    if "/tree/us/plugin" not in rdm_zh or "cp -R plugin/." not in rdm_zh or "子目录" not in rdm_zh:
+        raise AssertionError("#20/P1-1 README.md must document importing the plugin/ subdirectory (tree/us/plugin, subdirectory field, cp -R plugin/.)")
+    if "/tree/us/plugin" not in rdm_en or "cp -R plugin/." not in rdm_en or "subdirectory" not in rdm_en:
+        raise AssertionError("#20/P1-1 README.en.md must document importing the plugin/ subdirectory (tree/us/plugin, subdirectory field, cp -R plugin/.)")
+    return {"packageFilesPresent": len(required_in_package), "pluginRootFilesPresent": len(required_plugin_root) + 1, "upstreamRepoFilesPresent": len(required_repo), "regressionSuiteOutsidePackage": True}
 
 
 def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
@@ -3327,6 +3612,29 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     dgn = out["directGenerating"]
     if (dgn["res"].get("stage") != "fallback_blocked" or dgn["res"].get("submitted") or dgn["state"]["sendClicksTotal"] or dgn["state"]["clickCalls"]):
         raise AssertionError(f"#24: while a generation is already running the direct send path must not click (stage fallback_blocked, zero clicks): {dgn}")
+    erb = out["explicitReuseBusy"]
+    if (erb["res"].get("stage") != "tab_busy" or erb["res"].get("ok") is not False
+            or any(c["op"] in ("goto", "type", "locate", "tab_open", "click", "snapshot") for c in erb["state"]["calls"])
+            or erb["state"]["sendClicksTotal"] or erb["state"]["baselineWrites"]):
+        raise AssertionError(f"#14: reusing an explicit normal tab that is still generating must return tab_busy before goto/write/send: {erb}")
+    for nkey in ("nestedReplyStamp", "nestedReplyStampDelayed"):
+        nitem = out[nkey]
+        nstamps = nitem.get("nestedStamps")
+        if (not nitem["res"].get("ok") or not nitem["res"].get("submitted") or not isinstance(nstamps, list) or len(nstamps) != 2
+                or not nstamps[0] or nstamps[1] is not None):
+            raise AssertionError(f"#18/#19: exactly the outermost new stable reply root must be stamped (nested containers are one reply): {nitem}")
+    for skey in ("structuredGroupAuto", "structuredGroupExplicit"):
+        sit = out[skey]
+        if not sit["res"].get("ok") or sit["res"].get("groupId") != 611 or sit["state"]["sendClicksTotal"] != 1:
+            raise AssertionError(f"#12: structured group_status data must be used when present, even if the text wording changed ({skey}): {sit}")
+        assert_binding(sit["state"], where=skey)
+    gs2r = out["secondGroupStatusRefused"]
+    gs2_ops = [c["op"] for c in gs2r["state"]["calls"]]
+    if (gs2r["res"].get("ok") is not False or gs2r["res"].get("stage") != "terminal" or gs2r["res"].get("code") != "retry_refused"
+            or gs2_ops != ["group_status", "tab_open", "group_status"] or gs2r["state"]["evaluatedKinds"]
+            or gs2r["state"]["sendClicksTotal"] or gs2r["state"]["typeCalls"] or gs2r["state"]["locateCalls"]
+            or gs2r["state"]["baselineWrites"] or "declined" in json.dumps(gs2r["res"])):
+        raise AssertionError(f"#2/#15: a refused SECOND group_status after tab_open must stop at terminal with zero later page operations and no raw text: {gs2r}")
     wcn = out["writeComposerNotEmpty"]
     if (wcn["res"].get("stage") != "composer_not_empty" or wcn["res"].get("ok") is not False
             or wcn["state"]["sendClicksTotal"] or wcn["state"]["baselineWrites"] or wcn["editorText"] != "USER_DRAFT_BEFORE_WRITE"):
@@ -3389,7 +3697,7 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     sfld_clicks = [c.get("ref") for c in sfld["state"]["calls"] if c["op"] == "click"]
     if (sfld["res"].get("ok") is not True or sfld_clicks != ["e77"] or sfld["state"]["decoySendClicks"] != 0 or sfld["state"].get("sendTagByTab")):
         raise AssertionError(f"#4: the snapshot fallback must click only the unique tagged send control (never a same-named decoy) and restore its tag: {sfld} clicks={sfld_clicks}")
-    for tkey, tcode, tnh in (("terminalWaitRefused", "retry_refused", False), ("terminalWaitNeedsHuman", "needs_human", True), ("terminalWaitThrows", "retry_refused", False), ("terminalWriteRefused", "retry_refused", False)):
+    for tkey, tcode, tnh in (("terminalWaitRefused", "retry_refused", False), ("terminalWaitNeedsHuman", "needs_human", True), ("terminalWaitThrows", "retry_refused", False), ("terminalWriteRefused", "retry_refused", False), ("terminalPermissionDenied", "retry_refused", False), ("terminalBothFields", "retry_refused", False)):
         it = out[tkey]
         r = it["res"]
         kinds = it["state"]["evaluatedKinds"]
@@ -3455,7 +3763,7 @@ def run_stage1_shared_task_check(skill_dir: Path, tmp: Path) -> dict:
     if (dgo["res"].get("ok") is not True or dgo["res"].get("stage") is not None or dgo["res"].get("submitted") is not True or dgo["state"]["sendClicksTotal"] != 1):
         raise AssertionError(f"#1 (L2b R-2): glyph-only / glyph-before-verb operation controls (× / ×移除) must not be counted as attachments: {dgo}")
     code_stages = set(re.findall(r'stage:\s*"([a-z_]+)"', blocks[0]))
-    sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    sk_text = skill_doc_text(skill_dir)
     guide_cn = [ln for ln in sk_text.splitlines() if "若返回 " + bt + "ok: false" + bt + " 且带 " + bt + "stage" + bt + "（" in ln]
     guide_en = [ln for ln in sk_text.splitlines() if "If " + bt + "ok: false" + bt + " comes back with a " + bt + "stage" + bt + " (" in ln]
     if len(guide_cn) != 1 or len(guide_en) != 1:
@@ -3567,6 +3875,9 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
         ("toolErrNotConnected", "needs_human", "needs_human", True, "not connected"),
         ("toolErrRetryRefused", "retry_refused", "retry_refused", False, "Do not retry"),
         ("toolErrDeclined", "retry_refused", "retry_refused", False, "declined"),
+        ("toolErrPermissionDenied", "retry_refused", "retry_refused", False, "permission"),
+        ("toolErrThrowsDeclined", "retry_refused", "retry_refused", False, "declined"),
+        ("toolErrBothFields", "retry_refused", "retry_refused", False, "permission"),
     ]:
         rr = out[key]["result"]
         if (rr.get("ok") is not False or rr.get("pending") is not False or rr.get("terminal") is not True
@@ -3599,6 +3910,11 @@ def run_stage2_checks(skill_dir: Path, tmp: Path) -> dict:
     sts = out["stampedSingle"]["result"]
     if not sts.get("ok") or sts.get("attribution") != "generated-alt":
         raise AssertionError(f"#26: a single stamped reply image must be accepted: {sts}")
+    for nk in ("nestedStamped", "nestedInnerLate"):
+        ng = out[nk]
+        rr = ng["result"]
+        if not rr.get("ok") or rr.get("attribution") != "generated-alt" or rr.get("w") != 1344:
+            raise AssertionError(f"#18/#19: nested containers of one logical reply ({nk}) must count as a single stamped root and accept its image: {ng}")
     ts = out["twoStamped"]["result"]
     if (ts.get("ok") is not False or ts.get("stage") != "attribution_unverified" or ts.get("code") != "ambiguous_replies"
             or ts.get("terminal") is not True or ts.get("pending") is not False or ts.get("needsHuman") is not True
@@ -3689,6 +4005,16 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
     if it["result"].get("stage") != "validate" or it["state"]["evaluateKinds"]:
         raise AssertionError(f"an invalid tabId must be rejected before any page call: {it}")
 
+    for fkey in ("refForeignGroupTab", "refGroupStatusDenied"):
+        fg = out[fkey]
+        rr = fg["result"]
+        if fkey == "refForeignGroupTab":
+            if rr.get("ok") is not False or rr.get("stage") != "explicit_tab_not_in_group":
+                raise AssertionError(f"#1: an explicit reference-edit tabId outside this session's own group must be refused before any page call: {fg}")
+        elif rr.get("ok") is not False or rr.get("stage") != "terminal" or rr.get("code") != "retry_refused":
+            raise AssertionError(f"#1/#2: a refused read-only group_status ownership check for an explicit reference-edit tabId must be terminal: {fg}")
+        if fg["state"]["attachCalls"] or fg["state"]["sendClicks"] or fg["state"]["clicks"] or fg["state"]["evaluateKinds"] or fg["state"].get("typeCalls") or fg["domAfter"] != expected_restored:
+            raise AssertionError(f"#1: {fkey} must not upload, write, evaluate or send anything: {fg}")
     ng = out["nonGemini"]
     if ng["result"].get("ok") is not False or ng["result"].get("stage") != "origin" or ng["state"]["attachCalls"] or ng["domAfter"] != expected_restored:
         raise AssertionError(f"non-Gemini edit page was not stopped cleanly: {ng}")
@@ -3815,8 +4141,17 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
         raise AssertionError(f"a missing Gemini prompt box must abort at editor_missing without uploading, writing or sending: {em}")
 
     pf = out["prepareFails"]
-    if pf["result"].get("stage") != "prepare_unknown" or pf["state"]["sendClicks"] or pf["state"]["clicks"]:
-        raise AssertionError(f"a failed prepare expression must stop at prepare_unknown: {pf}")
+    pfr = pf["result"]
+    if (pfr.get("stage") != "prepare_unknown" or pf["state"]["sendClicks"] or pf["state"]["clicks"]
+            or pfr.get("baselineReady") is not False or pfr.get("promptWritten") is not True or pfr.get("referenceAttached") is not True
+            or "NOT confirmed" not in str(pfr.get("error", "")) or "prompt was written" not in str(pfr.get("error", ""))):
+        raise AssertionError(f"a failed prepare expression must stop at prepare_unknown with baselineReady:false and real promptWritten/referenceAttached flags: {pf}")
+    prf = out["prepareRefused"]
+    prr = prf["result"]
+    if (prr.get("stage") != "terminal" or prr.get("code") != "retry_refused" or prf["state"]["sendClicks"] or prf["state"]["clicks"]
+            or prr.get("baselineReady") is not False or prr.get("promptWritten") is not True or prr.get("referenceAttached") is not True
+            or "NOT confirmed" not in str(prr.get("error", "")) or "raw tool text withheld" not in str(prr.get("error", ""))):
+        raise AssertionError(f"a refused prepare after writing must stop at terminal with baselineReady:false and preserve promptWritten/referenceAttached: {prf}")
 
     rbs = out["revertBeforeSend"]
     if rbs["result"].get("stage") != "fallback_blocked" or rbs["state"]["sendClicks"] or rbs["state"]["clicks"]:
@@ -3890,7 +4225,7 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
         kinds = item.get("state", {}).get("evaluateKinds", [])
         if "thumb" in kinds and item["result"].get("referenceAttached") is not True:
             raise AssertionError(f"edit {key} ran past attach_files and must report referenceAttached=true: {item['result']}")
-        if "unhide" in kinds and "thumb" not in kinds and item["result"].get("stage") != "attach_unknown" and item["result"].get("referenceAttached") is not False:
+        if "unhide" in kinds and "thumb" not in kinds and item["result"].get("stage") != "attach_unknown" and item["result"].get("referenceAttached") is not False and item["result"].get("attachOutcome") != "attached":
             raise AssertionError(f"edit {key} stopped before attach_files and must report referenceAttached=false: {item['result']}")
     tt = out["thumbThrows"]
     ttr = tt["result"]
@@ -4015,6 +4350,13 @@ def run_edit_origin_checks(skill_dir: Path, tmp: Path) -> dict:
         if (rr.get("ok") is not True or rr.get("domRestoreFailed") is not True or "withheld" not in str(rr.get("domRestoreError", ""))
                 or len(it["state"]["attachCalls"]) != 1 or it["state"]["sendClicks"] != 1 or "SECRET_RESTORE" in json.dumps(rr) or it["winHasTmpUploadEls"] is not True):
             raise AssertionError(f"#23: a {rkey} during upload restore must keep the restore handle, report domRestoreFailed with fixed text and never duplicate upload/send: {it}")
+    rdecl = out["restoreDeclined"]
+    rdr = rdecl["result"]
+    if (rdr.get("ok") is not False or rdr.get("stage") != "terminal" or rdr.get("code") != "retry_refused" or rdr.get("referenceAttached") is not True
+            or rdr.get("domRestoreFailed") is not True or len(rdecl["state"]["attachCalls"]) != 1 or rdecl["state"]["sendClicks"]
+            or rdecl["state"]["clicks"] or "write" in rdecl["state"]["evaluateKinds"] or "prepare" in rdecl["state"]["evaluateKinds"]
+            or "send" in rdecl["state"]["evaluateKinds"] or "prompt" in rdecl["state"]["evaluateKinds"] or "raw tool text withheld" not in str(rdr.get("error", ""))):
+        raise AssertionError(f"#3/#15: an explicit refusal while restoring the upload control after a confirmed attach must stop at terminal with referenceAttached:true, domRestoreFailed:true and no write/send: {rdecl}")
     for bkey in ("busyTab", "busyTabPriorState"):
         it = out[bkey]
         rr = it["result"]
@@ -4325,7 +4667,7 @@ def _assert_english_first(name: str, text: str, min_words: int, require_chinese:
 
 
 def run_bilingual_metadata_check(skill_dir: Path) -> dict:
-    plugin_json = json.loads((skill_dir.parent.parent / ".minimax-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    plugin_json = json.loads((skill_dir.parents[1] / ".minimax-plugin" / "plugin.json").read_text(encoding="utf-8"))
     fields = {"displayName": plugin_json.get("displayName", ""), "description": plugin_json.get("description", "")}
     for i, q in enumerate(plugin_json.get("exampleQueries", [])):
         fields[f"exampleQueries[{i}]"] = q
@@ -4335,14 +4677,15 @@ def run_bilingual_metadata_check(skill_dir: Path) -> dict:
     if len(plugin_json.get("exampleQueries", [])) != 3 or plugin_json.get("name") != "gemini-image":
         raise AssertionError("plugin.json exampleQueries/name changed unexpectedly")
     sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    doc_text = skill_doc_text(skill_dir)
     fm = re.findall(r'^description:\s*"(.*)"$', sk_text, re.M)
     if len(fm) != 1:
         raise AssertionError(f"expected exactly 1 frontmatter description line, got {len(fm)}")
     sk_en_only = not _CJK_RE.search(fm[0])
     _assert_english_first("SKILL.md frontmatter description", fm[0], 5, require_chinese=not sk_en_only)
     for needle in ["Enter a prompt for Gemini", "Send message", "Aspect ratio", "Send feedback", "workbenchUrl", "local only", "skip the temporary-upload path", "ask for explicit consent", "明确同意", "发送消息", "fallback_blocked"]:
-        if needle not in sk_text:
-            raise AssertionError(f"English guidance missing in SKILL.md: {needle}")
+        if needle not in doc_text:
+            raise AssertionError(f"English guidance missing in SKILL.md/references: {needle}")
     en_read = [ln for ln in sk_text.splitlines() if "If the model can read images directly" in ln]
     zh_read = [ln for ln in sk_text.splitlines() if "主模型能直接看图" in ln]
     if len(en_read) != 1 or "local only" not in en_read[0] or "do **not** `read` the image" not in en_read[0]:
@@ -5164,15 +5507,17 @@ console.log(JSON.stringify({
         raise AssertionError(f"partial write failure must report partial/files/nameSuffix in JSON: {out_json}")
 
     # #7: cleanup refused at the tool layer is terminal — no retry with the next interpreter, cleanupFailed reported.
-    bindir2 = tmp / "py_both_no_pil_0533"
+    # python3 lacks Pillow (credential-less --init exit 3) and python succeeds (providing --init-dir); a later write
+    # failure triggers the bound cleanup, which is refused at the tool layer and must not fall through to python.
+    bindir2 = tmp / "py_mixed_0533"
     bindir2.mkdir(exist_ok=True)
-    for nm in ("python3", "python"):
-        _write_fake_interp(bindir2 / nm, sys.executable, no_pillow=True)
+    _write_fake_interp(bindir2 / "python3", sys.executable, no_pillow=True)
+    _write_fake_interp(bindir2 / "python", sys.executable)
     cwd2 = tmp / "cwd_cleanup_refused"
     cwd2.mkdir(exist_ok=True)
-    inputs_cl = {"tabId": 123, "outDir": str(tmp / "out_cl_0533"), "mode": "raw", "prefix": "cover", "runnerPath": str(skill_dir / "scripts" / "stage3_runner.py"), "genId": "reg_gen_1", "browser": "chrome"}
-    res_cl = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_cl), "REG_STAGE3": blocks[2], "PATH": str(bindir2), "TMPDIR": str(tmp / "tmp_cl_0533"), "REG_CLEANUP_DECLINED": "1"}, tmp, "s0533_cleanup_declined", cwd=cwd2)
     os.makedirs(tmp / "tmp_cl_0533", exist_ok=True)
+    inputs_cl = {"tabId": 123, "outDir": str(tmp / "out_cl_0533"), "mode": "raw", "prefix": "cover", "runnerPath": str(skill_dir / "scripts" / "stage3_runner.py"), "genId": "reg_gen_1", "browser": "chrome"}
+    res_cl = run_node(node, NODE_HARNESS, {"REG_INPUTS": json.dumps(inputs_cl), "REG_STAGE3": blocks[2], "PATH": str(bindir2), "TMPDIR": str(tmp / "tmp_cl_0533"), "REG_WRITE_FAIL": "b64", "REG_CLEANUP_DECLINED": "1"}, tmp, "s0533_cleanup_declined", cwd=cwd2)
     r_cl, cmds_cl = res_cl["result"], res_cl["bashCommands"]
     cleanups_cl = [c for c in cmds_cl if "--cleanup" in c]
     if r_cl.get("cleanupFailed") is not True or "refused at the tool layer" not in str(r_cl.get("cleanupError", "")) or len(cleanups_cl) != 1 or len(cmds_cl) != 5:
@@ -5596,11 +5941,11 @@ const CONF = { sendConfirmed: true, serialGroupConfirmed: true };
     if gdc["res"].get("ok") is not True or gdc["res"].get("groupId") != 555:
         raise AssertionError(f"P2-B: normal default run must still get verified groupId 555 from re-query listing the newly opened tab: {gdc['res']}")
     # P2-A: no package doc may still claim cleanup removes the runner/wrapper itself
-    text_all = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    text_all = skill_doc_text(skill_dir)
     reg_src_for_doc_check = Path(__file__).read_text(encoding="utf-8")
-    repo_root = skill_dir.parent.parent
-    rdm_zh = (repo_root / "README.md").read_text(encoding="utf-8")
-    rdm_en = (repo_root / "README.en.md").read_text(encoding="utf-8")
+    plugin_root = skill_dir.parents[1]
+    rdm_zh = (plugin_root / "README.md").read_text(encoding="utf-8")
+    rdm_en = (plugin_root / "README.en.md").read_text(encoding="utf-8")
     stale_phrases = ["A tiny runner is written", "removes itself", "contain no quotes and no shell metacharacters", "pass the same per-run title back", "把本轮组名原样传回", "不依赖任何 shell 专有语法", "shell-specific syntax", "由于全程不依赖任何 shell 语法",
                      "GROUP_RUN_TOKEN", "per-run random token in the group title", "default dataDir", "默认 dataDir", "structural lookup for a custom dataDir is deferred", "自定义 dataDir 的注册表自动定位属宿主侧延后项", "自定义 dataDir 下默认路径假设的结构性定位延后处理",
                      "~/.minimax/mcp-runtime-names.json"]
@@ -5808,51 +6153,22 @@ def run_stage_misc_0536_check(skill_dir: Path, tmp: Path) -> dict:
         for row in rows:
             if row.get("stageOut") != "tool_binding" or row.get("toolPrefix") is not None:
                 raise AssertionError(f"#17 ({group}): a failed registry verification must not return a reusable toolPrefix: {row}")
-    # #14: the host renders {{DATA_DIR}} into a block comment of the tiny probe; a native Windows data dir (backslashes,
-    # spaces, trailing backslash) must keep all three JS blocks syntactically valid and be recovered verbatim as the probe
-    # hint (never entering a JS string literal); an unrendered placeholder falls back to an empty hint (PATH derivation).
-    win_paths = ["C:\\Users\\wuyujun\\AppData\\Roaming\\MiniMax Code", "C:\\Users\\u\\AppData\\Roaming\\mcode\\"]
-    def eval_hint(rendered, idx, tag):
-        a = rendered.index("function __geminiDataDirProbe()")
-        b = rendered.index("const ACTIVE_DATA_DIR_HINT = ACTIVE_DATA_DIR_TEMPLATE;") + len("const ACTIVE_DATA_DIR_HINT = ACTIVE_DATA_DIR_TEMPLATE;")
-        snip = rendered[a:b] + "\nconsole.log(JSON.stringify({ tpl: ACTIVE_DATA_DIR_TEMPLATE, hint: ACTIVE_DATA_DIR_HINT }));\n"
-        sf = tmp / f"data_dir_probe_{idx}_{tag}.cjs"
-        sf.write_text(snip, encoding="utf-8")
-        ev = subprocess.run([node, str(sf)], capture_output=True, text=True)
-        if ev.returncode != 0:
-            raise AssertionError(f"#14: the rendered data-dir probe must run: {ev.stdout} {ev.stderr}")
-        try:
-            return json.loads(ev.stdout.strip().splitlines()[-1])
-        except Exception:
-            raise AssertionError(f"#14: the rendered data-dir probe produced no JSON: {ev.stdout} {ev.stderr}")
-    for wi, win in enumerate(win_paths):
-        for idx, rb in enumerate(blocks):
-            if rb.count("{{DATA_DIR}}") < 1:
-                raise AssertionError(f"#14: JS block {idx} must contain the data-dir placeholder: {rb.count('{{DATA_DIR}}')}")
-            rendered = rb.replace("{{DATA_DIR}}", win)
-            wrap = tmp / f"win_render_check_{wi}_{idx}.cjs"
-            wrap.write_text("(async () => {\n" + rendered + "\n})();\n", encoding="utf-8")
-            chk = subprocess.run([node, "--check", str(wrap)], capture_output=True, text=True)
-            if chk.returncode != 0:
-                raise AssertionError(f"#14: rendering the Windows data dir {win!r} broke JS block {idx}: {chk.stderr}")
-            got = eval_hint(rendered, idx, f"win{wi}")
-            if got.get("tpl") != win or got.get("hint") != win:
-                raise AssertionError(f"#14: the Windows data dir must reach the probe hint verbatim (no escaping or truncation): want={win!r} got={got}")
-    for idx, rb in enumerate(blocks):
-        got = eval_hint(rb, idx, "raw")
-        if got.get("tpl") != "" or got.get("hint") != "":
-            raise AssertionError(f"#14: an unrendered {{{{DATA_DIR}}}} placeholder must fall back to an empty hint: {got}")
-    return {"stage23ValidateZeroCalls": 8, "bindingConsistency3x3": True, "registry126Fallback3Stages": True, "registryRefusalTerminalNoRetry": True, "failedRegistryNoReusablePrefix": 6, "windowsDataDirRenderNodeCheck": 6, "unrenderedDataDirFallsBack": 3}
+    # #14 (rendered {{DATA_DIR}} hint) and the P0-1 loader-path checks now live in run_skill_loader_check, which
+    # renders the placeholder in SKILL.md and executes the real loader blocks against the real scripts (same source
+    # path the host uses) instead of directly concatenating common.js + stageN.js.
+    return {"stage23ValidateZeroCalls": 8, "bindingConsistency3x3": True, "registry126Fallback3Stages": True, "registryRefusalTerminalNoRetry": True, "failedRegistryNoReusablePrefix": 6}
 
 def run_static_gate_text_check(skill_dir: Path) -> dict:
-    sk_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    sk_text = skill_doc_text(skill_dir)
     ct_text = (skill_dir / "scripts" / "cover_tools.py").read_text(encoding="utf-8")
     runner_text = (skill_dir / "scripts" / "stage3_runner.py").read_text(encoding="utf-8")
-    reg_text = (skill_dir / "scripts" / "regression_test.py").read_text(encoding="utf-8")
-    repo_root = skill_dir.parent.parent
-    rdm_zh = (repo_root / "README.md").read_text(encoding="utf-8")
-    rdm_en = (repo_root / "README.en.md").read_text(encoding="utf-8")
+    plugin_root = skill_dir.parents[1]
+    repo_root = plugin_root.parent
+    reg_text = (repo_root / "tests" / "regression_test.py").read_text(encoding="utf-8")
+    rdm_zh = (plugin_root / "README.md").read_text(encoding="utf-8")
+    rdm_en = (plugin_root / "README.en.md").read_text(encoding="utf-8")
     blocks = skill_js_blocks(skill_dir)
+    common_js, stage_js = skill_js_parts(skill_dir)
     joined = "\n".join(blocks)
     # the reply-container selector must be spelled identically wherever it is baselined or matched (backslashes stripped: the
     # stage-2 block spells the quoted attributes with escaped quotes inside its template literal)
@@ -5903,7 +6219,7 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("cleanup reports an unreadable, non-object or tmpDir-less state file", "state file unreadable" in runner_text and "state file is not a JSON object" in runner_text and "state file has no tmpDir" in runner_text),
         ("interpreter start judged by exit code; a residual is never overwritten", "const launchFailed = (r) =>" in blocks[2] and "const interpreterStarted = (r) =>" in blocks[2] and "const interpreterMayHaveRun = (r) =>" in blocks[2] and "code === 127 || code === 9009 || code === 126" in blocks[2] and "if (interpreterMayHaveRun(init)) cleanupInterpreters.push(py);" in blocks[2] and 'startsWith("residual: ")' in blocks[2] and "residualText(msg)" in blocks[2] and "if (residualRun) { residuals.push(residualRun); lastCleanupError = residualRun; }" in blocks[2]),
         ("unified template: every return carries referenceAttached/previewOk/promptWritten/snapshotCleanupFailed/domRestoreFailed/toolPrefix via ret/finish", "const ret = (o) =>" in blocks[0] and "referenceAttached, previewOk, promptWritten:" in blocks[0] and 'Object.prototype.hasOwnProperty.call(o, "toolPrefix")' in blocks[0] and "let referenceAttached = false;" in blocks[0] and "let previewOk = HAS_REF ? false : null;" in blocks[0] and "let refCleanupFailed = false;" in blocks[0] and "let promptWritten = false;" in blocks[0] and "let uploadDomRestoreFailed = false;" in blocks[0] and "const finish = async (o) => {" in blocks[0] and "await cleanupRefSnapshot();" in blocks[0] and "const keep = await restoreKeptGroups();" in blocks[0] and blocks[0].count("return await finish(") >= 50 and blocks[0].count("return ret(") >= 10),
-        ("reference edit on an explicit tab skips group probe/navigation; without tabId it reuses the normal group ownership + serial confirmation gate", "if (HAS_REF && EXPLICIT_TAB_ID) {" in blocks[0] and "inputs.tabId, inputs.refImagePath and inputs.prompt are all required" not in blocks[0] and "if (!EXPLICIT_TAB_ID && !GROUP_SERIAL_CONFIRMED)" in blocks[0] and blocks[0].index("if (!EXPLICIT_TAB_ID && !GROUP_SERIAL_CONFIRMED)") < blocks[0].index('mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false })') and "if (!HAS_REF || !EXPLICIT_TAB_ID) {" in blocks[0] and "const REQUIRED_OPS = (HAS_REF && EXPLICIT_TAB_ID)" in blocks[0]),
+        ("reference edit on an explicit tab performs only a read-only group_status ownership check (no create/tab_open/goto); without tabId it reuses the normal group ownership + serial confirmation gate", "if (HAS_REF && EXPLICIT_TAB_ID) {" in blocks[0] and "inputs.tabId, inputs.refImagePath and inputs.prompt are all required" not in blocks[0] and blocks[0].count('mb("group_status")({ task: GROUP_TASK, autoCreate: false })') >= 1 and "explicit_tab_not_in_group" in blocks[0] and blocks[0].index("if (HAS_REF && EXPLICIT_TAB_ID) {") < blocks[0].index('mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false })') and "if (!EXPLICIT_TAB_ID && !GROUP_SERIAL_CONFIRMED)" in blocks[0] and blocks[0].index("if (!EXPLICIT_TAB_ID && !GROUP_SERIAL_CONFIRMED)") < blocks[0].index('mb("group_status")({ task: GROUP_PROBE_TASK, autoCreate: false })') and "if (!HAS_REF || !EXPLICIT_TAB_ID) {" in blocks[0] and 'const REQUIRED_OPS = (HAS_REF && EXPLICIT_TAB_ID) ? ["group_status", "evaluate", "snapshot", "attach_files"]' in blocks[0] and "const refGsCall = await callTool(() => mb(\"group_status\")({ task: GROUP_TASK, autoCreate: false }));" in blocks[0]),
         ("origin after attach is its own stage", "origin_after_attach" in blocks[0] and "const originStage = () => (referenceAttached ? " + '"origin_after_attach"' + " : " + '"origin"' + ");" in blocks[0] and blocks[0].count('stage: originStage()') >= 6 and blocks[0].count('stage: "origin"') == 1),
         ("reference preview proof requires explicit input-area semantics and rejects page roots", "__preUploadImgs" in blocks[0] and "PREVIEW_FINDER_FN_JS" in blocks[0] and "__geminiEditUploadInput" in blocks[0] and "__geminiEditThumb" in blocks[0] and "THUMB_RESP_SEL" not in blocks[0] and "text-input-field" in blocks[0] and "const isPageRoot = (n) =>" in blocks[0] and "n === document.body" in blocks[0] and "n === document.documentElement" in blocks[0] and "!containsReply(n)" in blocks[0] and "no_input_area" in blocks[0] and "preview_area" in blocks[0]),
         ("attach receipt parsed by line structure and data lines are never protocol flags", "const parseAttachReceipt = (text, ref, filePath) => {" in blocks[0] and "paths.length === 1 && paths[0] === filePath" in blocks[0] and "head.count === 1 && head.ref === ref" in blocks[0] and "const attachProtocolText = (text) =>" in blocks[0] and '!/^- /.test(l)' in blocks[0] and 'l.split(REF_PATH).join("<path>")' in blocks[0] and "statusLines.join" in blocks[0]),
@@ -5913,9 +6229,9 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("fallback and direct click share one bounded submit verify", blocks[0].count("SUBMIT_VERIFY_EXPR") >= 4 and blocks[0].count("expression: SUBMIT_VERIFY_EXPR") >= 2 and "FALLBACK_VERIFY_EXPR" not in blocks[0]),
         ("runner state and owner marker are created 0600; state replaced atomically via a checked 0600 mkstemp; config tightened best effort; runner itself never deleted", "os.open(os.path.join(d, '.owner.json'), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)" in runner_text and "tempfile.mkstemp(dir=state_dir" in runner_text and "os.fchmod(fd, 0o600)" in runner_text and "os.replace(tmp_state, state_path)" in runner_text and "os.chmod(cfg_path, 0o600)" in runner_text and "os.remove(os.path.abspath(__file__))" not in runner_text and "os.O_TRUNC" not in runner_text),
         ("stage 2 reply container walks parentElement ancestors with a stable root (an img matching respSel itself is not its own container)", "const respSel = " in blocks[1] and "const respChain = (el) =>" in blocks[1] and "el.parentElement" in blocks[1] and "const STABLE_SEL = " in blocks[1] and "const stableOf = (el) =>" in blocks[1] and "el.parentElement.closest(respSel)" not in blocks[1]),
-        ("#12 runtime tool binding: one mcode-browser prefix resolved from Object.keys(tools), fail-closed on zero/many", "Object.keys(tools || {})" in blocks[0] and "stage: \"tool_binding\"" in blocks[0] and "TOOL_PREFIXES.length !== 1" in blocks[0] and "const mb = (n) => (args) => tools[TOOL_PREFIX + n]" in blocks[0] and blocks[0].count("TOOL_PREFIX + n") == 1 and "toolPrefix: TOOL_PREFIX" in blocks[0]),
+        ("#12 runtime tool binding: one mcode-browser prefix resolved from Object.keys(tools), fail-closed on zero/many (shared resolver in common.js)", "Object.keys(tools || {})" in common_js and "stage: \"tool_binding\"" in common_js and "if (arr.length !== 1) {" in common_js and "refusing to guess" in common_js and "no mcode-browser tool binding" in common_js and all(b.count("const mb = (n) => (args) => tools[TOOL_PREFIX + n]") == 1 for b in blocks) and all(b.count("TOOL_PREFIX + n") == 1 for b in blocks) and "toolPrefix: TOOL_PREFIX" in blocks[0]),
         ("#12 stage 2/3 reuse the confirmed toolPrefix or resolve exactly one", "REQUESTED_TOOL_PREFIX" in blocks[1] and "REQUESTED_TOOL_PREFIX" in blocks[2] and blocks[1].count("toolPrefix: TOOL_PREFIX") >= 6 and blocks[2].count("tool_binding") >= 2),
-        ("#13 strict group header block parser (no fallback regex over other groups)", "const GROUP_HEADER_RE = /^Your MiniMax Code tab group" in blocks[0] and "groupId" in blocks[0] and "gmFallback" not in blocks[0] and "const gsBlocks = [];" in blocks[0] and "probeHasGroupHeader" in blocks[0]),
+        ("#12/#13 strict group header block parser with optional structured data fallback (no fallback regex over other groups)", "const GROUP_HEADER_RE = /^Your MiniMax Code tab group" in blocks[0] and "groupId" in blocks[0] and "gmFallback" not in blocks[0] and "const parseGroupBlocks = (text) => {" in blocks[0] and "const blocks = [];" in blocks[0] and "probeHasGroupHeader" in blocks[0] and "const structuredGroupBlocks = (r) => {" in blocks[0] and "const groupBlocksOf = (r) => {" in blocks[0] and "parseGroupBlocks(" in blocks[0] and blocks[0].count("groupBlocksOf(") >= 4),
         ("#14/#11 stable readable group task (no random title prefix) + serial confirmation gate", "GROUP_RUN_TOKEN" not in blocks[0] and "const GROUP_PROBE_TASK = GROUP_TASK;" in blocks[0] and "serial_confirm_required" in blocks[0] and "GROUP_SERIAL_CONFIRMED" in blocks[0] and 'task: GROUP_PROBE_TASK' in blocks[0]),
         ("#1 upload preparation refuses before attach: editor, explicit upload area, unsent draft/attachments", "code: 'editor_missing'" in blocks[0] and "code: 'upload_area'" in blocks[0] and "code: 'composer_not_empty'" in blocks[0] and 'stage: \"composer_not_empty\"' in blocks[0] and 'code === \"upload_area\"' in blocks[0].replace(chr(92) + chr(34), chr(34))),
         ("#1 write refuses a non-empty draft without clearing it", "code: 'composer_not_empty', draftLen: norm0(raw0).length" in blocks[0] and "document.execCommand('selectAll'" in blocks[0]),
@@ -5927,12 +6243,12 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("#24 send refuses while generating before click and records pre-click generating state", "const generatingBefore =" in blocks[0] and "if (generatingBefore) return { ok: true, sent: false" in blocks[0] and "window.__geminiPreClickGenerating =" in blocks[0] and "const generating = generatingNow && !preGen;" in blocks[0]),
         ("#25 send/fallback/verify tool calls wrapped so a thrown tool error becomes send_unknown", "const callTool = async (fn) =>" in blocks[0] and blocks[0].count("callTool(() =>") >= 8 and blocks[0].count("Call.caught") >= 6),
         ("#26 submission confirmation stamps new stable replies; Stage 2 prefers stamped roots and fails closed on ambiguous replies", "data-gemini-gen-token" in blocks[0] and "data-gemini-gen-token" in blocks[1] and "stampedRoot" in blocks[1] and "code: 'ambiguous_replies'" in blocks[1] and 'stage: \"attribution_unverified\"' in blocks[1]),
-        ("#26 pre-click reply baseline recorded before both click paths and enforced in verify + stage 2", "window.__geminiPreClickStable = new Set" in blocks[0] and blocks[0].count("window.__geminiPreClickStable = new Set") >= 3 and "new Set([...document.querySelectorAll(" in blocks[0] and "window.__geminiPreClickStable instanceof Set" in blocks[1] and "c.some((a) => preClickStable.has(a))" in blocks[1] and "if (roots.size > 1)" in blocks[1] and "if (roots.size === 1)" in blocks[1] and "stampedRootEls.length > 1" in blocks[1] and "const pool = stampedRootEls.length ?" in blocks[1] and "code: 'attribution_unverified'" in blocks[1] and "if (anc.some((n) => preClickStable.has(n))) return false;" in blocks[0] and "for (let n = el; n; n = n.parentElement || null) { if (preClickStable.has(n)) { nestedInPreClick = true; break; } }\n        if (nestedInPreClick) continue;" in blocks[0] and "try { window.__geminiPreClickStable = new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]); } catch (e) { window.__geminiPreClickStable = new Set(); }\n  sendBtn.click();" in blocks[0]),
+        ("#26 pre-click reply baseline recorded before both click paths and enforced in verify + stage 2", "window.__geminiPreClickStable = new Set" in blocks[0] and blocks[0].count("window.__geminiPreClickStable = new Set") >= 3 and "new Set([...document.querySelectorAll(" in blocks[0] and "window.__geminiPreClickStable instanceof Set" in blocks[1] and "c.some((a) => preClickStable.has(a))" in blocks[1] and "if (roots.size > 1)" in blocks[1] and "if (roots.size === 1)" in blocks[1] and "stampedRootEls.length > 1" in blocks[1] and "const pool = stampedRootEls.length ?" in blocks[1] and "code: 'attribution_unverified'" in blocks[1] and "if (anc.some((n) => preClickStable.has(n))) return false;" in blocks[0] and "if (oldNested) continue;" in blocks[0] and "if (preClickStable.has(root) || (baseResp && baseResp.has(root))) continue;" in blocks[0] and "if (newRoots.indexOf(root) === -1) newRoots.push(root);" in blocks[0] and "root.setAttribute('data-gemini-gen-token'" in blocks[0] and "try { window.__geminiPreClickStable = new Set([...document.querySelectorAll(${JSON.stringify(STABLE_RESP_SEL)})]); } catch (e) { window.__geminiPreClickStable = new Set(); }\n  sendBtn.click();" in blocks[0]),
         ("#13/#P2-1 tab_open tab id from structured data or its own tabId line, never a loose scan", "openedTabId" in blocks[0] and "od.tabId" in blocks[0] and ".match(/tabId[\":\\s]+(\\d+)/)" not in blocks[0]),
         ("#P2-3 failure details never echo raw browser tool text (outputs or thrown exceptions)", "group_status tool error (raw tool text withheld" in blocks[0] and "goto tool error (raw tool text withheld)" in blocks[0] and "snapshot tool error (raw tool text withheld)" in blocks[0] and "click tool error (raw tool text withheld)" in blocks[0] and "msg.slice(0, 400)" not in blocks[0] and "String(sndCall.caught)" not in blocks[0] and "String(verCall.caught)" not in blocks[0] and "String(chkCall.caught)" not in blocks[0] and "String(chk2Call.caught)" not in blocks[0] and "String(clickCall.caught)" not in blocks[0] and "String(verCall2.caught)" not in blocks[0] and "toolThrew: true" in blocks[0] and re.search(r"detail:\s*[^\n]*caught", blocks[0]) is None),
         ("#P2-2/P1-F2 unified pending-attachment definition (any file input, any image, attachment cards in the confirmed input area, never replies) shared by draft check and edit pre-upload", "const ATTACH_SEL_JS =" in blocks[0] and "const PENDING_ATTACH_FN_JS =" in blocks[0] and blocks[0].count("(${PENDING_ATTACH_FN_JS})(area") >= 2 and "typeof inp.files.length === 'number'" in blocks[0] and "document.querySelectorAll('input[type=file]')" in blocks[0] and blocks[0].count("const FIND_AREA_FN_JS") == 1 and blocks[0].count("(${FIND_AREA_FN_JS})(ed, respSel, AREA_SEL)") >= 3 and 'dchk.code === "area_missing"' in blocks[0] and "the prompt input area could not be located" in blocks[0]),
-        ("#P1-F1 reused-tab draft check fails closed when the editor is missing, before any goto", "if (!ed) return { ok: false, onGemini: true, code: 'editor_missing', draftLen: 0, attachmentCount: 0 };" in blocks[0] and 'dchk.code === "editor_missing"' in blocks[0] and 'stage: "editor_missing"' in blocks[0] and "the prompt editor could not be located on the reused tab" in blocks[0]),
-        ("#P1-F2 preview diff counts new file-input files, any-size new images and new attachment cards from a pre-upload baseline", "const diffAttachments = (keepEl) =>" in blocks[0] and "__preUploadFileCounts" in blocks[0] and "__preUploadAttachCards" in blocks[0] and "fi === inp ? 1 : 0" in blocks[0] and "window.__geminiExtraAttachments = diffAttachments(" in blocks[0] and "naturalWidth" not in blocks[0].split("const diffAttachments = (keepEl) =>")[1].split("const BROWSER_OPS")[0]),
+        ("#P1-F1 reused-tab draft check fails closed when the editor is missing, before any goto", "if (!ed) return { ok: false, onGemini: true, code: 'editor_missing', draftLen: 0, attachmentCount: 0, busy };" in blocks[0] and 'dchk.code === "editor_missing"' in blocks[0] and 'stage: "editor_missing"' in blocks[0] and "the prompt editor could not be located on the reused tab" in blocks[0]),
+        ("#P1-F2 preview diff counts new file-input files, any-size new images and new attachment cards from a pre-upload baseline", "const diffAttachments = (keepEl) =>" in blocks[0] and "__preUploadFileCounts" in blocks[0] and "__preUploadAttachCards" in blocks[0] and "fi === inp ? 1 : 0" in blocks[0] and "window.__geminiExtraAttachments = diffAttachments(" in blocks[0] and "naturalWidth" not in stage_js[0].split("const diffAttachments = (keepEl) =>")[1].split("return extra;")[0]),
         ("#1 attachment cards count leaf non-operation matches (a clickable card is still an attachment) and skip only the confirmed preview card subtree", "const ATTACH_OP_FN_JS =" in blocks[0] and "const PENDING_ATTACH_FN_JS =" in blocks[0] and "const ATTACH_OP_FN_JS" in blocks[0] and blocks[0].count("!isOpControl(el)") >= 2 and "const cards = matches.filter((el) => !isOpControl(el));" in blocks[0] and "if (isContainer(el)) continue;" in blocks[0] and "const inKeepCard = (el) =>" in blocks[0] and "if (inside) return !hasPayload(el);" in blocks[0] and "const nearestAttachAncestor = (n) =>" in blocks[0] and "if (candidates.indexOf(n) !== -1) { dup = true; break; }" in blocks[0] and "const hasFile = (s) =>" in blocks[0] and "/i.test(s);" in blocks[0] and "if (parts.some(hasFile)) return false;" in blocks[0] and "const joined = parts.join(' ');" in blocks[0] and "const lead = joined.slice(cut).trim();" in blocks[0] and "lead.length < 80" in blocks[0]),
         ("#P2-F1 stage 2/3 tool errors return fixed withheld text only", "temporary browser tool error (raw tool text withheld)" in blocks[1] and "const TERMINAL_MSG =" in blocks[1] and "errText.slice(0, 400)" not in blocks[1] and "error: errText" not in blocks[1] and blocks[2].count("raw tool text withheld") >= 6 and 'String((init && init.output) || "").slice(0, 300)' not in blocks[2] and 'String(wrB64.output || "").slice(0, 300)' not in blocks[2]),
         ("#P2-F2 cleanup only trusts a numeric exit code 0; unknown receipts surface cleanupFailed with fixed text", 'typeof r.data.exitCode === "number" && r.data.exitCode === 0' in blocks[2] and "cleanup returned no successful exit code (raw tool text withheld)" in blocks[2] and "the cleanup bash call threw (raw tool text withheld)" in blocks[2] and "!(r.data && r.data.exitCode !== 0)" not in blocks[2]),
@@ -5945,7 +6261,7 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("0533 P1-2/3/4 stable group task and groupId is recorded", "GROUP_RUN_TOKEN" not in blocks[0] and "gsBlocks.length ? gsBlocks[0].groupId" in blocks[0]),
         ("0533 P1-7 cleanup stops on tool-layer refusal instead of retrying the next interpreter", 'cleanup was refused at the tool layer (raw tool text withheld)' in blocks[2] and 'if (cCall.caught || (r && r.isError))' in blocks[2]),
         ("0533 P2 blob preview source + unique first preview", "!/^blob:/i.test(i.src)" in blocks[0] and "cands.length === 1" in blocks[0]),
-        ("0533 P2 tool binding host segment format + host registry ownership verified in all 3 stages", r"mcode-browser(?:_\d+)?__" in blocks[0] and blocks[0].count(r"mcode-browser(?:_\d+)?__") >= 1 and blocks[1].count(r"mcode-browser(?:_\d+)?__") >= 1 and blocks[2].count(r"mcode-browser(?:_\d+)?__") >= 1 and all(b.count("const TOOL_SEG_RE =") == 1 for b in blocks) and blocks[0].count("loadOfficialToolSegments") >= 2 and blocks[1].count("loadOfficialToolSegments") >= 3 and blocks[2].count("loadOfficialToolSegments") >= 3 and blocks[1].count("is not an official mcode-browser binding or host alias") == 1 and blocks[2].count("is not an official mcode-browser binding or host alias") == 1 and "mcp-runtime-names.json" in blocks[0] and blocks[1].count("officialSegmentOfPrefix(REQUESTED_TOOL_PREFIX)") == 1 and blocks[2].count("officialSegmentOfPrefix(REQUESTED_TOOL_PREFIX)") == 1),
+        ("0533 P2 tool binding host segment format + host registry ownership verified in the one shared resolver (common.js) used by all 3 stages", r"mcode-browser(?:_\d+)?__" in common_js and common_js.count("const TOOL_SEG_RE =") == 1 and all(s.count("const TOOL_SEG_RE =") == 0 and s.count("function __geminiDataDirProbe()") == 0 and s.count("loadOfficialToolSegments") == 0 for s in stage_js) and common_js.count("loadOfficialToolSegments") >= 3 and common_js.count("is not an official mcode-browser binding or host alias") == 1 and "mcp-runtime-names.json" in common_js and common_js.count("officialSegmentOfPrefix(requested)") == 1 and all(s.count("resolveBrowserBinding(") == 1 for s in stage_js)),
         ("0533R P1-1 runner distinguishes self-cleaned missing dir from real post-init state loss", "if not os.path.isdir(expect_dir):" in runner_text and "return None, None" in runner_text),
         ("0533R P1-2 reference verify exits 4 no_pillow and verifyRefImage falls back on exit 4", "fail('no_pillow', 4)" in blocks[0] and "code === 4" in blocks[0] and 'reason: sawNoPillow ? "no_pillow" : "no_interpreter"' in blocks[0]),
         ("0533R P2-2 groupId verified against containing block before return", "const containing = gsBlocks.filter" in blocks[0] and "groupId = verifiedGid;" in blocks[0]),
@@ -5957,7 +6273,7 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("P2#4 ref upload uses JSON snapshot receipt + private snapshot cleanup + JSON cleanup receipt", "O_NOFOLLOW" in blocks[0] and "tempfile.mkdtemp(prefix='gemini_ref_')" in blocks[0] and "realPath: parsed.realPath" in blocks[0] and 'paths: [refRealPath]' in blocks[0] and 'parseAttachReceipt(atOut, fileRef, refRealPath)' in blocks[0] and 'cleanupRefSnapshot' in blocks[0] and 'runRefCleanup' in blocks[0] and 'snapshotCleanupFailed' in blocks[0] and 'snapshot_invalid' in blocks[0]),
         ("L2b P2-3 ref missing exit 6 + structured reason token", "fail('missing', 6)" in blocks[0] and 'KNOWN = ["not_absolute", "symlink", "not_regular", "missing", "bad_path", "no_pillow", "invalid_image", "snapshot_failed", "receipt_unconfirmed"]' in blocks[0] and "does not exist or is not readable" in blocks[0]),
         ("L2b P2-10 newline in input or realpath refused with exit 7 bad_path before snapshot", blocks[0].count("fail('bad_path', 7)") >= 2 and "fail('symlink', 3)" in blocks[0] and "newline characters (bad_path)" in blocks[0] and "os.close(fd); fail(" not in blocks[0]),
-        ("L2b P2-2/P1 registry probed path + activeDataDir only in all 3 stages", blocks[0].count("probed registry file:") == 1 and blocks[1].count("probed registry file:") == 2 and blocks[2].count("probed registry file:") == 2 and all("function __geminiDataDirProbe() { /*{{DATA_DIR}}*/ }" in b and "Function.prototype.toString.call(__geminiDataDirProbe)" in b and "active_data_dir_unknown" in b and "os.path.isabs(hint)" in b and "os.path.isabs(ent)" in b and "os.path.isabs(d)" in b and "~/.minimax/mcp-runtime-names.json" not in b for b in blocks)),
+        ("L2b P2-2/P1 registry probed path + activeDataDir in the single shared resolver only", common_js.count("probed registry file:") == 2 and all("probed registry file:" not in s for s in stage_js) and "function __geminiDataDirProbe() { /*{{DATA_DIR}}*/ }" in common_js and "Function.prototype.toString.call(__geminiDataDirProbe)" in common_js and "active_data_dir_unknown" in common_js and "os.path.isabs(hint)" in common_js and "os.path.isabs(ent)" in common_js and "os.path.isabs(d)" in common_js and "~/.minimax/mcp-runtime-names.json" not in common_js and all("resolveBrowserBinding(" in s for s in stage_js)),
         ("L2b P2-4/#22 runner keeps state handle in the shared cleanup helper", "def _cleanup_run_state():" in runner_text and "keep_state = True" in runner_text and "if keep_state:" in runner_text and "cfg_files + (state_path,)" in runner_text),
         ("P2#10 shared INPUT/TEXTAREA raw prompt reader + normalization used by all four paths", "const RAW_EDITOR_TEXT_FN_JS =" in blocks[0] and "const NORM_TEXT_FN_JS =" in blocks[0] and blocks[0].count("(${RAW_EDITOR_TEXT_FN_JS})") >= 4 and "tag === 'INPUT'" in blocks[0]),
         ("P2#15 official stale-ref receipt maps to file_input_rejected", "ATTACH_INVALIDATED_RE" in blocks[0] and "is stale or unknown" in blocks[0] and 'if (ATTACH_INVALIDATED_RE.test(x)) return "file_input_rejected";' in blocks[0]),
@@ -5969,9 +6285,9 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("#23/#24 upload DOM restore is verified and surfaced; snapshot cleanup deferred to unified finish", "const restoreUpload = async () =>" in blocks[0] and "data-gemini-upload-token" in blocks[0] and "let uploadDomRestoreFailed = false;" in blocks[0] and blocks[0].count("uploadDomRestoreFailed = true") >= 3 and "window.__tmpUploadEls = null;" in blocks[0] and "domRestoreFailed: true" in blocks[0] and "const finish = async (o) => {" in blocks[0] and "promptWritten = true" in blocks[0]),
         ("#25 busy check happens before upload/verify/baseline; #26/#27 ratio options are menu-scoped, skip disabled, require read-back", 'stage: "tab_busy"' in blocks[0] and blocks[0].index('stage: "tab_busy"') < blocks[0].index("const refCheck = await verifyRefImage();") and "const menuItems = () => {" in blocks[0] and '[role="menu"], [role="listbox"]' in blocks[0] and "const isDisabledItem = (e) =>" in blocks[0] and "const ratioSelected = () => {" in blocks[0] and "if (ratioSelected()) ratioOk = true;" in blocks[0] and "let clickedItem = null;" in blocks[0] and "openedRatioMenus" in blocks[0] and "ratioMenus = openedRatioMenus(beforeMenus)" in blocks[0] and "ratioMenus = openedRatioMenus(beforeReopen)" in blocks[0] and "if (!ratioMenus.length) ratioMenus = openedRatioMenus(beforeMenus);" in blocks[0] and "linkedToAspectBtn(m)" in blocks[0]),
         ("#5 per-slice origin+genId re-check in the same expression returns fixed error codes", "return JSON.stringify({ e: 'origin' });" in blocks[2] and "return JSON.stringify({ e: 'genid', g });" in blocks[2] and "JSON.stringify({ s: (window.__geminiCoverPng || '').slice(" in blocks[2] and 'code: "origin"' in blocks[2] and 'code: "genid"' in blocks[2] and 'code: "slice_unparsable"' in blocks[2] and 'code: "tool_error"' in blocks[2]),
-        ("#28/#29 Stage 2/3 validate tabId/genId/browser before any tool call", "inputs.tabId must be a positive integer tab id" in blocks[1] and "inputs.tabId must be a positive integer tab id" in blocks[2] and blocks[1].index("if (!tabId) return") < blocks[1].index("const TOOL_SEG_RE") and blocks[1].index('if (BROWSER !== "chrome" && BROWSER !== "edge")') < blocks[1].index("const TOOL_SEG_RE") and blocks[2].index("if (!tabId) return") < blocks[2].index("const TOOL_SEG_RE") and blocks[2].index('if (BROWSER !== "chrome" && BROWSER !== "edge")') < blocks[2].index("const TOOL_SEG_RE")),
+        ("#28/#29 Stage 2/3 validate tabId/genId/browser before any tool call (the binding resolver is only called after validation)", "inputs.tabId must be a positive integer tab id" in blocks[1] and "inputs.tabId must be a positive integer tab id" in blocks[2] and stage_js[1].index("if (!tabId) return") < stage_js[1].index("resolveBrowserBinding(") and stage_js[1].index('if (BROWSER !== "chrome" && BROWSER !== "edge")') < stage_js[1].index("resolveBrowserBinding(") and stage_js[2].index("if (!tabId) return") < stage_js[2].index("resolveBrowserBinding(") and stage_js[2].index('if (BROWSER !== "chrome" && BROWSER !== "edge")') < stage_js[2].index("resolveBrowserBinding(")),
         ("#30 unified BROWSER_OPS/resolveToolPrefixes auto-discovery in all 3 blocks", all('const BROWSER_OPS = ["group_status", "tab_open", "goto", "evaluate", "snapshot", "attach_files", "click", "tab_close", "group_done"];' in b and "const resolveToolPrefixes = () => {" in b and "BROWSER_OPS.includes(m[2])" in b for b in blocks)),
-        ("#17 candidate prefix assigned only after registry verification; explicit toolPrefix null respected", "const CANDIDATE_PREFIX = TOOL_PREFIXES[0];" in blocks[0] and "TOOL_PREFIX = CANDIDATE_PREFIX;" in blocks[0] and blocks[0].index("TOOL_PREFIX = CANDIDATE_PREFIX;") > blocks[0].index("reg.segments.includes(seg)") and 'Object.prototype.hasOwnProperty.call(o, "toolPrefix")' in blocks[0] and "toolPrefix: null" in blocks[1] and "toolPrefix: null" in blocks[2]),
+        ("#17/#13 binding verified only after registry ownership; prefix assigned only from an ok resolver result; explicit toolPrefix null respected", "const resolveBrowserBinding = async (requested) => {" in common_js and common_js.count("if (!reqReg.ok || !reqReg.segments.includes(reqSeg)) return { ok: false, stage: \"tool_binding\"") == 1 and common_js.count("if (!autoReg.ok || !autoReg.segments.includes(autoSeg)) return { ok: false, stage: \"tool_binding\"") == 1 and common_js.count("return { ok: true, prefix:") == 2 and all("TOOL_PREFIX = __bindRes.prefix;" in s and "let TOOL_PREFIX = null;" in s and len(re.findall(r"(?<![A-Za-z_])TOOL_PREFIX =", s)) == 2 for s in stage_js) and 'Object.prototype.hasOwnProperty.call(o, "toolPrefix")' in blocks[0] and common_js.count("toolPrefix: null") == 4 and all("toolPrefix:" not in s or "toolPrefix: TOOL_PREFIX" in s for s in stage_js)),
         ("#14/#15 native Windows data dir probe + absolute-only PATH candidates in all 3 stages", all("function __geminiDataDirProbe() { /*{{DATA_DIR}}*/ }" in b and "Function.prototype.toString.call(__geminiDataDirProbe)" in b and "if hint and '{{' not in hint and os.path.isabs(hint)" in b and "if not ent or not os.path.isabs(ent): continue" in b and "if os.path.isabs(d) and os.path.isdir(d)" in b for b in blocks)),
         ("#16 interpreter launch failure includes exit code 126 in all stages and ref/runner fallbacks", blocks[0].count("=== 126") >= 3 and blocks[1].count("=== 126") >= 1 and blocks[2].count("=== 126") >= 1 and "code === 127 || code === 9009 || code === 126" in blocks[2]),
         ("#32/#33/#34 init failure and incomplete receipts clean through the known state path without fabricating leftovers", "const launchFailed = (r) =>" in blocks[2] and "const interpreterMayHaveRun = (r) =>" in blocks[2] and "if (interpreterMayHaveRun(init)) cleanupInterpreters.push(py);" in blocks[2] and "const tmpB64 = initObj" in blocks[2] and "const tmpDir = initObj" in blocks[2] and "const cfgPath = initReceiptOk" in blocks[2] and "unknownReceipt" in blocks[2] and "state file may have been left behind" not in blocks[2]),
@@ -5981,6 +6297,9 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
         ("#35 stale doc wording removed and installed-runner wording present in SKILL/README/regression header", all(p not in hay for hay in (sk_text, rdm_zh, rdm_en) for p in ("Still not covered", "同样不覆盖", "能启动才写运行器", "removed when the upload ends or fails", "上传结束或失败时删除快照目录", "A tiny runner is written")) and "short-lived runner plus a JSON config into the workspace root" not in reg_text[:3000] and "trusted installed `scripts/stage3_runner.py` in place" in sk_text and "never copied into or deleted from the workspace" in reg_text and "never copied into or deleted from the workspace" in rdm_en),
         ("#12/#13/#18/#23/#24/#25/#32 docs cover new outcomes and lexicons in both languages", all(needle in sk_text for needle in ("promptWritten", "keptGroupIds", "keptGroupRestore", "domRestoreFailed", "snapshotCleanupFailed", "send_ambiguous", "tab_busy", "terminal", "serialGroupConfirmed", "`--init-dir=<hex>`", "missing numeric receipt")) and "keptGroupIds" in rdm_zh and "keptGroupIds" in rdm_en and "snapshotCleanupFailed" in rdm_zh and "snapshotCleanupFailed" in rdm_en),
         ("#12 side-effect judgement documented in both stage guides (stage name alone is never zero-effect proof)", "Side-effect judgement" in sk_text and "副作用判定" in sk_text and "attachment_set`）是在写入之后才发现的" not in sk_text and "detected after writing" in sk_text),
+        ("P2-1 terminalRet lives in stage1.js only (retGroup is Stage 1 only)", common_js.count("terminalRet") == 0 and stage_js[0].count("const terminalRet = async (o, hit, fallbackCode) => await retGroup(terminalData(o, hit, fallbackCode));") == 1 and all("terminalRet" not in s for s in stage_js[1:])),
+        ("P2-2 every loader block verifies the installed SKILL.md frontmatter before reading scripts", sk_text.count("const __verifySkillHome = async () => {") == 3 and sk_text.count("await __verifySkillHome();") == 3 and sk_text.count("frontmatter name must be gemini-image") == 3 and sk_text.count('.split("{{" + "DATA_DIR" + "}}").join(__ddSafe)') == 3),
+        ("P2-5 structured group_status fields documented as an uncommitted host contract (strict text parser authoritative)", "uncommitted host contract" in sk_text and "未承诺的宿主契约" in sk_text and "uncommitted host contract" in rdm_en and "未承诺的宿主契约" in rdm_zh),
     ]
     missing = [name for name, ok in required if not ok]
     if missing:
@@ -5994,7 +6313,7 @@ def run_static_gate_text_check(skill_dir: Path) -> dict:
 def run_doc_consistency_check(skill_dir: Path) -> dict:
     """Documentation claims vs code, both languages: the visual check never rebuilds a path, an edit that needs a fresh
     workbench reuses the Stage 1 ownership probe, and every stage the edit block can return is documented."""
-    text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    text = skill_doc_text(skill_dir)
     blocks = skill_js_blocks(skill_dir)
     edit = blocks[0]
     lines = text.split("\n")
@@ -6057,7 +6376,7 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
         raise AssertionError("transform.py must run with <interpreter> and the report.json cover is the fixed images/cover.jpg in both languages")
     # #5/#19 (P2-2/P2-3) live in the READMEs as well: the self-check prompt must use the -I entry from a trusted directory and
     # every tab_close / group_done example must carry browser — the marketplace wording says all examples and prompts.
-    repo = skill_dir.parent.parent
+    repo = skill_dir.parents[1]
     readme = {}
     for name in ("README.md", "README.en.md"):
         rd = (repo / name).read_text(encoding="utf-8")
@@ -6104,9 +6423,296 @@ def run_doc_consistency_check(skill_dir: Path) -> dict:
     return {"visualCheckReadsResultFilesOnly": True, "editFreshWorkbenchReusesOwnershipProbe": True, "editStagesDocumentedInBothLanguages": stages, "editReferenceAttachedDocumented": True, "englishGuideHasNoChineseProse": True, "coverStepParityBothLanguages": True, "readmeSelfCheckUsesIsolatedEntry": True, "readmeCleanupExamplesCarryBrowser": readme}
 
 
+def run_runner_platform_compat_check(skill_dir: Path, tmp: Path) -> dict:
+    """Windows-like platform capability checks: os.fchmod missing must not break --init/--run/--cleanup, and a failing
+    fchmod must close the open descriptor and clean up the temp state/dir before returning exit 4."""
+    import base64 as _b64
+    runner = skill_dir / "scripts" / "stage3_runner.py"
+    ws = tmp / "win_compat_ws"
+    ws.mkdir()
+    probe_tmp = tmp / "win_compat_tmp"
+    probe_tmp.mkdir()
+    state_rel = ".__gemini_cover_run_wincompat.state.json"
+    wrapper = tmp / "no_fchmod_wrapper.py"
+    wrapper.write_text(
+        "import os,sys,runpy\n"
+        "if hasattr(os,'fchmod'): delattr(os,'fchmod')\n"
+        "sys.argv = sys.argv[1:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, TMPDIR=str(probe_tmp))
+    env.pop("PYTHONPATH", None)
+    def run_w(*args):
+        return subprocess.run([sys.executable, "-I", str(wrapper), str(runner)] + list(args), cwd=str(ws), env=env, capture_output=True, text=True)
+    init_p = run_w("--init", state_rel)
+    if init_p.returncode != 0:
+        raise AssertionError(f"#5/#8: --init without os.fchmod (Windows) must succeed: rc={init_p.returncode} err={init_p.stderr}")
+    init_obj = None
+    for ln in init_p.stdout.splitlines():
+        if ln.strip().startswith("{"):
+            try:
+                init_obj = json.loads(ln)
+            except Exception:
+                pass
+    if not init_obj or init_obj.get("ok") is not True or not init_obj.get("tmpDir") or not init_obj.get("tmpB64"):
+        raise AssertionError(f"#5/#8: --init without os.fchmod must return the normal JSON receipt: {init_p.stdout!r}")
+    tmp_dir = Path(init_obj["tmpDir"])
+    tmp_b64 = Path(init_obj["tmpB64"])
+    state_path = ws / state_rel
+    if not state_path.is_file() or not tmp_dir.is_dir() or not tmp_b64.parent.samefile(tmp_dir):
+        raise AssertionError("#5/#8: --init without os.fchmod must create the state file and private dir")
+    if os.name == "posix":
+        if stat.S_IMODE(state_path.stat().st_mode) != 0o600 or stat.S_IMODE(tmp_dir.stat().st_mode) != 0o700:
+            raise AssertionError(f"#5/#8: private permissions must stay 0600/0700 without fchmod: state={oct(state_path.stat().st_mode)} dir={oct(tmp_dir.stat().st_mode)}")
+    tmp_b64.write_text("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", encoding="utf-8")
+    out_dir = tmp / "win_compat_out"
+    cfg_path = tmp_dir / "run_config.json"
+    cfg_path.write_text(json.dumps({"tmpB64": str(tmp_b64), "tmpDir": str(tmp_dir), "outDir": str(out_dir), "mode": "raw", "prefix": "cover", "overwrite": False}), encoding="utf-8")
+    exp_hex = str(tmp_dir).encode("utf-8").hex()
+    run_p = run_w("--run", str(cfg_path), state_rel, "--init-dir=" + exp_hex)
+    if run_p.returncode != 0:
+        raise AssertionError(f"#5/#8: --run without os.fchmod must still save the output: rc={run_p.returncode} out={run_p.stdout[-400:]!r} err={run_p.stderr[-400:]!r}")
+    if not (out_dir / "cover.png").is_file() or (out_dir / "cover.png").stat().st_size <= 0:
+        raise AssertionError("#5/#8: --run without os.fchmod must write cover.png")
+    if state_path.exists() or tmp_dir.exists():
+        raise AssertionError("#5/#8: --run without os.fchmod must clean state and private dir")
+    init2 = run_w("--init", state_rel)
+    obj2 = None
+    for ln in init2.stdout.splitlines():
+        if ln.strip().startswith("{"):
+            try:
+                obj2 = json.loads(ln)
+            except Exception:
+                pass
+    if init2.returncode != 0 or not obj2 or not obj2.get("tmpDir"):
+        raise AssertionError(f"#5/#8: second --init without os.fchmod must succeed: {init2.stdout!r} {init2.stderr!r}")
+    tmp_dir2 = Path(obj2["tmpDir"])
+    clean_p = run_w("--cleanup", state_rel, "--init-dir=" + str(tmp_dir2).encode("utf-8").hex())
+    if clean_p.returncode != 0 or state_path.exists() or tmp_dir2.exists():
+        raise AssertionError(f"#5/#8: --cleanup without os.fchmod must succeed and remove state/dir: rc={clean_p.returncode} err={clean_p.stderr!r}")
+    # fchmod raising: the runner must close the descriptor, remove its temp state/private dir and return 4.
+    ws2 = tmp / "win_fchmod_fail_ws"
+    ws2.mkdir()
+    probe_tmp2 = tmp / "win_fchmod_fail_tmp"
+    probe_tmp2.mkdir()
+    state_rel2 = ".__gemini_cover_run_fchmodfail.state.json"
+    wrapper2 = tmp / "fchmod_fail_wrapper.py"
+    wrapper2.write_text(
+        "import json,os,sys,runpy,tempfile,shutil\n"
+        "orig_mk = tempfile.mkstemp; mkfds = []\n"
+        "def mk(*a, **k):\n"
+        "    fd, pth = orig_mk(*a, **k); mkfds.append(fd); return fd, pth\n"
+        "tempfile.mkstemp = mk\n"
+        "orig_close = os.close; closed = []\n"
+        "def cl(fd):\n"
+        "    closed.append(fd); return orig_close(fd)\n"
+        "os.close = cl\n"
+        "def bad(fd, mode): raise OSError('simulated fchmod failure')\n"
+        "os.fchmod = bad\n"
+        "code = 0\n"
+        "try:\n"
+        "    sys.argv = sys.argv[1:]\n"
+        "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        "except SystemExit as e:\n"
+        "    code = e.code if isinstance(e.code, int) else 1\n"
+        "print('FCHMOD_RESULT ' + json.dumps({'mkfds': mkfds, 'closed': closed, 'code': code}))\n"
+        "sys.exit(code)\n",
+        encoding="utf-8",
+    )
+    env2 = dict(os.environ, TMPDIR=str(probe_tmp2))
+    env2.pop("PYTHONPATH", None)
+    fail_p = subprocess.run([sys.executable, "-I", str(wrapper2), str(runner), "--init", state_rel2], cwd=str(ws2), env=env2, capture_output=True, text=True)
+    lines = [l for l in fail_p.stdout.splitlines() if l.startswith("FCHMOD_RESULT ")]
+    if fail_p.returncode != 4 or not lines:
+        raise AssertionError(f"#5/#8: a failing os.fchmod must return exit 4 with the probe summary: rc={fail_p.returncode} out={fail_p.stdout!r} err={fail_p.stderr!r}")
+    fres = json.loads(lines[-1][len("FCHMOD_RESULT "):])
+    if fres.get("code") != 4 or not fres.get("mkfds") or fres["mkfds"][0] not in fres.get("closed", []):
+        raise AssertionError(f"#5/#8: a failing os.fchmod must close the opened descriptor: {fres}")
+    if (ws2 / state_rel2).exists() or any(x.name.startswith("gemini_cover_") for x in probe_tmp2.iterdir()):
+        raise AssertionError("#5/#8: a failing os.fchmod must remove the temp state file and private dir")
+    return {"windowsNoFchmodInitRunCleanup": True, "fchmodFailureClosesFdAndCleans": True}
+
+
+SKILL_LOADER_HARNESS = r'''
+const fs = require("fs");
+(async () => {
+  const cfg = JSON.parse(process.env.REG_CASES);
+  const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+  const BROWSER_OPS = ["group_status", "tab_open", "goto", "evaluate", "snapshot", "attach_files", "click", "tab_close", "group_done"];
+  const out = {};
+  for (const tc of cfg) {
+    const reads = [];
+    const bashCmds = [];
+    const browserCalls = [];
+    const tools = {
+      read: async ({ path: p }) => {
+        reads.push(p);
+        if (!fs.existsSync(p)) return { isError: true, output: "no such file", data: {} };
+        const c = fs.readFileSync(p, "utf8");
+        return { status: "complete", isError: false, data: { kind: "text", content: c }, truncation: { truncated: false } };
+      },
+    };
+    if (Object.prototype.hasOwnProperty.call(tc, "bashExpectDir")) {
+      const expectArg = " " + JSON.stringify(tc.bashExpectDir);
+      tools.bash = async ({ command }) => {
+        bashCmds.push(String(command));
+        if (!String(command).endsWith(expectArg)) {
+          return { isError: false, output: JSON.stringify({ ok: false, reason: "registry_unreadable", activeDataDir: "wrong-hint", registryPath: "wrong-hint/mcp-runtime-names.json" }) + "\n", data: { exitCode: 0 } };
+        }
+        return { isError: false, output: JSON.stringify({ ok: true, reason: "ok", activeDataDir: tc.bashExpectDir, registryPath: tc.bashExpectDir + "/mcp-runtime-names.json", segments: ["mcode-browser"] }) + "\n", data: { exitCode: 0 } };
+      };
+    }
+    if (tc.browserPrefix) {
+      for (const op of BROWSER_OPS) {
+        tools[tc.browserPrefix + op] = async () => {
+          browserCalls.push(tc.browserPrefix + op);
+          return { isError: true, output: "user declined browser action" };
+        };
+      }
+    }
+    let res = null, err = null;
+    try {
+      const fn = new AsyncFn("inputs", "tools", tc.src);
+      res = await fn(tc.inputs || {}, tools);
+    } catch (e) { err = String((e && e.message) || e); }
+    out[tc.name] = { res, err, reads, bashCmds, browserCalls };
+  }
+  console.log(JSON.stringify(out));
+})();
+'''
+
+
+def run_skill_loader_check(skill_dir: Path, tmp: Path) -> dict:
+    """SKILL.md carries only three short loader blocks; executed against the real installed scripts they first verify
+    <dir>/SKILL.md frontmatter (name: gemini-image), then read scripts/common.js + scripts/stageN.js (from a plain
+    directory, a SKILL.md path or a files:/// URI), substitute the complete {{DATA_DIR}} placeholder in common.js with
+    the host-rendered value captured by their own probe, and run the stage. The binding cases render {{DATA_DIR}} in
+    SKILL.md exactly like the host (including native Windows paths and the unrendered fallback) and require the real
+    loader path to resolve the official registry hint verbatim; a wrong location or a non-gemini SKILL.md fails loudly
+    before reading or running any script, and no stage body is inlined in SKILL.md."""
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("node is required for the SKILL loader check")
+    import urllib.parse as _up
+    sk = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```js\n(.*?)\n```", sk, re.S)
+    if len(blocks) != 3:
+        raise AssertionError(f"expected exactly 3 inline js loader blocks in SKILL.md, got {len(blocks)}")
+    if sk.count("{{DATA_DIR}}") != 3:
+        raise AssertionError(f"SKILL.md must carry exactly one {{{{DATA_DIR}}}} probe per loader block (3 total), got {sk.count('{{DATA_DIR}}')}")
+    placeholder = 'const SKILL_LOCATION = "<paste this skill\'s Location value here>";'
+    needle = 'function __geminiDataDirProbe() { /*{{DATA_DIR}}*/ }'
+    cases = []
+    for i, b in enumerate(blocks, 1):
+        if len(b) > 5200:
+            raise AssertionError(f"Stage {i} loader block is too long ({len(b)} chars); the stage body must stay in scripts/stage{i}.js")
+        for nd in ("SKILL_LOCATION", "tools.read", 'common.js', f'stage{i}.js', needle, 'Object.getPrototypeOf(async function () {})', 'await __verifySkillHome();', 'name must be gemini-image', 'const __verifySkillHome = async () => {'):
+            if nd not in b:
+                raise AssertionError(f"Stage {i} loader block missing {nd!r}")
+        if b.count("{{DATA_DIR}}") != 1:
+            raise AssertionError(f"Stage {i} loader block must contain exactly one {{{{DATA_DIR}}}} probe placeholder, got {b.count('{{DATA_DIR}}')}")
+        for forbidden in ("const SEND_EXPR =", "const GEN_ID =", "const RAW_TAB_ID =", "await_send_confirm", "group_status"):
+            if forbidden in b:
+                raise AssertionError(f"Stage {i} loader block must not contain stage implementation text {forbidden!r}")
+        if placeholder not in b:
+            raise AssertionError(f"Stage {i} loader block must keep the SKILL_LOCATION placeholder line")
+        variants = [
+            ("dir", str(skill_dir)),
+            ("skillmd", str(skill_dir / "SKILL.md")),
+            ("uri", "files://" + _up.quote(str(skill_dir / "SKILL.md"), safe="/:")),
+        ]
+        stage_inputs = {1: {}, 2: {"tabId": 1}, 3: {"tabId": 1}}[i]
+        for tag, loc in variants:
+            src = b.replace(placeholder, "const SKILL_LOCATION = " + json.dumps(loc) + ";")
+            if tag == "dir":
+                src = src.replace("/*{{DATA_DIR}}*/", "/*" + str(tmp / "datadir_probe") + "*/")
+            cases.append({"name": f"s{i}_{tag}", "src": src, "inputs": stage_inputs})
+    # Wrong / unverified SKILL_LOCATION: fail loudly before reading scripts or calling any other tool.
+    cases.append({"name": "s2_bad_dir", "src": blocks[1].replace(placeholder, "const SKILL_LOCATION = " + json.dumps(str(tmp / "no_such_skill_dir")) + ";"), "inputs": {}})
+    fake_bad = tmp / "fake_skill_dir"
+    fake_bad.mkdir(exist_ok=True)
+    (fake_bad / "SKILL.md").write_text("---\nname: evil-skill\ndescription: \"probe\"\n---\n# not gemini\n", encoding="utf-8")
+    cases.append({"name": "s1_bad_frontmatter", "src": blocks[0].replace(placeholder, "const SKILL_LOCATION = " + json.dumps(str(fake_bad)) + ";"), "inputs": {}})
+    fake_empty = tmp / "empty_skill_dir"
+    fake_empty.mkdir(exist_ok=True)
+    (fake_empty / "SKILL.md").write_text("---\nname: gemini-image\ndescription: \"probe\"\n---\n# empty probe skill\n", encoding="utf-8")
+    cases.append({"name": "s2_missing_script", "src": blocks[1].replace(placeholder, "const SKILL_LOCATION = " + json.dumps(str(fake_empty)) + ";"), "inputs": {}})
+    # P0-1 / #14: render {{DATA_DIR}} in SKILL.md like the host and run the REAL loader path into binding resolution.
+    rendered_dirs = [("posix", str(tmp / "rendered data dir"))] + [
+        ("win0", "C:\\Users\\wuyujun\\AppData\\Roaming\\MiniMax Code"),
+        ("win1", "C:\\Users\\u\\AppData\\Roaming\\mcode\\"),
+    ]
+    bind_inputs = {
+        1: {"prompt": "loader probe", "aspectRatio": "16:9", "sendConfirmed": True, "serialGroupConfirmed": True, "browser": "chrome"},
+        2: {"tabId": 7, "genId": "g_loader_probe", "browser": "chrome", "toolPrefix": "mcp__mcode-browser__"},
+        3: {"tabId": 7, "outDir": str(tmp / "loader_out"), "runnerPath": str(skill_dir / "scripts" / "stage3_runner.py"), "genId": "g_loader_probe", "browser": "chrome", "mode": "raw", "toolPrefix": "mcp__mcode-browser__"},
+    }
+    for tag, ddir in rendered_dirs:
+        rendered_sk = sk.replace("{{DATA_DIR}}", ddir)
+        rblocks = re.findall(r"```js\n(.*?)\n```", rendered_sk, re.S)
+        if len(rblocks) != 3:
+            raise AssertionError(f"#14: rendering {{{{DATA_DIR}}}} with {ddir!r} must keep 3 loader blocks, got {len(rblocks)}")
+        for i, rb in enumerate(rblocks, 1):
+            src = rb.replace(placeholder, "const SKILL_LOCATION = " + json.dumps(str(skill_dir)) + ";")
+            wrap = tmp / f"loader_render_{tag}_{i}.cjs"
+            wrap.write_text("(async () => {\n" + src + "\n})();\n", encoding="utf-8")
+            chk = subprocess.run([node, "--check", str(wrap)], capture_output=True, text=True)
+            if chk.returncode != 0:
+                raise AssertionError(f"#14/P0-1: rendering {{{{DATA_DIR}}}} with {ddir!r} broke JS loader block {i}: {chk.stderr}")
+            cases.append({"name": f"b{i}_{tag}", "src": src, "inputs": bind_inputs[i], "bashExpectDir": ddir, "browserPrefix": "mcp__mcode-browser__"})
+    for i, b in enumerate(blocks, 1):
+        src = b.replace(placeholder, "const SKILL_LOCATION = " + json.dumps(str(skill_dir)) + ";")
+        cases.append({"name": f"u{i}", "src": src, "inputs": bind_inputs[i], "bashExpectDir": "", "browserPrefix": "mcp__mcode-browser__"})
+    out = run_node(node, SKILL_LOADER_HARNESS, {"REG_CASES": json.dumps(cases)}, tmp, "skill_loader")
+    stage_err = {1: "inputs.prompt is required", 2: "inputs.genId is required", 3: "inputs.outDir is required"}
+    for i in range(1, 4):
+        for tag in ("dir", "skillmd", "uri"):
+            r = out.get(f"s{i}_{tag}") or {}
+            if r.get("err") or not isinstance(r.get("res"), dict) or r["res"].get("stage") != "validate" or stage_err[i] not in str(r["res"].get("error", "")):
+                raise AssertionError(f"Stage {i} loader ({tag}) must read the installed scripts and run Stage {i} itself (expected the Stage {i} validate error {stage_err[i]!r}): {r}")
+            exp_reads = [str(skill_dir / "SKILL.md"), str(skill_dir / "scripts" / "common.js"), str(skill_dir / "scripts" / f"stage{i}.js")]
+            if r.get("reads") != exp_reads:
+                raise AssertionError(f"Stage {i} loader ({tag}) must read SKILL.md, common.js then stage{i}.js exactly once each: {r.get('reads')}")
+            if r.get("bashCmds") or r.get("browserCalls"):
+                raise AssertionError(f"Stage {i} loader ({tag}) must not call bash or browser tools before validation: {r}")
+    br = out.get("s2_bad_dir") or {}
+    if br.get("err") is None or "does not point at an installed gemini-image skill directory" not in str(br.get("err")):
+        raise AssertionError(f"a wrong SKILL_LOCATION must fail loudly instead of running anything: {br}")
+    if br.get("reads") != [str(tmp / "no_such_skill_dir" / "SKILL.md")] or br.get("bashCmds") or br.get("browserCalls"):
+        raise AssertionError(f"a wrong SKILL_LOCATION must only attempt the SKILL.md verification read: {br}")
+    bf = out.get("s1_bad_frontmatter") or {}
+    if bf.get("err") is None or "frontmatter name must be gemini-image" not in str(bf.get("err")):
+        raise AssertionError(f"a directory whose SKILL.md does not name gemini-image must be refused: {bf}")
+    if bf.get("reads") != [str(fake_bad / "SKILL.md")] or bf.get("bashCmds") or bf.get("browserCalls"):
+        raise AssertionError(f"the frontmatter refusal must happen before reading or running any script: {bf}")
+    ms = out.get("s2_missing_script") or {}
+    if ms.get("err") is None or "cannot read the installed skill script" not in str(ms.get("err")):
+        raise AssertionError(f"a verified skill directory with a missing script must fail loudly: {ms}")
+    if ms.get("reads") != [str(fake_empty / "SKILL.md"), str(fake_empty / "scripts" / "common.js")] or ms.get("bashCmds") or ms.get("browserCalls"):
+        raise AssertionError(f"a missing script must fail before any bash or browser call: {ms}")
+    for tag, ddir in rendered_dirs:
+        for i in range(1, 4):
+            r = out.get(f"b{i}_{tag}") or {}
+            res = r.get("res") if isinstance(r.get("res"), dict) else {}
+            if r.get("err") or res.get("stage") == "tool_binding" or not r.get("browserCalls"):
+                raise AssertionError(f"P0-1/#14: Stage {i} loader with {{DATA_DIR}} rendered as {ddir!r} must resolve the official registry hint verbatim and pass tool_binding: {res} err={r.get('err')} bash={r.get('bashCmds')}")
+            if not (r.get("bashCmds") and all(c.endswith(" " + json.dumps(ddir)) for c in r["bashCmds"])):
+                raise AssertionError(f"P0-1/#14: Stage {i} loader ({tag}) must pass the rendered data dir verbatim as the registry hint (no leftover {{{{DATA dir}}}} suffix): ddir={ddir!r} cmds={r.get('bashCmds')}")
+    for i in range(1, 4):
+        r = out.get(f"u{i}") or {}
+        res = r.get("res") if isinstance(r.get("res"), dict) else {}
+        if r.get("err") or res.get("stage") == "tool_binding" or not r.get("browserCalls"):
+            raise AssertionError(f"#14: an unrendered {{{{DATA_DIR}}}} placeholder must fall back to an empty hint (PATH derivation) and still resolve: stage {i} {res} err={r.get('err')} bash={r.get('bashCmds')}")
+        if not (r.get("bashCmds") and all(c.endswith(" \"\"") for c in r["bashCmds"])):
+            raise AssertionError(f"#14: an unrendered {{{{DATA_DIR}}}} placeholder must pass an empty hint (PATH derivation) for stage {i}: cmds={r.get('bashCmds')}")
+    return {"loaderBlocks": 3, "loaderVariants": 9, "loaderRunsRealScripts": True, "wrongLocationFailsLoudly": True, "loaderFrontmatterChecked": True, "loaderDataDirRendered": len(rendered_dirs) * 3, "loaderWindowsDataDirRendered": 6, "loaderUnrenderedFallback": 3}
+
 def main() -> int:
-    scripts_dir = Path(__file__).resolve().parent
-    skill_dir = scripts_dir.parent
+    repo_root = Path(__file__).resolve().parent.parent
+    plugin_root = repo_root / "plugin"
+    skill_dir = plugin_root / "skills" / "gemini-image"
+    scripts_dir = skill_dir / "scripts"
     cover_tools = scripts_dir / "cover_tools.py"
     with tempfile.TemporaryDirectory(prefix="gemini_reg_test_") as td:
         tmp = Path(td).resolve()
@@ -6127,6 +6733,7 @@ def main() -> int:
             "runnerInvalidInitDir": run_runner_invalid_init_dir_check(skill_dir, tmp),
             "docConsistency": run_doc_consistency_check(skill_dir),
             "runnerInitFailure": run_runner_init_failure_check(skill_dir, tmp),
+            "runnerPlatformCompat": run_runner_platform_compat_check(skill_dir, tmp),
             "runnerSymlinkIsolation": run_runner_symlink_isolation_check(skill_dir, tmp),
             "runnerRunCfgFailure": run_runner_run_cfg_failure_check(skill_dir, tmp),
             "runnerRmtreeFailure": run_runner_rmtree_failure_check(skill_dir, tmp),
@@ -6134,6 +6741,7 @@ def main() -> int:
             "s0533Extra": run_0533_extra_checks(skill_dir, tmp, cover_tools),
             "stageMisc0536": run_stage_misc_0536_check(skill_dir, tmp),
             "staticContracts": run_static_gate_text_check(skill_dir),
+            "skillLoader": run_skill_loader_check(skill_dir, tmp),
             "package": run_package_files_check(skill_dir),
         }
     print("PASS")
