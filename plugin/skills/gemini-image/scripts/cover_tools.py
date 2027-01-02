@@ -123,6 +123,177 @@ def _is_reparse(st) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & _REPARSE_POINT)
 
 
+class _TerminatedBySigterm(Exception):
+    """Raised by the SIGTERM handler. It is an ordinary Exception so the existing failure path still releases this
+    run's own placeholders, removes this run's own .part temp file by identity and prints the JSON receipt."""
+
+
+def _on_sigterm(signum, frame):
+    raise _TerminatedBySigterm("cover_tools was terminated by SIGTERM before finishing; uncommitted outputs were released")
+
+
+def _install_sigterm_handler():
+    try:
+        import signal as _signal
+        if hasattr(_signal, "SIGTERM"):
+            return _signal.signal(_signal.SIGTERM, _on_sigterm)
+    except Exception:
+        pass
+    return None
+
+
+def _restore_sigterm_handler(prev):
+    if prev is None:
+        return
+    try:
+        import signal as _signal
+        _signal.signal(_signal.SIGTERM, prev)
+    except Exception:
+        pass
+
+
+def _cleanup_owned_temp(tmp: str, identity):
+    """Remove tmp only when it is still the very file this run created (fstat identity from its open fd).
+
+    ENOENT counts as already cleaned. A different inode, a symlink / reparse point / non-regular file, a hard link
+    (st_nlink != 1) or an inspection failure preserves the path and returns a FIXED residual message (no foreign content
+    is echoed); the caller reports it in the failure receipt.
+    """
+    try:
+        st = os.lstat(tmp)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "the temporary output file could not be inspected and was preserved for manual inspection"
+    if stat.S_ISLNK(st.st_mode) or _is_reparse(st) or not stat.S_ISREG(st.st_mode):
+        return "the temporary output file is no longer a regular file and was preserved for manual inspection"
+    if identity is None or (st.st_dev, st.st_ino) != (int(identity[0]), int(identity[1])):
+        return "the temporary output file was replaced by another file and the replacement was preserved for manual inspection"
+    if st.st_nlink != 1:
+        return "the temporary output file has hard links and was preserved for manual inspection"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "the temporary output file could not be removed and was preserved for manual inspection"
+    return None
+
+
+def _verified_journal_path(cand):
+    """Return <real private dir>/out_plan.json when cand names out_plan.json inside a verified private temp dir."""
+    try:
+        if not cand or os.path.basename(str(cand)) != "out_plan.json":
+            return None
+        parent = os.path.dirname(os.path.abspath(str(cand)))
+        if not os.path.isdir(parent):
+            return None
+        real_parent = os.path.realpath(parent)
+        tmp_root = os.path.realpath(tempfile.gettempdir())
+        if os.path.dirname(real_parent) != tmp_root or not os.path.basename(real_parent).startswith("gemini_cover_"):
+            return None
+        marker = os.path.join(real_parent, ".owner.json")
+        lst = os.lstat(marker)
+        if stat.S_ISLNK(lst.st_mode) or _is_reparse(lst) or not stat.S_ISREG(lst.st_mode):
+            return None
+        with open(marker, encoding="utf-8") as mf:
+            own = json.load(mf)
+        if not isinstance(own, dict) or not own.get("token"):
+            return None
+        return os.path.join(real_parent, "out_plan.json")
+    except Exception:
+        return None
+
+
+class _OutPlanJournal:
+    """Data-only output plan journal written INSIDE the verified private temp directory (never into outDir).
+
+    The runner reads it after a decode timeout (after the child exited or was killed) to remove uncommitted
+    placeholders and .part temp files strictly by (dev, ino) identity and to report committed files. Every update writes
+    a fresh 0600 exclusive temp file, fsyncs it and atomically replaces out_plan.json in the same private directory.
+    """
+
+    def __init__(self, path: str, out_dir: Path, targets, suffix: str):
+        self.path = path
+        self.dir = os.path.dirname(path)
+        self.seq = 0
+        items = []
+        for p, kind, is_reserved, owner, _snap in targets:
+            items.append({
+                "path": str(p),
+                "kind": kind,
+                "nameSuffix": suffix or "",
+                "placeholder": ({"dev": int(owner[0]), "ino": int(owner[1])} if is_reserved and owner is not None else None),
+                "temp": None,
+                "committed": False,
+            })
+        self.data = {"version": 1, "outDir": str(out_dir), "nameSuffix": suffix or "", "items": items}
+        self._write()
+
+    def _write(self) -> None:
+        payload = json.dumps(self.data, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        self.seq += 1
+        tmp = os.path.join(self.dir, "out_plan." + str(os.getpid()) + "." + str(self.seq) + ".tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp, flags, 0o600)
+        ident = None
+        try:
+            st = os.fstat(fd)
+            ident = (st.st_dev, st.st_ino)
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+            tmp = None
+            try:
+                dfd = os.open(self.dir, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp is not None:
+                try:
+                    st2 = os.lstat(tmp)
+                    if ident is not None and stat.S_ISREG(st2.st_mode) and (st2.st_dev, st2.st_ino) == ident and st2.st_nlink == 1:
+                        os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def _item(self, index):
+        if index is None:
+            return None
+        try:
+            return self.data["items"][int(index)]
+        except Exception:
+            return None
+
+    def note_temp(self, index, identity, tmp_path=None) -> None:
+        item = self._item(index)
+        if item is None:
+            return
+        item["temp"] = ({"dev": int(identity[0]), "ino": int(identity[1]), "path": str(tmp_path)} if identity is not None and tmp_path else None)
+        self._write()
+
+    def note_committed(self, index) -> None:
+        item = self._item(index)
+        if item is None:
+            return
+        item["committed"] = True
+        item["temp"] = None
+        self._write()
+
+
+
 class _TargetLock:
     """Exclusive, non-blocking OS lock on ONE final output file name.
 
@@ -383,7 +554,7 @@ def _verify_overwrite_target(target: Path, snapshot) -> None:
         )
 
 
-def safe_save(im: Image.Image, target: Path, fmt: str, expected_owner=None, overwrite_snapshot=_NO_OVERWRITE, **kw) -> None:
+def safe_save(im: Image.Image, target: Path, fmt: str, expected_owner=None, overwrite_snapshot=_NO_OVERWRITE, journal=None, journal_index=None, **kw) -> None:
     """Write through an exclusive temp file in the target directory, then atomically replace.
 
     Permissions: a NEW file (including one that replaces this run's own 0-byte placeholder) stays 0600 — private, and never
@@ -392,11 +563,28 @@ def safe_save(im: Image.Image, target: Path, fmt: str, expected_owner=None, over
     file is refused, and permissions are never re-read from an unverified path). For a reserved target, expected_owner is
     the (st_dev, st_ino) record of this run's placeholder: right before the atomic replace the path must still be that
     very inode, otherwise the commit is refused and the temp file is removed.
+
+    The temp file's identity is recorded from the open descriptor IMMEDIATELY after mkstemp. On any failure the temp
+    file is removed only when it is still that very inode (regular, non-reparse, st_nlink == 1); a replacement or a
+    hard-linked / non-regular file is preserved and reported through the exception's residual_temp attribute (a fixed
+    message, never foreign content). When a journal is given it records the temp identity right after mkstemp and the
+    commit right after os.replace.
     """
     fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix="." + target.name + ".", suffix=".part")
+    tmp_dev_ino = None
     try:
-        tmp_identity = None
-        with os.fdopen(fd, "wb") as fh:
+        st_fd = os.fstat(fd)
+        if stat.S_ISREG(st_fd.st_mode) and not _is_reparse(st_fd):
+            tmp_dev_ino = (st_fd.st_dev, st_fd.st_ino)
+    except OSError:
+        tmp_dev_ino = None
+    tmp_identity = None
+    try:
+        if journal is not None:
+            journal.note_temp(journal_index, tmp_dev_ino, tmp)
+        fobj = os.fdopen(fd, "wb")
+        fd = -1
+        with fobj as fh:
             im.save(fh, format=fmt, **kw)
             fh.flush()
             os.fsync(fh.fileno())
@@ -439,13 +627,27 @@ def safe_save(im: Image.Image, target: Path, fmt: str, expected_owner=None, over
         ):
             raise ValueError(f"the temporary output file {tmp} was replaced or is not the file that was written; refusing to commit it")
         os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        tmp_dev_ino = None
+        if journal is not None:
+            journal.note_committed(journal_index)
+    except BaseException as e:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        residual_tmp = _cleanup_owned_temp(tmp, tmp_dev_ino)
+        if residual_tmp:
+            try:
+                setattr(e, "residual_temp", residual_tmp)
+            except Exception:
+                pass
+        elif journal is not None:
+            try:
+                journal.note_temp(journal_index, None)
+            except Exception:
+                pass
         raise
-
 
 def main() -> int:
     ap = _JsonArgumentParser()
@@ -457,6 +659,7 @@ def main() -> int:
     ap.add_argument("--aspect", type=float, default=900.0 / 383.0, help="crop width/height ratio (default 900/383)")
     ap.add_argument("--prefix", default="cover", help="output file basename prefix")
     ap.add_argument("--overwrite", action="store_true", help="explicitly replace existing regular output files")
+    ap.add_argument("--journal", default=None, help="optional out_plan.json path inside this run's verified private temp directory")
     try:
         args = ap.parse_args()
     except SystemExit as e:
@@ -466,11 +669,13 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=True))
         return 1
 
+    prev_sigterm = _install_sigterm_handler()
     reserved: list[tuple[Path, tuple]] = []
     pending: set[str] = set()
     locks: list[_TargetLock] = []
     written = []
     suffix = None
+    journal = None
     try:
         if not math.isfinite(args.aspect) or not (0.2 <= args.aspect <= 10):
             raise ValueError("--aspect must be a finite number between 0.2 and 10")
@@ -489,6 +694,11 @@ def main() -> int:
         im.load()
         w, h = im.size
         out_dir = Path(args.out_dir).expanduser().resolve()
+        journal_path = None
+        if args.journal:
+            journal_path = _verified_journal_path(args.journal)
+            if not journal_path:
+                raise ValueError("--journal must be out_plan.json inside this run's verified private temp directory; refusing to write the output plan journal elsewhere")
 
         crop = None
         x0 = y0 = 0
@@ -516,9 +726,14 @@ def main() -> int:
         targets, suffix, locks = plan_targets(out_dir, prefix, args.mode, h900, args.overwrite)
         reserved = [(p, owner) for p, _kind, is_reserved, owner, _snap in targets if is_reserved and owner is not None]
         pending = {str(p) for p, _k, is_reserved, _o, _s in targets if is_reserved}
-        for path, kind, is_reserved, owner, overwrite_snap in targets:
+        if journal_path:
+            journal = _OutPlanJournal(journal_path, out_dir, targets, suffix)
+        for j_index, (path, kind, is_reserved, owner, overwrite_snap) in enumerate(targets):
             expected_owner = owner if is_reserved else None
             save_kw = {"expected_owner": expected_owner} if is_reserved else {"overwrite_snapshot": overwrite_snap}
+            if journal is not None:
+                save_kw["journal"] = journal
+                save_kw["journal_index"] = j_index
             if kind == "png":
                 safe_save(im, path, "PNG", **save_kw)
                 written.append({"file": str(path), "w": w, "h": h})
@@ -555,6 +770,9 @@ def main() -> int:
         if not isinstance(e, Exception):
             raise
         out = {"ok": False, "error": str(e)}
+        residual_tmp = getattr(e, "residual_temp", None)
+        if residual_tmp:
+            out["residualTemp"] = str(residual_tmp)
         # #15: keep the committed file paths, the suffix actually used and an explicit partial marker on failure so
         # the caller can report a partially written group instead of losing which files exist.
         if written:
@@ -570,6 +788,7 @@ def main() -> int:
         return 1
     finally:
         _release_locks(locks)
+        _restore_sigterm_handler(prev_sigterm)
 
 
 if __name__ == "__main__":

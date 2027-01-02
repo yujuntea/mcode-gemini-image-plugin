@@ -16,8 +16,22 @@ const ACTIVE_DATA_DIR_TEMPLATE = ACTIVE_DATA_DIR_RAW && !/\{\{/.test(ACTIVE_DATA
 const ACTIVE_DATA_DIR_HINT = ACTIVE_DATA_DIR_TEMPLATE;
 const REG_SEGMENTS_CODE = [
   "import json,os,sys",
-  "def emit(o): print(json.dumps(o, ensure_ascii=True)); sys.stdout.flush()",
   "hint = sys.argv[1] if len(sys.argv) > 1 else ''",
+  "skill = sys.argv[2] if len(sys.argv) > 2 else ''",
+  "def skill_info(raw):",
+  "    base = {'skillDirOk': False, 'skillDirReal': None, 'skillDirIsDir': False}",
+  "    try:",
+  "        if not isinstance(raw, str) or not raw or not os.path.isabs(raw): return base",
+  "        rp = os.path.realpath(raw)",
+  "        if not rp or not os.path.isabs(rp): return base",
+  "        isd = bool(os.path.isdir(rp))",
+  "        return {'skillDirOk': bool(isd), 'skillDirReal': rp if isd else None, 'skillDirIsDir': isd}",
+  "    except Exception:",
+  "        return base",
+  "si = skill_info(skill)",
+  "def emit(o):",
+  "    o.update(si)",
+  "    print(json.dumps(o, ensure_ascii=True)); sys.stdout.flush()",
   "cands = []",
   "if hint and '{{' not in hint and os.path.isabs(hint): cands.append(os.path.normpath(hint))",
   "if not cands:",
@@ -48,28 +62,23 @@ const REG_SEGMENTS_CODE = [
   "emit({'ok': True, 'reason': 'ok', 'activeDataDir': dd, 'registryPath': rp, 'segments': sorted(set(segs))})"
 ].join("\n");
 const officialSegmentOfPrefix = (p) => { const m = TOOL_SEG_RE.exec(String(p || "")); return m ? m[1] : null; };
-const loadOfficialToolSegments = async () => {
+const loadOfficialToolSegments = async (skillDir) => {
   const q = (s) => '"' + String(s).replace(/(["\\$`])/g, "\\$1") + '"';
   const unknownPath = "<activeDataDir>/mcp-runtime-names.json";
-  const parseOut = (out) => {
-    const ls = String(out || "").split(/\r?\n/);
-    for (let i = ls.length - 1; i >= 0; i--) {
-      const t = ls[i].trim();
-      if (t.startsWith("{") && t.endsWith("}")) {
-        try { const o = JSON.parse(t); if (o && typeof o === "object" && !Array.isArray(o)) return o; } catch (e) {}
-      }
-    }
-    return null;
-  };
+  const sd = typeof skillDir === "string" ? skillDir : "";
   for (const pyCmd of ["python3", "python"]) {
     let r = null, caught = null;
-    try { r = await tools.bash({ command: pyCmd + " -I -c " + q(REG_SEGMENTS_CODE) + " " + q(ACTIVE_DATA_DIR_HINT) }); }
+    try { r = await tools.bash({ command: pyCmd + " -I -c " + q(REG_SEGMENTS_CODE) + " " + q(ACTIVE_DATA_DIR_HINT) + " " + q(sd) }); }
     catch (e) { caught = String((e && e.message) || e); }
     if (caught !== null || !r || r.isError) return { ok: false, reason: "registry_refused", path: unknownPath };
     const code = r.data && typeof r.data.exitCode === "number" ? r.data.exitCode : null;
-    const parsed = parseOut(r.output);
+    const parsed = parseBashJsonLine(r.output);
     if (code === 0) {
-      if (parsed && parsed.ok === true && Array.isArray(parsed.segments)) return { ok: true, segments: parsed.segments, path: typeof parsed.registryPath === "string" && parsed.registryPath ? parsed.registryPath : unknownPath, activeDataDir: typeof parsed.activeDataDir === "string" ? parsed.activeDataDir : null };
+      if (parsed && parsed.ok === true && Array.isArray(parsed.segments)) {
+        const sdReal = typeof parsed.skillDirReal === "string" && parsed.skillDirReal ? parsed.skillDirReal : null;
+        if (parsed.skillDirOk !== true || parsed.skillDirIsDir !== true || !sdReal) return { ok: false, reason: "skill_dir_unresolved", path: typeof parsed.registryPath === "string" && parsed.registryPath ? parsed.registryPath : unknownPath, activeDataDir: typeof parsed.activeDataDir === "string" ? parsed.activeDataDir : null };
+        return { ok: true, segments: parsed.segments, path: typeof parsed.registryPath === "string" && parsed.registryPath ? parsed.registryPath : unknownPath, activeDataDir: typeof parsed.activeDataDir === "string" ? parsed.activeDataDir : null, skillDir: sdReal };
+      }
       return { ok: false, reason: (parsed && typeof parsed.reason === "string" && parsed.reason) || "registry_unreadable", path: (parsed && typeof parsed.registryPath === "string" && parsed.registryPath) || unknownPath, activeDataDir: parsed && typeof parsed.activeDataDir === "string" ? parsed.activeDataDir : null };
     }
     if (code === 127 || code === 9009 || code === 126) continue;
@@ -94,22 +103,26 @@ const resolveToolPrefixes = () => {
 
 // Shared binding resolution used by ALL three stages: reuse the passed prefix (stages 2/3) or auto-discover it (stage 1),
 // then verify it against this session's official registry. Returns { ok:true, prefix } or a ready tool_binding error object.
-const resolveBrowserBinding = async (requested) => {
+const SKILL_DIR_UNRESOLVED_ERROR = "the skill directory could not be resolved to an existing directory with realpath; refusing the run before any browser call, file write or execution (path withheld)";
+const resolveBrowserBinding = async (requested, skillDir) => {
+  const skillDirFail = () => ({ ok: false, stage: "tool_binding", code: "skill_dir_unresolved", error: SKILL_DIR_UNRESOLVED_ERROR, toolPrefix: null });
   if (requested) {
     const reqSeg = officialSegmentOfPrefix(requested);
     if (!reqSeg) return { ok: false, stage: "tool_binding", error: "the toolPrefix passed from Stage 1 is not an official mcode-browser binding or host alias: " + requested, toolPrefix: null };
-    const reqReg = await loadOfficialToolSegments();
+    const reqReg = await loadOfficialToolSegments(skillDir);
+    if (!reqReg.ok && reqReg.reason === "skill_dir_unresolved") return skillDirFail();
     if (!reqReg.ok || !reqReg.segments.includes(reqSeg)) return { ok: false, stage: "tool_binding", error: "the toolPrefix passed from Stage 1 is not verified as an official mcode-browser plugin binding in the host registry (probed registry file: " + (reqReg.path || "<activeDataDir>/mcp-runtime-names.json") + "; reason: " + (reqReg.reason || "unverified") + ")", toolPrefix: null };
-    return { ok: true, prefix: requested };
+    return { ok: true, prefix: requested, skillDir: reqReg.skillDir };
   }
   const arr = resolveToolPrefixes();
   if (arr.length !== 1) {
     return { ok: false, stage: "tool_binding", error: arr.length ? "more than one mcode-browser tool binding is registered in this session (" + arr.join(", ") + "); refusing to guess" : "no mcode-browser tool binding (goto/evaluate/snapshot/attach_files/click/tab_close) is registered in this session; the official browser extension plugin is not enabled", toolPrefix: null };
   }
   const autoSeg = officialSegmentOfPrefix(arr[0]);
-  const autoReg = autoSeg ? await loadOfficialToolSegments() : { ok: false, reason: "bad_prefix_format" };
+  const autoReg = autoSeg ? await loadOfficialToolSegments(skillDir) : { ok: false, reason: "bad_prefix_format" };
+  if (!autoReg.ok && autoReg.reason === "skill_dir_unresolved") return skillDirFail();
   if (!autoReg.ok || !autoReg.segments.includes(autoSeg)) return { ok: false, stage: "tool_binding", error: "the resolved mcode-browser binding could not be verified as belonging to the official mcode-browser plugin in the host registry mcp-runtime-names.json (" + (autoReg.reason || "segment_not_official") + "; probed registry file: " + (autoReg.path || "<activeDataDir>/mcp-runtime-names.json") + ")", toolPrefix: null };
-  return { ok: true, prefix: arr[0] };
+  return { ok: true, prefix: arr[0], skillDir: autoReg.skillDir };
 };
 
 // Shared DOM selectors + model-reply-root helpers used by Stage 1 and Stage 2 (same implementation injected into both
@@ -131,6 +144,82 @@ const normalizeBrowserParam = (value) => {
   if (value === "chrome" || value === "edge") return { ok: true, browser: value };
   return { ok: false, browser: null };
 };
+// Strict tabId normalization shared by all three stages (single implementation): only a positive safe integer number or
+// its canonical decimal string is accepted. Every other type (array / object / boolean / null / undefined) is rejected
+// BEFORE any String() coercion, and whitespace / leading zeros are never normalized away.
+const normalizeTabId = (value) => {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? { ok: true, tabId: value } : { ok: false, tabId: null };
+  if (typeof value === "string") {
+    if (!/^[1-9]\d*$/.test(value)) return { ok: false, tabId: null };
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? { ok: true, tabId: n } : { ok: false, tabId: null };
+  }
+  return { ok: false, tabId: null };
+};
+// Official mcode-browser SUCCESS receipts may end with one or more auto-accepted JS-dialog notice lines appended by the
+// extension: "\n\u2139\ufe0f JS alert auto-accepted: <JSON string>" (one line per auto-accepted alert). Only lines at the
+// very tail that match that exact prefix and carry a valid JSON string are stripped; any other suffix is left untouched.
+const OFFICIAL_NOTICE_PREFIX = "\u2139\ufe0f JS alert auto-accepted: ";
+const stripOfficialNotices = (text) => {
+  if (typeof text !== "string") return { text, stripped: 0 };
+  let rest = text;
+  let stripped = 0;
+  for (;;) {
+    let body = rest;
+    while (/\r?\n$/.test(body)) body = body.slice(0, body.length - (body.endsWith("\r\n") ? 2 : 1));
+    const nl = Math.max(body.lastIndexOf("\n"), body.lastIndexOf("\r"));
+    const line = nl === -1 ? body : body.slice(nl + 1);
+    if (!line.startsWith(OFFICIAL_NOTICE_PREFIX)) break;
+    let ok = false;
+    try { const v = JSON.parse(line.slice(OFFICIAL_NOTICE_PREFIX.length)); ok = typeof v === "string"; } catch (e) { ok = false; }
+    if (!ok) break;
+    rest = nl === -1 ? "" : body.slice(0, nl);
+    stripped += 1;
+  }
+  return { text: stripped ? rest : text, stripped };
+};
+// Shared bash-receipt parser (promoted from loadOfficialToolSegments): strip trailing official notice lines, then scan
+// whole lines from the back for a JSON object (arrays and non-objects are ignored).
+const parseBashJsonLine = (out) => {
+  const stripped = stripOfficialNotices(String(out || ""));
+  const ls = stripped.text.split(/\r?\n/);
+  for (let i = ls.length - 1; i >= 0; i--) {
+    const t = ls[i].trim();
+    if (t.startsWith("{") && t.endsWith("}")) {
+      try { const o = JSON.parse(t); if (o && typeof o === "object" && !Array.isArray(o)) return o; } catch (e) {}
+    }
+  }
+  return null;
+};
+// String/escape-aware scan for top-level JSON object spans (start inclusive, end exclusive). Used by Stage 3's receipt
+// parser to tell real receipt JSON apart from free-text diagnostics such as residual lines.
+const scanJsonSpans = (text) => {
+  const s = String(text == null ? "" : text);
+  const spans = [];
+  let depth = 0, start = -1, inStr = false, esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i);
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === "\\") { esc = true; continue; }
+      if (ch === "\"") inStr = false;
+      continue;
+    }
+    if (ch === "\"") { inStr = true; continue; }
+    if (ch === "{") { if (depth === 0) start = i; depth += 1; continue; }
+    if (ch === "}" && depth > 0) { depth -= 1; if (depth === 0) { spans.push({ start, end: i + 1 }); start = -1; } continue; }
+  }
+  return spans;
+};
+// Injected page-expression helpers (single definitions shared by every Stage 1 expression): the "is this element still a
+// valid prompt input area" predicate, and "is a generation currently running" (visible stop button) predicate.
+const AREA_VALID_FN_JS = `(area, ed, inp, respSel, areaSel) => {
+  const isPageRoot = (n) => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
+  const hasAreaSemantics = (n) => { if (isPageRoot(n)) return false; try { return typeof n.matches === 'function' && n.matches(areaSel); } catch (e) { return false; } };
+  const containsReply = (n) => { try { return !!n.querySelector(respSel); } catch (e) { return false; } };
+  return !!(area && area.isConnected !== false && ed && inp && hasAreaSemantics(area) && typeof area.contains === 'function' && area.contains(ed) && area.contains(inp) && !containsReply(area));
+}`;
+const IS_GENERATING_FN_JS = `() => [...document.querySelectorAll('button')].some((b) => { const a = ((b.getAttribute && b.getAttribute('aria-label')) || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); })`;
 // Shared tool-call capture + receipt decoding for all three stages (each stage keeps its own error shape): a thrown tool
 // error is captured so a click that may already have happened always becomes a structured result, never an uncaught throw.
 const callTool = async (fn) => { try { return { caught: null, value: await fn() }; } catch (e) { return { caught: String((e && e.message) || e), value: undefined }; } };
@@ -139,7 +228,7 @@ const decodeReceiptValue = (r) => {
   let v = (r.data && typeof r.data === "object" && "result" in r.data) ? r.data.result : r.data;
   if (v === undefined || v === null || (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0)) v = r.output;
   for (let i = 0; i < 3 && typeof v === "string"; i++) {
-    const t = v.trim();
+    const t = stripOfficialNotices(v).text.trim();
     if (t.startsWith("\"") || t.startsWith("{") || t.startsWith("[")) { try { v = JSON.parse(t); continue; } catch (e) {} }
     break;
   }

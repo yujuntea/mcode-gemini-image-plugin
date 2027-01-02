@@ -10,6 +10,14 @@ import sys
 # site-packages directory is added explicitly after start-up so a Pillow installed there still imports.
 import json, os, secrets, site, shutil, stat, subprocess, tempfile
 
+# Grace period between SIGTERM and SIGKILL for a decode child that ignored SIGTERM.
+DECODE_GRACE_SECONDS = 10
+_REPARSE_POINT = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+
+
+def _is_reparse(st):
+    return bool(getattr(st, 'st_file_attributes', 0) & _REPARSE_POINT)
+
 
 def _add_trusted_user_site(here):
     try:
@@ -191,6 +199,107 @@ def main():
         if not handle.get('tmpDir'):
             return None, 'state file has no tmpDir; the private directory cannot be located: check ' + tempfile.gettempdir() + ' for gemini_cover_* and remove it manually'
         return handle, None
+
+    def _cleanup_plan_file(p, ident, must_be_empty):
+        """Remove one journal-recorded path ONLY when it is still the very inode the journal recorded (regular,
+        non-reparse, st_nlink == 1; placeholders must also still be 0 bytes). ENOENT means already gone. Returns None
+        when cleaned/gone or a residual message when preserved."""
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return 'an uncommitted output could not be inspected and was preserved for manual inspection'
+        if stat.S_ISLNK(st.st_mode) or _is_reparse(st) or not stat.S_ISREG(st.st_mode):
+            return 'an uncommitted output is no longer a regular file and was preserved for manual inspection'
+        if (st.st_dev, st.st_ino) != ident:
+            return 'an uncommitted output was replaced by another file and the replacement was preserved for manual inspection'
+        if st.st_nlink != 1:
+            return 'an uncommitted output has hard links and was preserved for manual inspection'
+        if must_be_empty and st.st_size != 0:
+            return 'an uncommitted placeholder is no longer empty and was preserved for manual inspection'
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return 'an uncommitted output could not be removed and was preserved for manual inspection'
+        return None
+
+    def _reconcile_output_plan(journal_path, out_hint):
+        """Read the output plan journal (inside the verified private dir, after the child exited or was killed) and
+        remove uncommitted placeholders and .part temp files strictly by (dev, ino) identity; never globs or deletes by
+        name. Returns (files, residual) with committed files as [{'file': path}, ...]."""
+        files = []
+        residual = []
+        try:
+            jl = os.lstat(journal_path)
+            if stat.S_ISLNK(jl.st_mode) or _is_reparse(jl) or not stat.S_ISREG(jl.st_mode) or jl.st_nlink != 1:
+                raise ValueError('journal is not a regular single-link file')
+            fd = os.open(journal_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            try:
+                fst = os.fstat(fd)
+                if (fst.st_dev, fst.st_ino) != (jl.st_dev, jl.st_ino) or not stat.S_ISREG(fst.st_mode):
+                    raise ValueError('journal changed while being read')
+                with os.fdopen(fd, encoding='utf-8') as jf:
+                    fd = -1
+                    data = json.load(jf)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if not isinstance(data, dict) or not isinstance(data.get('items'), list) or not isinstance(data.get('outDir'), str):
+                raise ValueError('journal is not a valid output plan')
+            out_real = os.path.realpath(data['outDir'])
+            if out_hint and os.path.realpath(str(out_hint)) != out_real:
+                raise ValueError('journal outDir does not match this run')
+            items = data['items']
+        except Exception:
+            residual.append('the output plan journal of this decode run is missing or unreadable after the decode timed out; uncommitted placeholders and temporary files, if any, were preserved for manual inspection in the output directory')
+            return files, residual
+
+        def ident_of(obj):
+            if not isinstance(obj, dict):
+                return None
+            try:
+                return (int(obj.get('dev')), int(obj.get('ino')))
+            except Exception:
+                return None
+
+        bad_entry = 'an unreadable output plan entry was ignored and any file it named was preserved for manual inspection'
+        for item in items:
+            if not isinstance(item, dict):
+                residual.append(bad_entry)
+                continue
+            p = item.get('path')
+            if not isinstance(p, str) or not p:
+                residual.append(bad_entry)
+                continue
+            norm = os.path.abspath(p)
+            if os.path.realpath(os.path.dirname(norm)) != out_real or os.path.basename(norm) in ('', '.', '..'):
+                residual.append('an output plan entry outside this run' + chr(39) + 's output directory was ignored and preserved for manual inspection')
+                continue
+            if item.get('committed') is True:
+                files.append({'file': p})
+                continue
+            placeholder = ident_of(item.get('placeholder'))
+            if placeholder is not None:
+                msg = _cleanup_plan_file(p, placeholder, True)
+                if msg:
+                    residual.append(msg + ': ' + p)
+            temp = ident_of(item.get('temp'))
+            if temp is not None:
+                tp = item.get('temp', {}).get('path') if isinstance(item.get('temp'), dict) else None
+                if isinstance(tp, str) and tp:
+                    tnorm = os.path.abspath(tp)
+                    if os.path.realpath(os.path.dirname(tnorm)) == out_real and os.path.basename(tnorm) not in ('', '.', '..'):
+                        msg = _cleanup_plan_file(tnorm, temp, False)
+                        if msg:
+                            residual.append(msg + ': ' + tnorm)
+                    else:
+                        residual.append('a temporary file entry outside this run' + chr(39) + 's output directory was ignored and preserved for manual inspection')
+                else:
+                    residual.append('a temporary output file entry had no recorded path and was preserved for manual inspection')
+        return files, residual
 
     def _cleanup_run_state():
         """Single cleanup path shared by --cleanup and --run's finally: return residual messages, never raise.
@@ -386,21 +495,48 @@ def main():
                 os.close(fd)
         bootstrap = "import runpy, sys, site, os; us = site.getusersitepackages(); us and os.path.isdir(us) and us not in sys.path and sys.path.append(us); a = sys.argv[1:]; sys.argv = a; runpy.run_path(a[0], run_name='__main__')"
         # cover_tools.py is resolved relative to THIS trusted script, never from the config.
-        argv = [sys.executable, '-I', '-c', bootstrap, cover_tools, '--b64=' + cfg['tmpB64'], '--out-dir=' + cfg['outDir'], '--mode=' + cfg['mode'], '--prefix=' + cfg['prefix']]
+        # The output plan journal lives INSIDE the verified private directory (never in outDir) so cover_tools can record
+        # output identities; the runner reads it after a timeout and before _cleanup_run_state removes the directory.
+        journal_path = os.path.join(os.path.dirname(cfg_ok), 'out_plan.json')
+        argv = [sys.executable, '-I', '-c', bootstrap, cover_tools, '--b64=' + cfg['tmpB64'], '--out-dir=' + cfg['outDir'], '--mode=' + cfg['mode'], '--prefix=' + cfg['prefix'], '--journal=' + journal_path]
         if cfg.get('overwrite'):
             argv.append('--overwrite')
-        # Bounded decode: the timeout is well below the outer run_code budget; on timeout the child is killed and reaped
-        # by subprocess.run before the finally block cleans the private directory.
+        # Bounded decode: the timeout is well below the outer run_code budget. On timeout the child first gets SIGTERM
+        # and a short grace period (cover_tools installs a SIGTERM handler that releases its own uncommitted outputs),
+        # then is killed. ONLY after the child has exited is the journal read and uncommitted placeholders/.part temp
+        # files removed by (dev, ino) identity; the private directory is removed later by this function's finally.
         try:
-            p = subprocess.run(argv, capture_output=True, timeout=240)
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
+            sys.stderr.write('runner --run failed to start the decode subprocess: ' + str(e) + chr(10))
+            return 5
+        try:
+            out, err = proc.communicate(timeout=240)
         except subprocess.TimeoutExpired:
-            sys.stdout.write(json.dumps({'ok': False, 'error': 'decode timed out after 240s'}) + chr(10))
+            proc.terminate()
+            try:
+                out, err = proc.communicate(timeout=DECODE_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, err = proc.communicate()
+            if err:
+                try:
+                    sys.stderr.buffer.write(err)
+                    sys.stderr.buffer.flush()
+                except Exception:
+                    pass
+            files, residual = _reconcile_output_plan(journal_path, cfg.get('outDir'))
+            receipt = {'ok': False, 'error': 'decode timed out after 240s'}
+            receipt['partial'] = bool(files)
+            receipt['files'] = files
+            receipt['residual'] = residual
+            sys.stdout.write(json.dumps(receipt) + chr(10))
             sys.stdout.flush()
             return 7
-        sys.stdout.buffer.write(p.stdout)
-        sys.stderr.buffer.write(p.stderr)
+        sys.stdout.buffer.write(out)
+        sys.stderr.buffer.write(err)
         sys.stdout.buffer.flush()
-        return p.returncode
+        return proc.returncode
     except Exception as e:
         sys.stderr.write('runner --run failed before the decode started: ' + str(e) + chr(10))
         return 5

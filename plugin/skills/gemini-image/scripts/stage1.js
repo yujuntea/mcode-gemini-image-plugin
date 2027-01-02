@@ -3,8 +3,6 @@ const ASPECT = inputs.aspectRatio || "16:9";
 const __browserRes = normalizeBrowserParam(inputs.browser);
 const BROWSER = __browserRes.ok ? __browserRes.browser : "chrome";
 const SEND_CONFIRMED = inputs.sendConfirmed === true;
-const RAW_TAB_ID = inputs.tabId;
-const TAB_ID_PROVIDED = !(RAW_TAB_ID === undefined || RAW_TAB_ID === null || RAW_TAB_ID === "");
 const RAW_REF = inputs.refImagePath;
 const HAS_REF = !(RAW_REF === undefined || RAW_REF === null || RAW_REF === "");
 const REF_PATH = HAS_REF && typeof RAW_REF === "string" ? RAW_REF : null;
@@ -26,12 +24,8 @@ if (!__browserRes.ok) return ret({ ok: false, stage: "validate", error: 'inputs.
 if (HAS_REF && !REF_PATH) return ret({ ok: false, stage: "validate", error: "inputs.refImagePath must be a non-empty string when provided" });
 // inputs.tabId is the caller's authorized tab (positive integer). A missing or invalid value is reported as
 // tab_required AFTER the send-authorization gate and BEFORE resolveBrowserBinding / any bash or browser call.
-let EXPLICIT_TAB_ID = null;
-if (TAB_ID_PROVIDED) {
-  const rawStr = String(RAW_TAB_ID).trim();
-  const n = typeof RAW_TAB_ID === "number" ? RAW_TAB_ID : (/^\d+$/.test(rawStr) ? Number(rawStr) : NaN);
-  if (Number.isSafeInteger(n) && n > 0) EXPLICIT_TAB_ID = n;
-}
+// The shared normalizeTabId rejects non-number/non-string values before any String() coercion.
+const EXPLICIT_TAB_ID = normalizeTabId(inputs.tabId).tabId;
 // Optional same-origin workbench URL override (e.g. https://gemini.google.com/image?hl=en to force the English UI); default stays /image
 const WORKBENCH_URL = (typeof inputs.workbenchUrl === "string" && inputs.workbenchUrl.trim()) ? inputs.workbenchUrl.trim() : "https://gemini.google.com/image";
 if (!/^https:\/\/gemini\.google\.com(\/[^\s]*)?$/.test(WORKBENCH_URL)) return ret({ ok: false, stage: "validate", error: "inputs.workbenchUrl must be an https://gemini.google.com URL with no whitespace (e.g. https://gemini.google.com/image?hl=en)" });
@@ -152,12 +146,8 @@ const PREVIEW_FINDER_FN_JS = `() => {
   const vis = (e) => { const r = e.getBoundingClientRect(); return !!(r && r.width > 0 && r.height > 0); };
   const ed = ${PICK_EDITOR_JS};
   const AREA_SEL = ${JSON.stringify(AREA_SEL_JS)};
-  const isPageRoot = (n) => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
-  const hasAreaSemantics = (n) => { if (isPageRoot(n)) return false; try { return typeof n.matches === 'function' && n.matches(AREA_SEL); } catch (e) { return false; } };
-  const containsReply = (n) => { try { return !!n.querySelector(respSel); } catch (e) { return false; } };
-  const enclosesBoth = (n) => { try { return !!(ed && inp && typeof n.contains === 'function' && n.contains(ed) && n.contains(inp)); } catch (e) { return false; } };
   let area = window.__geminiEditArea || null;
-  const areaValid = !!(area && area.isConnected !== false && ed && inp && hasAreaSemantics(area) && enclosesBoth(area) && !containsReply(area));
+  const areaValid = (${AREA_VALID_FN_JS})(area, ed, inp, respSel, AREA_SEL);
   window.__geminiPreviewAreaFound = areaValid;
   if (!areaValid) area = null;
   const within = (el) => { if (!area) return false; try { if (typeof area.contains === 'function' && area.contains(el)) return true; } catch (e) {} let n = el; while (n) { if (n === area) return true; n = n.parentElement || null; } return false; };
@@ -275,7 +265,7 @@ const shQuoteRef = (s) => '"' + String(s).replace(/(["\\$`])/g, "\\$1") + '"';
 // _2/_3 collision suffix from McpNameRegistry, never an arbitrary -suffix) AND belong to the OFFICIAL mcode-browser
 // plugin entry (key = ["plugin","OFFICIAL","mcode-browser","mcode-browser"]) in the host registry mcp-runtime-names.json.
 // Non-official lookalikes (or user-configured MCP servers that merely reuse the name) fail closed with zero browser calls.
-const __bindRes = await resolveBrowserBinding(null);
+const __bindRes = await resolveBrowserBinding(null, inputs.skillDir);
 if (!__bindRes.ok) return ret({ ...__bindRes, browser: BROWSER });
 TOOL_PREFIX = __bindRes.prefix;
 const REQUIRED_OPS = HAS_REF ? ["evaluate", "snapshot", "attach_files"] : ["evaluate", "goto"];
@@ -295,9 +285,8 @@ const diag = (x) => { let d; try { d = typeof x === "string" ? x : JSON.stringif
 // that has explicit input-area semantics, encloses both the editor and the upload control and holds no model reply.
 const FIND_AREA_FN_JS = `(ed, respSel, AREA_SEL) => {
   const isPageRoot = (n) => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
-  const hasAreaSemantics = (n) => { if (isPageRoot(n)) return false; try { return typeof n.matches === 'function' && n.matches(AREA_SEL); } catch (e) { return false; } };
-  const containsReply = (n) => { try { return !!n.querySelector(respSel); } catch (e) { return false; } };
-  return (inp) => { for (let n = ed && ed.parentElement ? ed.parentElement : null; n && !isPageRoot(n); n = n.parentElement || null) { try { if (hasAreaSemantics(n) && typeof n.contains === 'function' && n.contains(ed) && n.contains(inp) && !containsReply(n)) return n; } catch (e) {} } return null; };
+  const areaValid = (${AREA_VALID_FN_JS});
+  return (inp) => { for (let n = ed && ed.parentElement ? ed.parentElement : null; n && !isPageRoot(n); n = n.parentElement || null) { try { if (areaValid(n, ed, inp, respSel, AREA_SEL)) return n; } catch (e) {} } return null; };
 }`;
 // Non-reference generation must send NO attachment: before the prompt is written and before either send click, the
 // confirmed input area must hold zero pending attachments (any file input's file, any image, any file card). Without a
@@ -320,9 +309,9 @@ const NORM_TEXT_FN_JS = `(v) => String(v == null ? '' : v).replace(/[\\u200b\\u2
 // Unsent draft / attachment check for a reused tab before it is navigated or written into (an explicit tabId may hold the
 // user's unfinished prompt): checks only, never modifies the page.
 const DRAFT_CHECK_EXPR = `(() => {
-  if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: true, onGemini: false, draftLen: 0, attachmentCount: 0, busy: false };
+  if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: true, onGemini: false, blank: location.href === 'about:blank', origin: location.origin, draftLen: 0, attachmentCount: 0, busy: false };
   const ed = ${PICK_EDITOR_JS};
-  const busy = [...document.querySelectorAll('button')].some((b) => { const a = ((b.getAttribute && b.getAttribute('aria-label')) || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+  const busy = (${IS_GENERATING_FN_JS})();
   if (!ed) return { ok: false, onGemini: true, code: 'editor_missing', draftLen: 0, attachmentCount: 0, busy };
   const norm = ${NORM_TEXT_FN_JS};
   const raw = (${RAW_EDITOR_TEXT_FN_JS})(ed);
@@ -358,6 +347,10 @@ if (!HAS_REF) {
       return ret({ ok: false, stage: "composer_check", error: "could not locate the reused tab's prompt input area (the prompt box and its image upload control are not inside one explicit prompt input area); nothing was navigated, written or sent — ask the user to check the page before reusing this tab", detail: "the prompt input area could not be located on the reused tab", tabId, browser: BROWSER });
     }
     return ret({ ok: false, stage: "composer_check", error: "could not verify whether the reused tab holds an unsent draft; nothing was navigated, written or sent", detail: "draft check tool error or unparsable receipt (raw tool text withheld)", tabId, browser: BROWSER });
+  }
+  // v1.2.20 W1: non-Gemini tabs are refused BEFORE any goto (only an explicit about:blank page may be navigated to the workbench).
+  if (dchk.onGemini !== true && dchk.blank !== true) {
+    return ret({ ok: false, stage: "origin", error: "current tab is not on https://gemini.google.com and is not about:blank; open this tab at the Gemini workbench yourself (for example with your own browser tool) or pass a tab already on the Gemini workbench, then re-run — nothing was navigated, typed or sent", origin: dchk.origin, tabId, browser: BROWSER });
   }
   if (dchk.busy === true) {
     return ret({ ok: false, stage: "tab_busy", error: "this reused tab is currently generating for another run (a stop button is visible); the tab was NOT navigated and nothing was uploaded, written or sent — wait for that run and continue it with its own tabId/genId, or retry later", tabId, browser: BROWSER });
@@ -395,7 +388,7 @@ if (!HAS_REF) {
 // L2b P2-3: a missing/unreadable file exits 6 with exact token 'missing' (never misread from stderr tracebacks).
 // L2b P2-10: paths (input or realpath) containing CR/LF exit 7 with bad_path so REALPATH= can never be line-truncated.
 const REF_VERIFY_CODE = [
-  "import os,sys,stat,site,json,io,tempfile,secrets,shutil,errno",
+  "import os,sys,stat,site,json,io,tempfile,secrets,shutil,errno,hashlib",
   "us=site.getusersitepackages(); us and os.path.isdir(us) and us not in sys.path and sys.path.append(us)",
   "def emit(o): print(json.dumps(o, ensure_ascii=True)); sys.stdout.flush()",
   "def fail(reason, code): emit({'ok': False, 'reason': reason}); sys.exit(code)",
@@ -467,7 +460,7 @@ const REF_VERIFY_CODE = [
   "        if os.path.exists(d): left=d",
   "    emit({'ok': False, 'reason': 'snapshot_failed', 'snapshotCleanupFailed': bool(left), 'snapshotDir': left, 'snapshotToken': tok if left else ''})",
   "    sys.exit(8)",
-  "emit({'ok': True, 'reason': 'ok', 'realPath': snap, 'snapshotDir': d, 'snapshotToken': tok, 'sourceRealPath': rp})"
+  "emit({'ok': True, 'reason': 'ok', 'realPath': snap, 'snapshotDir': d, 'snapshotToken': tok, 'sourceRealPath': rp, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})"
 ].join("\n");
 const REF_CLEANUP_CODE = [
   "import json,os,shutil,sys,tempfile",
@@ -490,14 +483,42 @@ const REF_CLEANUP_CODE = [
   "except Exception:",
   "    emit({'ok': False, 'reason': 'cleanup_error'})"
 ].join("\n");
-const parseRefVerifyJson = (out) => {
-  const ls = String(out || "").split(/\r?\n/);
-  for (let i = ls.length - 1; i >= 0; i--) {
-    const t = ls[i].trim();
-    if (t.startsWith("{") && t.endsWith("}")) { try { const o = JSON.parse(t); if (o && typeof o === "object" && !Array.isArray(o)) return o; } catch (e) {} }
-  }
-  return null;
-};
+const REF_SNAPSHOT_RECHECK_CODE = [
+  "# snapshot_recheck",
+  "import os,sys,stat,json,hashlib,errno",
+  "def emit(o): print(json.dumps(o, ensure_ascii=True)); sys.stdout.flush()",
+  "def fail(reason): emit({'ok': False, 'reason': reason}); sys.exit(0)",
+  "p=sys.argv[1] if len(sys.argv)>1 else ''",
+  "try: exp_size=int(sys.argv[2]); exp_sha=str(sys.argv[3])",
+  "except Exception: fail('bad_args')",
+  "try: st=os.lstat(p)",
+  "except OSError: fail('missing')",
+  "if stat.S_ISLNK(st.st_mode) or (getattr(st, 'st_file_attributes', 0) & 0x400) or getattr(st, 'st_reparse_tag', 0): fail('symlink')",
+  "if not stat.S_ISREG(st.st_mode): fail('not_regular')",
+  "if st.st_size != exp_size: fail('size_changed')",
+  "flags=os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)",
+  "try: fd=os.open(p, flags)",
+  "except OSError as e:",
+  "    if getattr(e, 'errno', None) == getattr(errno, 'ELOOP', -1): fail('symlink')",
+  "    fail('missing')",
+  "h=hashlib.sha256()",
+  "try:",
+  "    st2=os.fstat(fd)",
+  "    if not stat.S_ISREG(st2.st_mode): fail('not_regular')",
+  "    try: same=os.path.samestat(st2, os.lstat(p))",
+  "    except OSError: same=False",
+  "    if not same: fail('changed')",
+  "    if st2.st_size != exp_size: fail('size_changed')",
+  "    while True:",
+  "        b=os.read(fd, 1048576)",
+  "        if not b: break",
+  "        h.update(b)",
+  "finally:",
+  "    try: os.close(fd)",
+  "    except OSError: pass",
+  "if h.hexdigest() != exp_sha: fail('sha_mismatch')",
+  "emit({'ok': True, 'size': exp_size, 'sha256': exp_sha})"
+].join("\n");
 const runRefCleanup = async (d, t) => {
   if (!d || !t) return false;
   for (const pyCmd of ["python3", "python"]) {
@@ -508,7 +529,7 @@ const runRefCleanup = async (d, t) => {
     const code = r.data && typeof r.data.exitCode === "number" ? r.data.exitCode : null;
     if (code === 127 || code === 9009 || code === 126 || code === 4) continue;
     if (code !== 0) return false;
-    const parsed = parseRefVerifyJson(r.output);
+    const parsed = parseBashJsonLine(r.output);
     return !!(parsed && parsed.ok === true && (parsed.removed === true || (parsed.removed === false && parsed.reason === "already_gone")));
   }
   return false;
@@ -534,7 +555,7 @@ const verifyRefImage = async () => {
     catch (e) { call = { caught: String((e && e.message) || e), value: undefined }; }
     const r = call.value;
     const code = r && r.data && typeof r.data.exitCode === "number" ? r.data.exitCode : null;
-    const parsed = parseRefVerifyJson(r && r.output);
+    const parsed = parseBashJsonLine(r && r.output);
     if (call.caught || (r && r.isError)) {
       // A refused/thrown verification call may or may not have created a snapshot: any handle in the receipt is cleaned
       // first; without a handle nothing can be confirmed, so the conservative cleanup-failed flag is kept.
@@ -548,8 +569,9 @@ const verifyRefImage = async () => {
       return { ok: false, reason: "background_pending", taskId: (r.data.taskId === undefined ? null : r.data.taskId) };
     }
     if (code === 0) {
-      if (parsed && parsed.ok === true && typeof parsed.realPath === "string" && parsed.realPath && typeof parsed.snapshotDir === "string" && parsed.snapshotDir && typeof parsed.snapshotToken === "string" && parsed.snapshotToken) {
-        return carryCleanupFailed ? { ok: true, realPath: parsed.realPath, snapshotDir: parsed.snapshotDir, snapshotToken: parsed.snapshotToken, snapshotCleanupFailed: true } : { ok: true, realPath: parsed.realPath, snapshotDir: parsed.snapshotDir, snapshotToken: parsed.snapshotToken };
+      if (parsed && parsed.ok === true && typeof parsed.realPath === "string" && parsed.realPath && typeof parsed.snapshotDir === "string" && parsed.snapshotDir && typeof parsed.snapshotToken === "string" && parsed.snapshotToken && typeof parsed.size === "number" && Number.isFinite(parsed.size) && parsed.size >= 0 && typeof parsed.sha256 === "string" && /^[0-9a-f]{64}$/.test(parsed.sha256)) {
+        const base = { ok: true, realPath: parsed.realPath, snapshotDir: parsed.snapshotDir, snapshotToken: parsed.snapshotToken, size: parsed.size, sha256: parsed.sha256 };
+        return carryCleanupFailed ? { ...base, snapshotCleanupFailed: true } : base;
       }
       const cp = await cleanupPartial(parsed);
       return withCleanup({ ok: false, reason: "snapshot_invalid" }, { attempted: true, ok: cp.attempted ? cp.ok : false, flagged: cp.flagged });
@@ -576,6 +598,24 @@ const verifyRefImage = async () => {
 let refRealPath = REF_PATH;
 let refSnapshotDir = null;
 let refSnapshotToken = null;
+let refSnapshotSize = null;
+let refSnapshotSha = null;
+// Short re-check of the private snapshot's identity (regular non-symlink file, size and sha256 recorded at verify time)
+// immediately before attach_files: a snapshot replaced after verification fails closed without uploading anything.
+const recheckRefSnapshot = async () => {
+  if (!refRealPath || typeof refSnapshotSize !== "number" || typeof refSnapshotSha !== "string" || !/^[0-9a-f]{64}$/.test(refSnapshotSha)) return false;
+  for (const pyCmd of ["python3", "python"]) {
+    const call = await callTool(() => tools.bash({ command: pyCmd + " -I -c " + shQuoteRef(REF_SNAPSHOT_RECHECK_CODE) + " " + shQuoteRef(refRealPath) + " " + shQuoteRef(String(refSnapshotSize)) + " " + shQuoteRef(refSnapshotSha) }));
+    if (call.caught) return false;
+    const r = call.value;
+    if (!r || r.isError || (r.data && r.data.status === "background")) return false;
+    const code = r.data && typeof r.data.exitCode === "number" ? r.data.exitCode : null;
+    if (code === 127 || code === 9009 || code === 126) continue;
+    const parsed = parseBashJsonLine(r.output);
+    return !!(code === 0 && parsed && parsed.ok === true);
+  }
+  return false;
+};
 const cleanupRefSnapshot = async () => {
   if (!refSnapshotDir) return true;
   const d = refSnapshotDir, t = refSnapshotToken || "";
@@ -594,7 +634,7 @@ const finish = async (o) => {
 if (HAS_REF) {
   // #25: a reused tab may still be generating for another run. Check BEFORE upload, prompt write or baseline
   // initialization: a busy tab is reported without touching its genId, baselines or cached image.
-  const busyCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 400, expression: `(() => { if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, code: 'origin', origin: location.origin }; const stop = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); }); return { ok: true, busy: stop, hasGenId: !!window.__geminiGenId, origin: location.origin }; })()` }));
+  const busyCall = await callTool(() => mb("evaluate")({ tabId, maxChars: 400, expression: `(() => { if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, code: 'origin', origin: location.origin }; const stop = (${IS_GENERATING_FN_JS})(); return { ok: true, busy: stop, hasGenId: !!window.__geminiGenId, origin: location.origin }; })()` }));
   const busyTerm = terminalReceiptOf(busyCall, busyCall.caught ? null : busyCall.value);
   if (busyTerm) return await finish(terminalData({ tabId, browser: BROWSER }, busyTerm));
   if (busyCall.caught || !busyCall.value || busyCall.value.isError) return await finish(terminalData({ tabId, browser: BROWSER }, null, "composer_check"));
@@ -622,6 +662,8 @@ if (HAS_REF) {
   refRealPath = refCheck.realPath;
   refSnapshotDir = refCheck.snapshotDir;
   refSnapshotToken = refCheck.snapshotToken;
+  refSnapshotSize = refCheck.size;
+  refSnapshotSha = refCheck.sha256;
   if (refCheck.snapshotCleanupFailed) refCleanupFailed = true;
   // Verified DOM restore: only touches elements still carrying this run's upload token on the Gemini origin, clears the
   // in-page restore handle only after a verified restore, and keeps the handle (reporting domRestoreFailed) on any
@@ -633,12 +675,17 @@ if (HAS_REF) {
         if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, code: 'origin' };
         const els = window.__tmpUploadEls;
         if (!Array.isArray(els)) return { ok: true, restored: 0, already: true };
+        // Only this run's own handle is accepted: the recorded token AND the element attribute must both equal this
+        // run's UP_TOKEN; a foreign/mismatched handle is left untouched (kept in the page) and reported as foreign_handle.
+        for (const rec of els) {
+          const el = rec && rec.el;
+          if (!el || el.isConnected === false) continue;
+          if (!rec || rec.token !== ${JSON.stringify(UP_TOKEN)} || !el.getAttribute || el.getAttribute('data-gemini-upload-token') !== ${JSON.stringify(UP_TOKEN)}) return { ok: false, code: 'foreign_handle' };
+        }
         let n = 0;
         for (const rec of els) {
           const el = rec && rec.el;
           if (!el || el.isConnected === false) continue;
-          const tok = rec.token || ${JSON.stringify(UP_TOKEN)};
-          if (!el.getAttribute || el.getAttribute('data-gemini-upload-token') !== tok) return { ok: false, code: 'mismatch' };
           el.style.cssText = rec.css || '';
           if (rec.ah === null || rec.ah === undefined) el.removeAttribute('aria-hidden'); else el.setAttribute('aria-hidden', rec.ah);
           if (rec.al === null || rec.al === undefined) el.removeAttribute('aria-label'); else el.setAttribute('aria-label', rec.al);
@@ -662,6 +709,8 @@ if (HAS_REF) {
     tabId, maxChars: 900,
     expression: `(() => {
       if (!(location.protocol === 'https:' && location.hostname === 'gemini.google.com')) return { ok: false, originMismatch: true, origin: location.origin };
+      // Never overwrite another run's restore handle or a foreign-tagged upload control: refuse before any DOM change.
+      if ((Array.isArray(window.__tmpUploadEls) && window.__tmpUploadEls.length > 0) || (typeof document.querySelector === 'function' && document.querySelector('[data-gemini-upload-token]'))) return { ok: false, code: 'restore_pending', origin: location.origin };
       const ed = ${PICK_EDITOR_JS};
       if (!ed) return { ok: false, code: 'editor_missing', origin: location.origin };
       const norm = ${NORM_TEXT_FN_JS};
@@ -704,8 +753,17 @@ if (HAS_REF) {
     })()`,
   }));
   const unTerm = terminalReceiptOf(unCall, unCall.caught ? null : unCall.value);
-  if (unTerm) return await finish(terminalData({ tabId, browser: BROWSER }, unTerm, "unhide"));
+  if (unTerm) {
+    // A terminal receipt on unhide stops all page operations; only the flag is set (the temporary upload control may
+    // already have been shown by the in-page expression before the receipt arrived).
+    uploadDomRestoreFailed = true;
+    return await finish(terminalData({ tabId, browser: BROWSER }, unTerm, "unhide"));
+  }
   const un = unCall.caught ? { err: unCall.caught } : unwrap(unCall.value);
+  if (un && typeof un === "object" && un.code === "restore_pending") {
+    uploadDomRestoreFailed = true;
+    return await finish({ ok: false, stage: "upload_restore_pending", error: "the page already holds an unreleased temporary upload handle (or an element tagged by another run); refusing to touch the page — restore or reload the page before re-running; nothing was uploaded, written or sent", origin: un.origin, tabId, browser: BROWSER });
+  }
   if (!un || un.ok !== true) {
     if (!un || !un.originMismatch) {
       const preRestore = await restoreUpload();
@@ -733,7 +791,8 @@ if (HAS_REF) {
     .filter((l) => !PAGE_DATA_LINE_RE.test(l))
     .map((l) => l.replace(/https?:\/\/\S+/gi, "<url>"));
   const parseAttachReceipt = (text, ref, filePath) => {
-    const lines = pageSanitizedLines(text);
+    // Official tail notice lines appended by the extension to every tool result are never part of the receipt.
+    const lines = pageSanitizedLines(stripOfficialNotices(text).text);
     let head = null;
     let i = 0;
     for (; i < lines.length; i++) {
@@ -758,7 +817,7 @@ if (HAS_REF) {
   // Protocol text for the refusal/unknown classifiers: receipt DATA lines ("- <path>"), the literal path and page
   // metadata lines (URL/Title) are data, never protocol flags, so a file named "unconfirmed.png", "not found.png" or
   // "closed.png" — or a page title containing those words — can never be classified as a protocol state.
-  const attachProtocolText = (text) => pageSanitizedLines(text)
+  const attachProtocolText = (text) => pageSanitizedLines(stripOfficialNotices(text).text)
     .filter((l) => !/^- /.test(l))
     .map((l) => { const a = l.split(REF_PATH).join("<path>"); return refRealPath !== REF_PATH ? a.split(refRealPath).join("<path>") : a; })
     .join("\n");
@@ -811,10 +870,7 @@ if (HAS_REF) {
           const area = window.__geminiEditArea || null;
           const respSel = ${JSON.stringify(RESP_SEL)};
           const AREA_SEL = ${JSON.stringify(AREA_SEL_JS)};
-          const isPageRoot = (n) => !n || n.nodeType !== 1 || n === document.body || n === document.documentElement;
-          const hasAreaSemantics = (n) => { if (isPageRoot(n)) return false; try { return typeof n.matches === 'function' && n.matches(AREA_SEL); } catch (e) { return false; } };
-          const containsReply = (n) => { try { return !!n.querySelector(respSel); } catch (e) { return false; } };
-          const areaOk = !!(ed && inp && area && area.isConnected !== false && hasAreaSemantics(area) && typeof area.contains === 'function' && area.contains(ed) && area.contains(inp) && !containsReply(area));
+          const areaOk = (${AREA_VALID_FN_JS})(area, ed, inp, respSel, AREA_SEL);
           return { ok: onGemini && !!inp && inp.isConnected && (inp.getAttribute('type') || '').toLowerCase() === 'file' && !!box && box.width > 0 && box.height > 0 && areaOk, origin: location.origin, hasTaggedInput: !!inp, onGemini, areaOk };
         })()`,
       }));
@@ -828,6 +884,10 @@ if (HAS_REF) {
       if (!preAttach || preAttach.ok !== true) {
         attachStage = "pre_attach_check";
         attachErr = "pre-attach check failed (expected https://gemini.google.com, a visible tagged image file input and the previously confirmed prompt input area still enclosing both the prompt box and that control); upload aborted";
+      } else if (!(await recheckRefSnapshot())) {
+        attachStage = "pre_attach_check";
+        attachReason = "snapshot_changed";
+        attachErr = "the private reference snapshot changed after verification; upload aborted";
       } else {
         const atCall = await callTool(() => mb("attach_files")({ tabId, ref: fileRef, paths: [refRealPath] }));
         const atTerm = terminalReceiptOf(atCall, atCall.caught ? null : atCall.value);
@@ -872,7 +932,7 @@ if (HAS_REF) {
     const td = terminalData({ tabId, browser: BROWSER, attachOutcome: attachState }, uploadTerminal, attachStage === "pre_attach_check" ? "pre_attach_check" : "attach");
     return await finish({ ...td, error: "a browser tool call was refused or returned a terminal error during reference upload/restore; stopping without any further page operation" + (referenceAttached ? " (the reference image IS attached and its confirmed receipt is preserved)" : " (no confirmed reference upload)") + (promptWritten === true ? "" : (promptWritten === null ? "; whether the prompt was written is UNKNOWN and nothing was sent" : "; the prompt was not written and nothing was sent")) + (uploadDomRestoreFailed ? "; the temporary upload control may still be visible (domRestoreFailed)" : "") + " (raw tool text withheld)" });
   }
-  if (attachState === "refused") return await finish({ ok: false, stage: attachStage, error: (attachStage === "pre_attach_check" ? "pre-attach check failed" : "attach_files refused the reference image (" + attachReason + ")") + ": the reference image was NOT uploaded and nothing was written or sent", reason: attachReason, tabId, browser: BROWSER });
+  if (attachState === "refused") return await finish({ ok: false, stage: attachStage, error: (attachReason === "snapshot_changed" ? "the private reference snapshot changed after it was verified (snapshot_changed)" : (attachStage === "pre_attach_check" ? "pre-attach check failed" : "attach_files refused the reference image (" + attachReason + ")")) + ": the reference image was NOT uploaded and nothing was written or sent — re-verify the file before retrying", reason: attachReason, tabId, browser: BROWSER });
   if (attachState !== "attached") return await finish({ ok: false, stage: "attach_unknown", error: "attach_files returned no confirmed receipt for the reference image (timeout, disconnect, navigation, cancellation, blocked or missing/unconfirmed receipt): the upload outcome is UNKNOWN; nothing was written or sent — snapshot the tab and verify whether the reference image is attached before deciding anything (never assume it was not uploaded)", reason: attachReason, tabId, browser: BROWSER });
   // From here on the reference image IS attached with a confirmed receipt (Attached 1 file(s) to <ref> listing this
   // run's complete refImagePath, with no warning line). Every later result carries referenceAttached: true.
@@ -885,7 +945,7 @@ if (HAS_REF) {
   // user-message image that lazy-loads never passes; an unconfirmed input area stops immediately with stage preview_area.
   const thumbCall = await callTool(() => mb("evaluate")({
     tabId, maxChars: 300,
-    expression: `new Promise((res) => { const t0 = Date.now(); const findPreview = ${PREVIEW_FINDER_FN_JS}; const step = () => { const t = findPreview(); if (window.__geminiPreviewAreaFound === false) { res({ ok: false, code: "no_input_area" }); return true; } if (t) { window.__geminiEditThumb = t; res({ ok: true, code: "preview" }); return true; } if (Date.now() - t0 > 15000) { res({ ok: false, code: "no_preview" }); return true; } return false; }; if (step()) return; const iv = setInterval(() => { if (step()) clearInterval(iv); }, 400); })`,
+    expression: `new Promise((res) => { const t0 = Date.now(); const findPreview = ${PREVIEW_FINDER_FN_JS}; const step = () => { const t = findPreview(); if (window.__geminiPreviewAreaFound === false) { res({ ok: false, code: "no_input_area" }); return true; } if (t) { res({ ok: true, code: "preview" }); return true; } if (Date.now() - t0 > 15000) { res({ ok: false, code: "no_preview" }); return true; } return false; }; if (step()) return; const iv = setInterval(() => { if (step()) clearInterval(iv); }, 400); })`,
   }));
   const thumbTerm = terminalReceiptOf(thumbCall, thumbCall.caught ? null : thumbCall.value);
   if (thumbTerm) {
@@ -917,6 +977,9 @@ const WRITE_PROMPT_EXPR = `(() => {
   if (norm0(raw0).length > 0) return { ok: false, code: 'composer_not_empty', draftLen: norm0(raw0).length, origin: location.origin };
   // Normal (non-reference) generation ships no attachment: refuse to write while any unapproved attachment is pending.
   if (!${HAS_REF}) { const pc = (${PENDING_CHECK_FN_JS})(); if (!pc.ok) return { ok: false, code: pc.code, attachmentCount: pc.attachmentCount || 0, origin: location.origin }; }
+  // Reference-image mode: re-run the (uncached) preview finder before ANY edit action; the confirmed preview must still
+  // be present and no unapproved extra attachment may exist in the input area — otherwise stop before touching the editor.
+  if (${HAS_REF}) { const pv = (${PREVIEW_FINDER_FN_JS})(); const extraAtt = window.__geminiExtraAttachments || 0; if (!pv || extraAtt > 0) return { ok: false, code: 'attachment_set', previewOk: !!pv, extraAttachments: extraAtt, origin: location.origin }; }
   const want = ${JSON.stringify(PROMPT)};
   let wrote = false;
   try { el.focus(); } catch (e) {}
@@ -970,7 +1033,7 @@ if (!wr || typeof wr !== "object" || wr.err || wr.ok !== true) {
   if (wr && wr.code === "origin") return await finish({ ok: false, stage: originStage(), error: originMsg("prompt input"), origin: wr.origin, tabId, browser: BROWSER });
   if (wr && wr.code === "editor_missing") return await finish({ ok: false, stage: "editor_missing", error: "the Gemini prompt box (aria-label 为 Gemini 输入提示 / Enter a prompt for Gemini) was not found; refusing to write into an arbitrary text box", origin: wr.origin, tabId, browser: BROWSER });
   if (wr && wr.code === "composer_not_empty") return await finish({ ok: false, stage: "composer_not_empty", error: "the prompt editor already holds unsent draft text; nothing was written or sent — ask the user to clear or keep it first", draftLen: wr.draftLen || 0, origin: wr.origin, tabId, browser: BROWSER });
-  if (wr && wr.code === "attachment_set") return await finish({ ok: false, stage: "attachment_set", error: "the prompt input area already holds an unapproved attachment (a file held by a file input, an image or a file card); nothing was written or sent — ask the user to clear or explicitly confirm that attachment first", attachmentCount: wr.attachmentCount || 0, tabId, browser: BROWSER });
+  if (wr && wr.code === "attachment_set") return await finish({ ok: false, stage: "attachment_set", error: "the prompt input area already holds an unapproved attachment (a file held by a file input, an image or a file card) or the confirmed reference preview is no longer present; nothing was written or sent — ask the user to clear or explicitly confirm that attachment first", attachmentCount: wr.attachmentCount || 0, extraAttachments: wr.extraAttachments || 0, tabId, browser: BROWSER });
   if (wr && wr.code === "area_missing") return await finish({ ok: false, stage: "composer_check", error: "could not locate the prompt input area (the prompt box and its image upload control are not inside one explicit prompt input area); nothing was written or sent", tabId, browser: BROWSER });
   // promptWritten tri-state: a known pre-write refusal means nothing was written (false); a completed in-page write with a
   // read-back mismatch still wrote the editor (true); a thrown call or unparsable receipt may or may not have written
@@ -994,6 +1057,7 @@ const PREPARE_EXPR = `(async () => {
   const hasRef = ${HAS_REF};
   const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   const want = ${JSON.stringify(ASPECT)};
+  if ((${IS_GENERATING_FN_JS})()) return { ok: false, code: 'busy', origin: location.origin };
   ${BASELINE_INIT_JS}
   let ratioOk = false;
   if (hasRef) {
@@ -1117,6 +1181,9 @@ if (prepTerm) {
   return await finish({ ...prepTd, error: "the prepare step was refused or returned a terminal browser error after the prompt was written; nothing was sent" + (referenceAttached ? " (the reference image IS attached)" : "") + ", and the stage-2 baseline was NOT confirmed (baselineReady: false) — verify the page before running Stage 2 (raw tool text withheld)" });
 }
 const prep = prepCall.caught ? { err: prepCall.caught } : unwrap(prepCall.value);
+if (prep && typeof prep === "object" && prep.code === "busy") {
+  return await finish({ ok: false, stage: "tab_busy", baselineReady: false, promptWritten: true, error: "this tab is already generating another response (a stop button is visible) before the pre-send baseline could be saved; the prompt is in the editor but the baseline was NOT saved, the send button was NOT clicked and the page's existing genId/baselines were left untouched — wait for that run and continue it with its own tabId/genId, or verify the page before re-running Stage 1", tabId, browser: BROWSER });
+}
 if (!prep || typeof prep !== "object" || prep.err || prep.ok !== true) {
   if (prep && prep.code === "origin") return await finish({ ok: false, stage: originStage(), error: originMsg("the prompt was prepared"), origin: prep.origin, tabId, browser: BROWSER });
   return await finish({ ok: false, stage: "prepare_unknown", baselineReady: false, promptWritten, referenceAttached, error: "the prepare expression failed or returned an unparsable result; nothing was sent and the stage-2 baseline was NOT confirmed (baselineReady: false)" + (promptWritten ? " (the prompt was written)" : "") + (referenceAttached ? " (the reference image IS attached)" : ""), detail: "prepare tool error or unparsable receipt (raw tool text withheld)", genId: GEN_ID, tabId, browser: BROWSER });
@@ -1179,7 +1246,7 @@ const SUBMIT_VERIFY_EXPR = `(async () => {
   // baseline (window.__geminiPreClickStable, written right before the click), never by stamping DOM markers.
   const check = () => {
     const rp = (${READ_PROMPT_EXPR});
-    const generatingNow = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+    const generatingNow = (${IS_GENERATING_FN_JS})();
     const generating = generatingNow && !preGen;
     const newReply = newReplyImage();
     return { landed: (rp.found && rp.actualLen === 0) || generating || newReply, promptStillThere: rp.ok === true, generating, newReply };
@@ -1190,6 +1257,9 @@ const SUBMIT_VERIFY_EXPR = `(async () => {
   if (!onGemini()) return { ok: false, code: 'origin', origin: location.origin };
   const gf = window.__geminiGenId;
   if (gf !== ${JSON.stringify(GEN_ID)}) return { ok: false, code: 'genid', genId: gf || null };
+  // v1.2.20 W3 (#17): record the conversation key (location.pathname) on window after a confirmed submit; it is never
+  // returned to the caller and never echoed (no DOM marker, no page text).
+  if (cur.landed && typeof location.pathname === 'string' && location.pathname) window.__geminiSessionKey = location.pathname;
   return { ok: true, landed: cur.landed, promptStillThere: cur.promptStillThere, generating: cur.generating, newReply: cur.newReply, origin: location.origin };
 })()`;
 // #24: shared post-click receipt classification for BOTH click paths. An explicit origin/genid error receipt carries
@@ -1211,10 +1281,18 @@ const SEND_EXPR = `(async () => {
   const ed = ${PICK_EDITOR_JS};
   const respSel = ${JSON.stringify(RESP_SEL)};
   const AREA_SEL = ${JSON.stringify(AREA_SEL_JS)};
-  const findArea = (${FIND_AREA_FN_JS})(ed, respSel, AREA_SEL);
-  const fileInputs = [...document.querySelectorAll('input[type=file]')].filter(e => (e.accept || '').includes('image/'));
+  const areaValid = (${AREA_VALID_FN_JS});
   let area = null;
-  for (const cand of fileInputs) { const a = findArea(cand); if (a) { area = a; break; } }
+  if (${HAS_REF}) {
+    // Reference-image mode re-validates the SAME recorded input area (never re-selects another container).
+    const recArea = window.__geminiEditArea || null;
+    const recInp = window.__geminiEditUploadInput || null;
+    if (areaValid(recArea, ed, recInp, respSel, AREA_SEL)) area = recArea;
+  } else {
+    const findArea = (${FIND_AREA_FN_JS})(ed, respSel, AREA_SEL);
+    const fileInputs = [...document.querySelectorAll('input[type=file]')].filter(e => (e.accept || '').includes('image/'));
+    for (const cand of fileInputs) { const a = findArea(cand); if (a) { area = a; break; } }
+  }
   if (!area) return { ok: false, code: 'area_missing' };
   const scope = (area.closest && area.closest('form')) || area;
   const sendLabel = (b) => ((b.getAttribute && b.getAttribute('aria-label') || '').trim() || (b.innerText || '').trim() || (b.textContent || '').trim());
@@ -1242,7 +1320,7 @@ const SEND_EXPR = `(async () => {
   // same-named buttons (inside or outside the area) are never clicked and are reported as send_ambiguous.
   if (cands.length !== 1) return { ok: true, sent: false, promptReady: rp.ok === true, clickable: false, sendAmbiguous: cands.length > 1, sendMissing: cands.length === 0, origin: location.origin };
   const sendBtn = cands[0];
-  const generatingBefore = [...document.querySelectorAll('button')].some(b => { const a = (b.getAttribute('aria-label') || '').trim(); return b.offsetParent && (a.includes('停止回答') || /^Stop\\b/i.test(a)); });
+  const generatingBefore = (${IS_GENERATING_FN_JS})();
   if (generatingBefore) return { ok: true, sent: false, promptReady: rp.ok === true, clickable: true, generatingBefore: true, origin: location.origin };
   const clickable = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
   if (!clickable || rp.ok !== true) return { ok: true, sent: false, promptReady: rp.ok === true, clickable, origin: location.origin };
@@ -1315,7 +1393,6 @@ return await finish({
   promptReady,
   genId: GEN_ID,
   tabId,
-  reusedExplicitTab: !!EXPLICIT_TAB_ID,
   browser: BROWSER,
   ms: Date.now() - t0,
 });
